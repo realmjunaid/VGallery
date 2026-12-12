@@ -95,6 +95,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vgallery.app.data.download.DownloadCategory
 import com.vgallery.app.data.download.DownloadItem
 import com.vgallery.app.data.download.DownloadStatus
+import com.vgallery.app.data.download.GalleryAlbumCrawler
 import com.vgallery.app.data.download.isArchive
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -143,8 +144,28 @@ fun DownloadsScreen(
     var addLinkReferer by remember { mutableStateOf("") }
     var addLinkName by remember { mutableStateOf("") }
     var addLinkWifiOnly by remember { mutableStateOf(false) }
+    var addLinkGalleryMode by remember { mutableStateOf(false) }
+
+    val galleryBusy by viewModel.galleryBusy.collectAsStateWithLifecycle()
+    val galleryStatus by viewModel.galleryStatus.collectAsStateWithLifecycle()
+    val galleryJobs by viewModel.galleryJobs.collectAsStateWithLifecycle()
 
     val selectionMode = selectedIds.isNotEmpty()
+    val visibleGalleryJobs = remember(galleryJobs, tab) {
+        when (tab) {
+            DownloadsTab.ALL -> galleryJobs
+            DownloadsTab.DOWNLOADING -> galleryJobs.filter {
+                it.phase == GalleryJobProgress.Phase.SCANNING ||
+                    it.phase == GalleryJobProgress.Phase.DOWNLOADING
+            }
+            DownloadsTab.FINISHED -> galleryJobs.filter {
+                it.phase == GalleryJobProgress.Phase.DONE
+            }
+            DownloadsTab.ERROR -> galleryJobs.filter {
+                it.phase == GalleryJobProgress.Phase.FAILED
+            }
+        }
+    }
 
     val pickTextFile = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -204,6 +225,7 @@ fun DownloadsScreen(
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
     }
+
 
     Box(
         modifier = Modifier
@@ -308,7 +330,7 @@ fun DownloadsScreen(
             HorizontalDivider(color = Color(0xFF2A2A2A), thickness = 1.dp)
         }
 
-        if (visible.isEmpty()) {
+        if (visible.isEmpty() && visibleGalleryJobs.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                     text = when (tab) {
@@ -323,6 +345,13 @@ fun DownloadsScreen(
             }
         } else {
             LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(visibleGalleryJobs, key = { "gallery-${it.id}" }) { job ->
+                    DmGalleryJobRow(
+                        job = job,
+                        onDismiss = { viewModel.dismissGalleryJob(job.id) },
+                    )
+                    HorizontalDivider(color = Color(0xFF2A2A2A), thickness = 1.dp)
+                }
                 items(visible, key = { it.id }) { item ->
                     DmDownloadRow(
                         item = item,
@@ -378,6 +407,16 @@ fun DownloadsScreen(
                     addLinkReferer = ""
                     addLinkName = ""
                     addLinkWifiOnly = wifiOnly
+                    addLinkGalleryMode = false
+                    addLinkOpen = true
+                },
+                onGalleryAlbum = {
+                    fabExpanded = false
+                    addLinkUrl = ""
+                    addLinkReferer = ""
+                    addLinkName = ""
+                    addLinkWifiOnly = wifiOnly
+                    addLinkGalleryMode = true
                     addLinkOpen = true
                 },
                 onFromClipboard = {
@@ -396,6 +435,7 @@ fun DownloadsScreen(
                         addLinkReferer = ""
                         addLinkName = ""
                         addLinkWifiOnly = wifiOnly
+                        addLinkGalleryMode = GalleryAlbumCrawler.isGalleryAlbumUrl(clip)
                         addLinkOpen = true
                     }
                 },
@@ -408,32 +448,83 @@ fun DownloadsScreen(
                     .padding(end = 16.dp, bottom = 16.dp),
             )
         }
+
+        if (galleryBusy && galleryStatus != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(16.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xEE2C2C2C))
+                    .padding(12.dp),
+            ) {
+                Text("Gallery album", color = DmAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = DmProgress,
+                    trackColor = DmProgressTrack,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(galleryStatus.orEmpty(), color = DmText, fontSize = 12.sp)
+            }
+        }
     }
 
     if (addLinkOpen) {
         AddLinkDialog(
             link = addLinkUrl,
-            onLinkChange = { addLinkUrl = it },
+            onLinkChange = {
+                addLinkUrl = it
+                if (GalleryAlbumCrawler.isGalleryAlbumUrl(it)) {
+                    addLinkGalleryMode = true
+                }
+            },
             referer = addLinkReferer,
             onRefererChange = { addLinkReferer = it },
             fileName = addLinkName,
             onFileNameChange = { addLinkName = it },
             wifiOnly = addLinkWifiOnly,
             onWifiOnlyChange = { addLinkWifiOnly = it },
-            onDismiss = { addLinkOpen = false },
+            galleryMode = addLinkGalleryMode,
+            onGalleryModeChange = { addLinkGalleryMode = it },
+            galleryBusy = galleryBusy,
+            galleryStatus = galleryStatus,
+            onDismiss = { if (!galleryBusy) addLinkOpen = false },
             onAdd = {
                 val url = addLinkUrl.trim()
                 if (url.isBlank()) {
-                    Toast.makeText(context, "Paste an HTTP(S) download link", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Paste an HTTP(S) link", Toast.LENGTH_SHORT).show()
                     return@AddLinkDialog
                 }
-                viewModel.addLink(
-                    rawUrl = url,
-                    fileName = addLinkName.takeIf { it.isNotBlank() },
-                    referer = addLinkReferer,
-                    wifiOnlyThis = if (addLinkWifiOnly) true else null,
-                )
-                addLinkOpen = false
+                val asGallery = addLinkGalleryMode || GalleryAlbumCrawler.isGalleryAlbumUrl(url)
+                if (asGallery) {
+                    if (!GalleryAlbumCrawler.isGalleryAlbumUrl(url)) {
+                        Toast.makeText(
+                            context,
+                            "Need a gallery/post link (e-hentai /g/… or pawchive.pw/…/post/…)",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        return@AddLinkDialog
+                    }
+                    viewModel.addGalleryAlbum(
+                        rawUrl = url,
+                        referer = addLinkReferer,
+                        wifiOnlyThis = if (addLinkWifiOnly) true else null,
+                        folderName = addLinkName.takeIf { it.isNotBlank() },
+                    )
+                    addLinkOpen = false
+                } else {
+                    viewModel.addLink(
+                        rawUrl = url,
+                        fileName = addLinkName.takeIf { it.isNotBlank() },
+                        referer = addLinkReferer,
+                        wifiOnlyThis = if (addLinkWifiOnly) true else null,
+                    )
+                    addLinkOpen = false
+                }
             },
         )
     }
@@ -547,6 +638,7 @@ private fun AddDownloadFab(
     expanded: Boolean,
     onToggle: () -> Unit,
     onAddLink: () -> Unit,
+    onGalleryAlbum: () -> Unit,
     onFromClipboard: () -> Unit,
     onImportText: () -> Unit,
     modifier: Modifier = Modifier,
@@ -568,6 +660,12 @@ private fun AddDownloadFab(
                 icon = Icons.Filled.ContentPaste,
                 color = Color(0xFFFFA726),
                 onClick = onFromClipboard,
+            )
+            FabSpeedItem(
+                label = "Gallery album",
+                icon = Icons.Filled.Image,
+                color = Color(0xFFAB47BC),
+                onClick = onGalleryAlbum,
             )
             FabSpeedItem(
                 label = "Add link",
@@ -632,6 +730,10 @@ private fun AddLinkDialog(
     onFileNameChange: (String) -> Unit,
     wifiOnly: Boolean,
     onWifiOnlyChange: (Boolean) -> Unit,
+    galleryMode: Boolean,
+    onGalleryModeChange: (Boolean) -> Unit,
+    galleryBusy: Boolean,
+    galleryStatus: String?,
     onDismiss: () -> Unit,
     onAdd: () -> Unit,
 ) {
@@ -656,16 +758,24 @@ private fun AddLinkDialog(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "Download file!",
+                    if (galleryMode) "Download gallery album" else "Download file!",
                     color = DmText,
                     fontWeight = FontWeight.Bold,
                     fontSize = 18.sp,
                     modifier = Modifier.weight(1f),
                 )
-                Icon(Icons.Filled.CloudDownload, null, tint = DmMuted)
+                Icon(
+                    if (galleryMode) Icons.Filled.Image else Icons.Filled.CloudDownload,
+                    null,
+                    tint = DmMuted,
+                )
             }
             Spacer(Modifier.height(12.dp))
-            Text("Link:", color = DmMuted, fontSize = 12.sp)
+            Text(
+                if (galleryMode) "Gallery page link:" else "Link:",
+                color = DmMuted,
+                fontSize = 12.sp,
+            )
             Spacer(Modifier.height(4.dp))
             OutlinedTextField(
                 value = link,
@@ -673,7 +783,17 @@ private fun AddLinkDialog(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = false,
                 maxLines = 3,
-                placeholder = { Text("HTTP(S) download link", color = DmMuted) },
+                enabled = !galleryBusy,
+                placeholder = {
+                    Text(
+                        if (galleryMode) {
+                            "e-hentai.org/g/… or pawchive.pw/fanbox/…/post/…"
+                        } else {
+                            "HTTP(S) download link"
+                        },
+                        color = DmMuted,
+                    )
+                },
                 colors = fieldColors,
             )
             Spacer(Modifier.height(10.dp))
@@ -684,53 +804,107 @@ private fun AddLinkDialog(
                 onValueChange = onRefererChange,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                enabled = !galleryBusy,
                 placeholder = { Text("leave empty if not sure", color = DmMuted) },
                 colors = fieldColors,
             )
             Spacer(Modifier.height(10.dp))
-            Text("Save as:", color = DmMuted, fontSize = 12.sp)
+            Text(
+                if (galleryMode) "Folder name (optional):" else "Save as:",
+                color = DmMuted,
+                fontSize = 12.sp,
+            )
             Spacer(Modifier.height(4.dp))
             OutlinedTextField(
                 value = fileName,
                 onValueChange = onFileNameChange,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                placeholder = { Text("File name (optional)", color = DmMuted) },
+                enabled = !galleryBusy,
+                placeholder = {
+                    Text(
+                        if (galleryMode) "Uses gallery title if empty" else "File name (optional)",
+                        color = DmMuted,
+                    )
+                },
                 colors = fieldColors,
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Path: /storage/emulated/0/Download/VGallery",
+                text = if (galleryMode) {
+                    "Path: Download/VGallery/<gallery title>/"
+                } else {
+                    "Path: /storage/emulated/0/Download/VGallery"
+                },
                 color = DmTabActive,
                 fontSize = 11.sp,
             )
             Spacer(Modifier.height(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.clickable(enabled = !galleryBusy) {
+                    onGalleryModeChange(!galleryMode)
+                },
+            ) {
+                Checkbox(
+                    checked = galleryMode,
+                    onCheckedChange = onGalleryModeChange,
+                    enabled = !galleryBusy,
+                )
+                Text(
+                    "Grab all images (every pagination page)",
+                    color = DmText,
+                    fontSize = 13.sp,
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(
                     checked = wifiOnly,
                     onCheckedChange = onWifiOnlyChange,
+                    enabled = !galleryBusy,
                 )
                 Text("Wifi only", color = DmText, fontSize = 13.sp)
             }
             Text(
-                "Supports direct HTTP(S) download links.",
+                if (galleryMode) {
+                    "All pages → original/raw photos, GIFs & videos. Saved in Download/VGallery/<post title>/ (no compress)."
+                } else {
+                    "Supports direct HTTP(S) download links."
+                },
                 color = DmMuted,
                 fontSize = 11.sp,
             )
+            if (galleryBusy && !galleryStatus.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = DmProgress,
+                    trackColor = DmProgressTrack,
+                )
+                Text(galleryStatus.orEmpty(), color = DmText, fontSize = 11.sp)
+            }
             Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                TextButton(onClick = onAdd) {
-                    Text("ADD", color = DmAccent, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onAdd, enabled = !galleryBusy) {
+                    Text(
+                        if (galleryMode) "GRAB ALL" else "ADD",
+                        color = DmAccent,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
                 Row {
-                    TextButton(onClick = onDismiss) {
+                    TextButton(onClick = onDismiss, enabled = !galleryBusy) {
                         Text("CANCEL", color = DmAccent, fontWeight = FontWeight.Bold)
                     }
-                    TextButton(onClick = onAdd) {
-                        Text("CONNECT", color = DmAccent, fontWeight = FontWeight.Bold)
+                    TextButton(onClick = onAdd, enabled = !galleryBusy) {
+                        Text(
+                            if (galleryMode) "START" else "CONNECT",
+                            color = DmAccent,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }
@@ -765,6 +939,116 @@ private fun DmTab(
                 .fillMaxWidth(0.9f)
                 .background(if (selected) DmTabActive else Color.Transparent),
         )
+    }
+}
+
+@Composable
+private fun DmGalleryJobRow(
+    job: GalleryJobProgress,
+    onDismiss: () -> Unit,
+) {
+    val progress = when (job.phase) {
+        GalleryJobProgress.Phase.SCANNING -> job.grabProgressFraction
+        else -> job.downloadProgressFraction
+    }
+    val accent = when (job.phase) {
+        GalleryJobProgress.Phase.FAILED -> DmError
+        GalleryJobProgress.Phase.DONE -> DmResumeYes
+        else -> DmProgress
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF252038))
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFAB47BC).copy(alpha = 0.9f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Filled.Image,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = job.title,
+                color = DmText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = when (job.phase) {
+                    GalleryJobProgress.Phase.SCANNING -> "Gallery · grabbing originals"
+                    GalleryJobProgress.Phase.DOWNLOADING -> "Gallery · downloading"
+                    GalleryJobProgress.Phase.DONE -> "Gallery · finished"
+                    GalleryJobProgress.Phase.FAILED -> "Gallery · failed"
+                },
+                color = DmAccent,
+                fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = accent,
+                trackColor = DmProgressTrack,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = job.statusLine,
+                color = if (job.phase == GalleryJobProgress.Phase.FAILED) DmError else DmMuted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (job.phase == GalleryJobProgress.Phase.SCANNING && job.grabTotal > 0) {
+                Text(
+                    text = "Total on post: ${job.grabTotal}",
+                    color = DmMuted,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (job.phase == GalleryJobProgress.Phase.DOWNLOADING ||
+                job.phase == GalleryJobProgress.Phase.DONE
+            ) {
+                Text(
+                    text = buildString {
+                        append("${job.downloadCompleted} done")
+                        if (job.downloadRunning > 0) append(" · ${job.downloadRunning} active")
+                        if (job.downloadQueued > 0) append(" · ${job.downloadQueued} queued")
+                        if (job.downloadFailed > 0) append(" · ${job.downloadFailed} failed")
+                        append(" / ${job.downloadTotal} total")
+                    },
+                    color = DmMuted,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+        if (job.phase == GalleryJobProgress.Phase.DONE ||
+            job.phase == GalleryJobProgress.Phase.FAILED
+        ) {
+            IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Filled.Close, contentDescription = "Dismiss", tint = DmMuted)
+            }
+        }
     }
 }
 

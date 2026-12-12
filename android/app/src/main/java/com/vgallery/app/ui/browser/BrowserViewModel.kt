@@ -7,20 +7,25 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vgallery.app.data.download.BrowserBookmark
 import com.vgallery.app.data.download.BrowserHistoryEntry
+import com.vgallery.app.data.download.BrowserHomeShortcut
 import com.vgallery.app.data.download.SavedPage
+import com.vgallery.app.data.download.DownloadCategory
 import com.vgallery.app.data.download.DownloadFileNames
 import com.vgallery.app.data.download.DownloadRepository
 import com.vgallery.app.data.download.DownloadRequest
 import com.vgallery.app.data.download.DownloadStatus
+import com.vgallery.app.data.download.MegaNzPublic
 import com.vgallery.app.data.download.PendingDownloadConfirm
 import com.vgallery.app.data.preferences.AppPreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -57,6 +62,8 @@ data class BrowserUiState(
     val findQuery: String = "",
     val showBookmarks: Boolean = false,
     val bookmarks: List<BrowserBookmark> = emptyList(),
+    /** New-tab page shortcut tiles (editable). */
+    val homeShortcuts: List<BrowserHomeShortcut> = emptyList(),
     val showHistory: Boolean = false,
     val history: List<BrowserHistoryEntry> = emptyList(),
     val showClearDataDialog: Boolean = false,
@@ -111,6 +118,17 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             preferences.browserBookmarksJson.collect { json ->
                 _uiState.update { it.copy(bookmarks = decodeBookmarks(json)) }
+            }
+        }
+        viewModelScope.launch {
+            preferences.browserHomeShortcutsJson.collect { json ->
+                if (json == null) {
+                    val seeded = defaultHomeShortcuts()
+                    preferences.setBrowserHomeShortcutsJson(encodeHomeShortcuts(seeded))
+                    _uiState.update { it.copy(homeShortcuts = seeded) }
+                } else {
+                    _uiState.update { it.copy(homeShortcuts = decodeHomeShortcuts(json)) }
+                }
             }
         }
         viewModelScope.launch {
@@ -398,6 +416,45 @@ class BrowserViewModel @Inject constructor(
     fun openShortcut(url: String) {
         onAddressBarChange(url)
         commitAddressAndLoad()
+    }
+
+    /** Pin a site on the new-tab page (max [MAX_HOME_SHORTCUTS]). */
+    fun addHomeShortcut(rawUrl: String, titleHint: String? = null) {
+        val url = normalizeUrl(rawUrl.trim())
+        if (isNewTabPage(url) || !url.startsWith("http", ignoreCase = true)) {
+            _uiState.update { it.copy(statusToast = "Enter a valid website URL") }
+            return
+        }
+        val existing = _uiState.value.homeShortcuts
+        if (existing.any { it.url.equals(url, ignoreCase = true) }) {
+            _uiState.update { it.copy(statusToast = "Shortcut already added") }
+            return
+        }
+        if (existing.size >= MAX_HOME_SHORTCUTS) {
+            _uiState.update { it.copy(statusToast = "Maximum $MAX_HOME_SHORTCUTS shortcuts") }
+            return
+        }
+        val title = titleHint?.trim()?.takeIf { it.isNotBlank() } ?: hostLabel(url)
+        val next = existing + BrowserHomeShortcut(
+            id = UUID.randomUUID().toString(),
+            title = title,
+            url = url,
+        )
+        persistHomeShortcuts(next)
+        _uiState.update { it.copy(statusToast = "Shortcut added") }
+    }
+
+    fun removeHomeShortcut(id: String) {
+        val next = _uiState.value.homeShortcuts.filterNot { it.id == id }
+        persistHomeShortcuts(next)
+        _uiState.update { it.copy(statusToast = "Shortcut removed") }
+    }
+
+    private fun persistHomeShortcuts(list: List<BrowserHomeShortcut>) {
+        _uiState.update { it.copy(homeShortcuts = list) }
+        viewModelScope.launch {
+            preferences.setBrowserHomeShortcutsJson(encodeHomeShortcuts(list))
+        }
     }
 
     fun selectTab(id: String) {
@@ -834,6 +891,133 @@ class BrowserViewModel @Inject constructor(
         )
     }
 
+    /**
+     * Enqueues selected Media Grabber items as original/raw downloads (no recompress).
+     * MEGA file/folder public links are expanded and decrypted via [MegaNzPublic].
+     */
+    fun enqueueGrabbedMedia(
+        items: List<GrabbedMedia>,
+        userAgent: String?,
+        cookies: String?,
+        referer: String?,
+    ) {
+        if (items.isEmpty()) {
+            showStatusToast("Select at least one file")
+            return
+        }
+        viewModelScope.launch {
+            var queued = 0
+            var megaFiles = 0
+            for (item in items) {
+                when (item.kind) {
+                    GrabbedMedia.Kind.MEGA_FILE, GrabbedMedia.Kind.MEGA_FOLDER -> {
+                        val resolved = withContext(Dispatchers.IO) {
+                            runCatching { MegaNzPublic.resolve(item.url) }
+                        }
+                        resolved.onSuccess { files ->
+                            files.forEach { file ->
+                                downloadRepository.enqueue(
+                                    DownloadRequest(
+                                        url = file.downloadUrl,
+                                        fileName = file.name,
+                                        mimeType = MegaNzPublic.guessMime(file.name),
+                                        userAgent = userAgent,
+                                        cookies = cookies,
+                                        referer = referer ?: item.url,
+                                        category = guessGrabCategory(file.name),
+                                        megaKeyB64 = MegaNzPublic.fileKeyToB64(file.fileKey),
+                                        contentLength = file.size,
+                                    ),
+                                    allowDuplicate = false,
+                                )
+                                megaFiles++
+                                queued++
+                            }
+                        }.onFailure { err ->
+                            _uiState.update {
+                                it.copy(
+                                    statusToast = "MEGA: ${err.message ?: "failed"}",
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        // Exact URL bytes → Downloads/VGallery (never Images/Video collections
+                        // that OEMs sometimes re-encode). Mime is metadata only.
+                        downloadRepository.enqueue(
+                            DownloadRequest(
+                                url = item.url,
+                                fileName = item.title.takeIf { it.isNotBlank() && !it.contains('/') },
+                                mimeType = mimeForGrab(item),
+                                userAgent = userAgent,
+                                cookies = cookies,
+                                referer = referer,
+                                category = when (item.kind) {
+                                    GrabbedMedia.Kind.VIDEO -> DownloadCategory.VIDEO
+                                    GrabbedMedia.Kind.AUDIO -> DownloadCategory.AUDIO
+                                    GrabbedMedia.Kind.IMAGE -> DownloadCategory.IMAGE
+                                    else -> null
+                                },
+                                contentLength = item.bytesHint,
+                            ),
+                            allowDuplicate = false,
+                        )
+                        queued++
+                    }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    downloadQueuedMessage = when {
+                        megaFiles > 0 && queued == megaFiles ->
+                            "Queued $megaFiles MEGA file${if (megaFiles == 1) "" else "s"} (original)"
+                        queued > 0 ->
+                            "Queued $queued download${if (queued == 1) "" else "s"} (original quality)"
+                        else -> "Nothing queued"
+                    },
+                )
+            }
+        }
+    }
+
+    private fun mimeForGrab(item: GrabbedMedia): String? {
+        val path = item.url.substringBefore('?').lowercase()
+        return when {
+            path.endsWith(".mp4") || path.endsWith(".m4v") -> "video/mp4"
+            path.endsWith(".webm") -> "video/webm"
+            path.endsWith(".mkv") -> "video/x-matroska"
+            path.endsWith(".mov") -> "video/quicktime"
+            path.endsWith(".mp3") -> "audio/mpeg"
+            path.endsWith(".m4a") -> "audio/mp4"
+            path.endsWith(".flac") -> "audio/flac"
+            path.endsWith(".wav") -> "audio/wav"
+            path.endsWith(".png") -> "image/png"
+            path.endsWith(".jpg") || path.endsWith(".jpeg") -> "image/jpeg"
+            path.endsWith(".webp") -> "image/webp"
+            path.endsWith(".gif") -> "image/gif"
+            path.endsWith(".heic") -> "image/heic"
+            path.endsWith(".bmp") -> "image/bmp"
+            path.endsWith(".tif") || path.endsWith(".tiff") -> "image/tiff"
+            item.kind == GrabbedMedia.Kind.VIDEO -> "video/*"
+            item.kind == GrabbedMedia.Kind.AUDIO -> "audio/*"
+            item.kind == GrabbedMedia.Kind.IMAGE -> "image/*"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun guessGrabCategory(name: String): DownloadCategory? {
+        val n = name.lowercase()
+        return when {
+            n.endsWith(".mp4") || n.endsWith(".webm") || n.endsWith(".mkv") ||
+                n.endsWith(".mov") || n.endsWith(".m4v") -> DownloadCategory.VIDEO
+            n.endsWith(".mp3") || n.endsWith(".m4a") || n.endsWith(".flac") ||
+                n.endsWith(".wav") || n.endsWith(".aac") || n.endsWith(".ogg") -> DownloadCategory.AUDIO
+            n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") ||
+                n.endsWith(".webp") || n.endsWith(".gif") || n.endsWith(".heic") -> DownloadCategory.IMAGE
+            else -> null
+        }
+    }
+
     fun clearDownloadQueuedMessage() {
         _uiState.update { it.copy(downloadQueuedMessage = null) }
     }
@@ -879,6 +1063,51 @@ class BrowserViewModel @Inject constructor(
         const val DEFAULT_HOME_URL = "about:blank"
         private const val MAX_HISTORY = 200
         private const val MAX_SAVED_PAGES = 50
+        const val MAX_HOME_SHORTCUTS = 7
+
+        fun defaultHomeShortcuts(): List<BrowserHomeShortcut> = listOf(
+            BrowserHomeShortcut("def-yt", "YouTube", "https://www.youtube.com/"),
+            BrowserHomeShortcut("def-google", "Google", "https://www.google.com/"),
+            BrowserHomeShortcut("def-wiki", "Wikipedia", "https://www.wikipedia.org/"),
+            BrowserHomeShortcut("def-reddit", "Reddit", "https://www.reddit.com/"),
+        )
+
+        fun encodeHomeShortcuts(list: List<BrowserHomeShortcut>): String {
+            val arr = JSONArray()
+            list.forEach { s ->
+                arr.put(
+                    JSONObject()
+                        .put("id", s.id)
+                        .put("title", s.title)
+                        .put("url", s.url),
+                )
+            }
+            return arr.toString()
+        }
+
+        fun decodeHomeShortcuts(json: String): List<BrowserHomeShortcut> = runCatching {
+            val arr = JSONArray(json.ifBlank { "[]" })
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        BrowserHomeShortcut(
+                            id = o.optString("id", UUID.randomUUID().toString()),
+                            title = o.optString("title").ifBlank { hostLabel(o.optString("url")) },
+                            url = o.optString("url"),
+                        ),
+                    )
+                }
+            }.filter { it.url.isNotBlank() }.take(MAX_HOME_SHORTCUTS)
+        }.getOrElse { emptyList() }
+
+        /** Google's favicon CDN — crisp logos for NTP tiles. */
+        fun faviconUrl(pageUrl: String, sizePx: Int = 128): String? {
+            val host = hostOf(pageUrl).ifBlank {
+                runCatching { Uri.parse(pageUrl).host }.getOrNull().orEmpty()
+            }.ifBlank { return null }
+            return "https://www.google.com/s2/favicons?domain=$host&sz=$sizePx"
+        }
 
         fun isNewTabPage(url: String?): Boolean {
             val u = url?.trim().orEmpty()

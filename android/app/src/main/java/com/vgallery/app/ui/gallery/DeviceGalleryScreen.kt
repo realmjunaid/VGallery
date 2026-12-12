@@ -146,13 +146,14 @@ import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import coil3.decode.BitmapFactoryDecoder
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.size.Dimension
 import coil3.size.Precision
+import com.vgallery.app.util.thumbnail.THUMB_PX
+import com.vgallery.app.util.thumbnail.gridImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -828,6 +829,9 @@ internal fun openAppSettings(context: Context) {
 /**
  * A thumbnail that never animates: GIF/animated WebP stays frozen on its first
  * frame (only the full-view middle image plays). Saves battery in grids.
+ *
+ * Still images go through [gridImageRequest] (MediaStore thumbnail / subsampled
+ * decode at [THUMB_PX]) so multi‑MB photos don't stall the folder grid.
  */
 @Composable
 internal fun StaticGalleryImage(
@@ -837,15 +841,21 @@ internal fun StaticGalleryImage(
     contentScale: ContentScale = ContentScale.Crop,
     isVideo: Boolean = false
 ) {
-    // Images: BitmapFactoryDecoder decodes the first frame only, so GIF/animated
-    // WebP can never animate here (the stop() below is just belt-and-braces).
-    // Videos: the default chain decodes a frame thumbnail via VideoFrameDecoder.
     val context = LocalContext.current
     val request = remember(uri, isVideo) {
-        ImageRequest.Builder(context)
-            .data(uri)
-            .apply { if (!isVideo) decoderFactory(BitmapFactoryDecoder.Factory()) }
-            .build()
+        if (isVideo) {
+            // Videos: VideoFrameDecoder with a bounded size (not a full-res frame grab).
+            ImageRequest.Builder(context)
+                .data(uri)
+                .size(THUMB_PX, THUMB_PX)
+                .precision(Precision.INEXACT)
+                .memoryCacheKey("sgv|$uri|$THUMB_PX")
+                .diskCacheKey("sgv|$uri|$THUMB_PX")
+                .crossfade(false)
+                .build()
+        } else {
+            gridImageRequest(context, uri)
+        }
     }
     val painter = rememberAsyncImagePainter(model = request)
     // NOTE: painter.state is a StateFlow — it must be collected, plain reads never update.

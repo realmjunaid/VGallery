@@ -41,7 +41,7 @@ val missingReleaseSigning: List<String> = buildList {
 }
 
 /** Single place for the version: also names the APK file (vgallery_vX.Y.Z.apk). */
-val APP_VERSION_NAME = "1.2.9"
+val APP_VERSION_NAME = "1.2.10"
 
 android {
     namespace = "com.vgallery.app"
@@ -62,7 +62,7 @@ android {
         targetSdk = 36
         // VGallery starts fresh: new package identity, first version.
         // Bump APP_VERSION_NAME (and code) here; the APK file is named from it below.
-        versionCode = 33
+        versionCode = 34
         versionName = APP_VERSION_NAME
     }
 
@@ -208,6 +208,7 @@ dependencies {
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.webkit)
+    implementation(libs.androidx.swiperefreshlayout)
 
     // Unit tests (JVM + Robolectric)
     testImplementation(composeBom)

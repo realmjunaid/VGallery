@@ -247,12 +247,15 @@ class ReelsViewerViewModel @Inject constructor(
     }
 
     fun seekForward() {
-        pool.seekBy(10_000)
+        pool.seekBy(seekSkipMs())
     }
 
     fun seekBackward() {
-        pool.seekBy(-10_000)
+        pool.seekBy(-seekSkipMs())
     }
+
+    private fun seekSkipMs(): Long =
+        _uiState.value.settings.videoSeekSkipSeconds.coerceAtLeast(1) * 1_000L
 
     fun seekTo(positionMs: Long) {
         pool.seekTo(positionMs)

@@ -20,8 +20,13 @@ object AppBackup {
             put("amoledBlack", theme.amoledBlack)
             put("groupSimilarFolders", settings.groupSimilarFolders)
             put("autoAdvanceDelaySeconds", settings.autoAdvanceDelaySeconds)
+            put("videoSeekSkipSeconds", settings.videoSeekSkipSeconds)
             put("tagFoldersJson", preferences.tagFoldersJson.first())
             put("browserBookmarksJson", preferences.browserBookmarksJson.first())
+            put(
+                "browserHomeShortcutsJson",
+                preferences.browserHomeShortcutsJson.first() ?: "[]",
+            )
             put("browserHistoryJson", preferences.browserHistoryJson.first())
             put("browserSavedPagesJson", preferences.browserSavedPagesJson.first())
             put("browserAdBlock", preferences.browserAdBlockEnabled.first())
@@ -53,11 +58,17 @@ object AppBackup {
         if (root.has("autoAdvanceDelaySeconds")) {
             preferences.updateAutoAdvanceDelay(root.getInt("autoAdvanceDelaySeconds"))
         }
+        if (root.has("videoSeekSkipSeconds")) {
+            preferences.updateVideoSeekSkipSeconds(root.getInt("videoSeekSkipSeconds"))
+        }
         root.optString("tagFoldersJson").takeIf { it.isNotBlank() }?.let {
             preferences.setTagFoldersJson(it)
         }
         root.optString("browserBookmarksJson").takeIf { it.isNotBlank() }?.let {
             preferences.setBrowserBookmarksJson(it)
+        }
+        root.optString("browserHomeShortcutsJson").takeIf { it.isNotBlank() }?.let {
+            preferences.setBrowserHomeShortcutsJson(it)
         }
         root.optString("browserHistoryJson").takeIf { it.isNotBlank() }?.let {
             preferences.setBrowserHistoryJson(it)

@@ -41,6 +41,8 @@ data class DownloadItem(
     val userAgent: String? = null,
     val cookies: String? = null,
     val referer: String? = null,
+    /** Gallery album folder under Downloads/VGallery (post title). */
+    val subfolder: String? = null,
 )
 
 fun DownloadItem.isArchive(): Boolean {
@@ -83,6 +85,18 @@ data class DownloadRequest(
     val referer: String? = null,
     val scheduledAtMs: Long = 0L,
     val category: DownloadCategory? = null,
+    /**
+     * Base64url MEGA file key (32 bytes). When set, [url] is the encrypted CDN URL and
+     * the engine AES-CTR decrypts to the original raw file (no recompress).
+     */
+    val megaKeyB64: String? = null,
+    /** Known payload size (e.g. MEGA node size) when Content-Length is unavailable. */
+    val contentLength: Long = -1L,
+    /**
+     * Optional subfolder under Downloads/VGallery (e.g. gallery title).
+     * Used when grabbing a multi-image album into one folder.
+     */
+    val subfolder: String? = null,
 )
 
 data class PendingDownloadConfirm(
@@ -100,6 +114,13 @@ data class BrowserBookmark(
     val title: String,
     val url: String,
     val createdAt: Long = System.currentTimeMillis(),
+)
+
+/** New-tab page shortcut tile (Chrome-style most-visited / pinned). */
+data class BrowserHomeShortcut(
+    val id: String,
+    val title: String,
+    val url: String,
 )
 
 data class SavedPage(

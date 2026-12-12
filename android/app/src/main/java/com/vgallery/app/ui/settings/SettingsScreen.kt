@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Update
@@ -97,6 +98,10 @@ import com.vgallery.app.BuildConfig
 import com.vgallery.app.data.gallery.AUTOPLAY_DEFAULT_SECONDS
 import com.vgallery.app.data.gallery.AUTOPLAY_MAX_SECONDS
 import com.vgallery.app.data.gallery.AUTOPLAY_MIN_SECONDS
+import com.vgallery.app.data.preferences.VIDEO_SEEK_DEFAULT_SECONDS
+import com.vgallery.app.data.preferences.VIDEO_SEEK_MAX_SECONDS
+import com.vgallery.app.data.preferences.VIDEO_SEEK_MIN_SECONDS
+import com.vgallery.app.data.preferences.VIDEO_SEEK_STEP_SECONDS
 import com.vgallery.app.data.preferences.AccentChoice
 import com.vgallery.app.data.preferences.ThemeMode
 import com.vgallery.app.data.preferences.ThemeSettings
@@ -153,6 +158,7 @@ fun SettingsScreen(
     val appearance by themeViewModel.theme.collectAsStateWithLifecycle()
     val groupSimilarFolders by libraryViewModel.groupSimilarFolders.collectAsStateWithLifecycle()
     val autoplaySeconds by libraryViewModel.autoplaySeconds.collectAsStateWithLifecycle()
+    val videoSeekSkipSeconds by libraryViewModel.videoSeekSkipSeconds.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val exportLauncher = rememberLauncherForActivityResult(
@@ -204,6 +210,8 @@ fun SettingsScreen(
         onGroupSimilarFoldersChange = libraryViewModel::setGroupSimilarFolders,
         autoplaySeconds = autoplaySeconds,
         onAutoplaySecondsChange = libraryViewModel::setAutoplaySeconds,
+        videoSeekSkipSeconds = videoSeekSkipSeconds,
+        onVideoSeekSkipSecondsChange = libraryViewModel::setVideoSeekSkipSeconds,
         onExportBackup = {
             exportLauncher.launch("vgallery-backup.json")
         },
@@ -235,6 +243,8 @@ fun SettingsScreen(
     onGroupSimilarFoldersChange: (Boolean) -> Unit = {},
     autoplaySeconds: Int = AUTOPLAY_DEFAULT_SECONDS,
     onAutoplaySecondsChange: (Int) -> Unit = {},
+    videoSeekSkipSeconds: Int = VIDEO_SEEK_DEFAULT_SECONDS,
+    onVideoSeekSkipSecondsChange: (Int) -> Unit = {},
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
 ) {
@@ -296,6 +306,8 @@ fun SettingsScreen(
                     onGroupSimilarFoldersChange = onGroupSimilarFoldersChange,
                     autoplaySeconds = autoplaySeconds,
                     onAutoplaySecondsChange = onAutoplaySecondsChange,
+                    videoSeekSkipSeconds = videoSeekSkipSeconds,
+                    onVideoSeekSkipSecondsChange = onVideoSeekSkipSecondsChange,
                     onExportBackup = onExportBackup,
                     onImportBackup = onImportBackup,
                 )
@@ -345,6 +357,8 @@ private fun SettingsMenu(
     onGroupSimilarFoldersChange: (Boolean) -> Unit,
     autoplaySeconds: Int,
     onAutoplaySecondsChange: (Int) -> Unit,
+    videoSeekSkipSeconds: Int,
+    onVideoSeekSkipSecondsChange: (Int) -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
 ) {
@@ -402,6 +416,25 @@ private fun SettingsMenu(
             increaseContentDescription = "Slower autoplay",
             onDecrease = { onAutoplaySecondsChange(autoplaySeconds - 1) },
             onIncrease = { onAutoplaySecondsChange(autoplaySeconds + 1) },
+        )
+
+        HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+
+        SettingsStepperItem(
+            icon = Icons.Filled.FastForward,
+            title = "Video skip",
+            subtitle = "Side-swipe or double-tap left/right skips this many seconds",
+            value = "${videoSeekSkipSeconds}s",
+            canDecrease = videoSeekSkipSeconds > VIDEO_SEEK_MIN_SECONDS,
+            canIncrease = videoSeekSkipSeconds < VIDEO_SEEK_MAX_SECONDS,
+            decreaseContentDescription = "Shorter skip",
+            increaseContentDescription = "Longer skip",
+            onDecrease = {
+                onVideoSeekSkipSecondsChange(videoSeekSkipSeconds - VIDEO_SEEK_STEP_SECONDS)
+            },
+            onIncrease = {
+                onVideoSeekSkipSecondsChange(videoSeekSkipSeconds + VIDEO_SEEK_STEP_SECONDS)
+            },
         )
     }
 

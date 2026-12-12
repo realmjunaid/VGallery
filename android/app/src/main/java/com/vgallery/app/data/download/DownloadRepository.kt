@@ -125,7 +125,7 @@ class DownloadRepository @Inject constructor(
                 mimeType = mime,
                 status = DownloadStatus.QUEUED,
                 bytesDownloaded = 0L,
-                totalBytes = -1L,
+                totalBytes = request.contentLength.takeIf { it > 0L } ?: -1L,
                 speedBytesPerSec = 0L,
                 errorMessage = null,
                 localUri = null,
@@ -136,6 +136,7 @@ class DownloadRepository @Inject constructor(
                 userAgent = request.userAgent,
                 cookies = request.cookies,
                 referer = request.referer,
+                subfolder = request.subfolder?.takeIf { it.isNotBlank() },
             )
             requestExtras[id] = request.copy(
                 url = url,

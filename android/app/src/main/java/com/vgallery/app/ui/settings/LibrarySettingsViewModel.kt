@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vgallery.app.data.gallery.AUTOPLAY_DEFAULT_SECONDS
 import com.vgallery.app.data.preferences.AppPreferences
+import com.vgallery.app.data.preferences.VIDEO_SEEK_DEFAULT_SECONDS
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,11 +31,19 @@ class LibrarySettingsViewModel @Inject constructor(
         .map { it.autoAdvanceDelaySeconds }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AUTOPLAY_DEFAULT_SECONDS)
 
+    val videoSeekSkipSeconds: StateFlow<Int> = preferences.settings
+        .map { it.videoSeekSkipSeconds }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), VIDEO_SEEK_DEFAULT_SECONDS)
+
     fun setGroupSimilarFolders(value: Boolean) {
         viewModelScope.launch { preferences.updateGroupSimilarFolders(value) }
     }
 
     fun setAutoplaySeconds(seconds: Int) {
         viewModelScope.launch { preferences.updateAutoAdvanceDelay(seconds) }
+    }
+
+    fun setVideoSeekSkipSeconds(seconds: Int) {
+        viewModelScope.launch { preferences.updateVideoSeekSkipSeconds(seconds) }
     }
 }

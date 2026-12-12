@@ -39,7 +39,9 @@ data class AppSettings(
     val aspectRatioMode: AspectRatioMode = AspectRatioMode.SMART,
     val landscapeVideoMode: Boolean = false,
     /** Home: gather folders whose names open the same way under one heading. */
-    val groupSimilarFolders: Boolean = false
+    val groupSimilarFolders: Boolean = false,
+    /** Side-swipe / double-tap skip on video playback. */
+    val videoSeekSkipSeconds: Int = VIDEO_SEEK_DEFAULT_SECONDS,
 )
 
 /**
@@ -75,10 +77,12 @@ class AppPreferences @Inject constructor(
         val ACCENT_CHOICE = stringPreferencesKey("accent_choice")
         val AMOLED_BLACK = booleanPreferencesKey("amoled_black")
         val GROUP_SIMILAR_FOLDERS = booleanPreferencesKey("group_similar_folders")
+        val VIDEO_SEEK_SKIP_SECONDS = intPreferencesKey("video_seek_skip_seconds")
         val BROWSER_AD_BLOCK = booleanPreferencesKey("browser_ad_block")
         val DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("download_wifi_only")
         val DOWNLOAD_SPEED_LIMIT_KBPS = intPreferencesKey("download_speed_limit_kbps")
         val BROWSER_BOOKMARKS = stringPreferencesKey("browser_bookmarks_json")
+        val BROWSER_HOME_SHORTCUTS = stringPreferencesKey("browser_home_shortcuts_json")
         val BROWSER_HISTORY = stringPreferencesKey("browser_history_json")
         val ADBLOCK_EXCEPTIONS = stringSetPreferencesKey("adblock_exceptions")
         val DESKTOP_SITE_HOSTS = stringSetPreferencesKey("desktop_site_hosts")
@@ -113,7 +117,10 @@ class AppPreferences @Inject constructor(
                 AspectRatioMode.SMART
             },
             landscapeVideoMode = prefs[Keys.LANDSCAPE_VIDEO_MODE] ?: false,
-            groupSimilarFolders = prefs[Keys.GROUP_SIMILAR_FOLDERS] ?: false
+            groupSimilarFolders = prefs[Keys.GROUP_SIMILAR_FOLDERS] ?: false,
+            videoSeekSkipSeconds = videoSeekSeconds(
+                prefs[Keys.VIDEO_SEEK_SKIP_SECONDS] ?: VIDEO_SEEK_DEFAULT_SECONDS
+            ),
         )
     }
 
@@ -186,6 +193,10 @@ class AppPreferences @Inject constructor(
     suspend fun updateGroupSimilarFolders(value: Boolean): Boolean =
         safeEdit { it[Keys.GROUP_SIMILAR_FOLDERS] = value }
 
+    /** Video side-swipe / double-tap skip length, in seconds. */
+    suspend fun updateVideoSeekSkipSeconds(seconds: Int): Boolean =
+        safeEdit { it[Keys.VIDEO_SEEK_SKIP_SECONDS] = videoSeekSeconds(seconds) }
+
     /** In-app browser ad blocker; default on. */
     val browserAdBlockEnabled: Flow<Boolean> = data.map { prefs ->
         prefs[Keys.BROWSER_AD_BLOCK] ?: true
@@ -217,6 +228,21 @@ class AppPreferences @Inject constructor(
 
     suspend fun setBrowserBookmarksJson(json: String): Boolean =
         safeEdit { it[Keys.BROWSER_BOOKMARKS] = json }
+
+    /**
+     * New-tab home shortcuts JSON, or `null` when never saved (caller should seed defaults).
+     * An explicit empty list is stored as `"[]"`.
+     */
+    val browserHomeShortcutsJson: Flow<String?> = data.map { prefs ->
+        if (prefs.contains(Keys.BROWSER_HOME_SHORTCUTS)) {
+            prefs[Keys.BROWSER_HOME_SHORTCUTS] ?: "[]"
+        } else {
+            null
+        }
+    }
+
+    suspend fun setBrowserHomeShortcutsJson(json: String): Boolean =
+        safeEdit { it[Keys.BROWSER_HOME_SHORTCUTS] = json }
 
     /** JSON array of history: [{id,title,url,visitedAt}, ...] newest first. */
     val browserHistoryJson: Flow<String> = data.map { prefs ->

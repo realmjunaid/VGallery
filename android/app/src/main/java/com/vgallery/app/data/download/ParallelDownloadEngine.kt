@@ -88,6 +88,17 @@ class ParallelDownloadEngine @Inject constructor(
         workDir.mkdirs()
 
         try {
+            if (!request.megaKeyB64.isNullOrBlank()) {
+                return@withContext downloadMegaEncrypted(
+                    id = id,
+                    item = item,
+                    request = request,
+                    workDir = workDir,
+                    onProgress = onProgress,
+                    onMetaResolved = onMetaResolved,
+                    registerJob = registerJob,
+                )
+            }
             val probe = probeUrl(request)
             val resolvedName = DownloadFileNames.resolve(
                 url = request.url,
@@ -158,7 +169,7 @@ class ParallelDownloadEngine @Inject constructor(
             }
             val mime = resolvedMime?.takeIf { it.isNotBlank() }
                 ?: guessMimeType(resolvedName)
-            publishDownload(tempFile, resolvedName, mime)
+            publishDownload(tempFile, resolvedName, mime, request.subfolder)
         } catch (e: CancellationException) {
             if (pauseFlags.remove(id) == true) throw PauseRequestedException()
             throw e
@@ -551,21 +562,120 @@ class ParallelDownloadEngine @Inject constructor(
         return msg.contains("403") || msg.contains("Forbidden", ignoreCase = true)
     }
 
-    private fun publishDownload(source: File, displayName: String, mimeType: String): String {
+    /**
+     * MEGA CDN returns AES-CTR ciphertext. Decrypt to the original raw bytes, then publish
+     * with a plain copy (never recompress / re-encode).
+     */
+    private suspend fun downloadMegaEncrypted(
+        id: String,
+        item: DownloadItem,
+        request: DownloadRequest,
+        workDir: File,
+        onProgress: DownloadProgressCallback,
+        onMetaResolved: (fileName: String, mimeType: String?) -> Unit,
+        registerJob: (Job) -> Unit,
+    ): String {
+        val fileKey = MegaNzPublic.fileKeyFromB64(request.megaKeyB64.orEmpty())
+            ?: throw IOException("Invalid MEGA file key")
+        val resolvedName = request.fileName?.takeIf { it.isNotBlank() }
+            ?: item.fileName.takeIf { it.isNotBlank() }
+            ?: "mega-file"
+        val resolvedMime = request.mimeType?.takeIf { it.isNotBlank() }
+            ?: MegaNzPublic.guessMime(resolvedName)
+        onMetaResolved(resolvedName, resolvedMime)
+        val totalBytes = item.totalBytes.takeIf { it > 0L } ?: -1L
+        val tempFile = File(workDir, TEMP_FILE_NAME)
+        if (tempFile.exists()) tempFile.delete()
+        coroutineScope {
+            val job = coroutineContext[Job]
+            if (job != null) {
+                jobs[id] = job
+                registerJob(job)
+            }
+            val connection = openConnection(request.url, request, "GET")
+            try {
+                val code = connection.responseCode
+                if (code !in 200..299) {
+                    throw IOException("MEGA CDN HTTP $code")
+                }
+                val advertised = connection.contentLengthLong.takeIf { it > 0L } ?: totalBytes
+                connection.inputStream.use { input ->
+                    tempFile.outputStream().use { output ->
+                        MegaNzPublic.decryptCtrTo(
+                            encrypted = input,
+                            out = output,
+                            fileKey = fileKey,
+                            totalBytes = advertised,
+                        ) { done, total ->
+                            ensureActive()
+                            if (pauseFlags[id] == true) throw PauseRequestedException()
+                            onProgress(done, total, 0L)
+                        }
+                    }
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
+        // Node size is plaintext length; CDN Content-Length is ciphertext (may be larger).
+        if (totalBytes > 0L && tempFile.length() + 16 < totalBytes) {
+            throw IOException(
+                "MEGA download incomplete (${tempFile.length()} of $totalBytes bytes).",
+            )
+        }
+        if (totalBytes > 0L && tempFile.length() > totalBytes) {
+            // Trim MAC / padding so published file matches original raw size.
+            RandomAccessFile(tempFile, "rw").use { it.setLength(totalBytes) }
+        }
+        onProgress(tempFile.length(), tempFile.length().coerceAtLeast(totalBytes), 0L)
+        return publishDownload(tempFile, resolvedName, resolvedMime, request.subfolder)
+    }
+
+    private fun publishDownload(
+        source: File,
+        displayName: String,
+        mimeType: String,
+        subfolder: String? = null,
+    ): String {
         if (!source.isFile || source.length() <= 0L) {
             throw IOException("Downloaded file was empty.")
         }
         val safeName = safeFileName(displayName)
+        val folder = sanitizeSubfolder(subfolder)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            publishViaMediaStore(source, safeName, mimeType)
+            publishViaMediaStore(source, safeName, mimeType, folder)
         } else {
-            publishViaPublicDir(source, safeName, mimeType)
+            publishViaPublicDir(source, safeName, mimeType, folder)
         }
     }
 
-    private fun publishViaMediaStore(source: File, displayName: String, mimeType: String): String {
+    private fun sanitizeSubfolder(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw
+            .replace(Regex("""[\\/:*?"<>|]"""), "_")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .trim('.')
+            .take(80)
+        return cleaned.takeIf { it.isNotBlank() }
+    }
+
+    private fun publishViaMediaStore(
+        source: File,
+        displayName: String,
+        mimeType: String,
+        subfolder: String? = null,
+    ): String {
         val resolver = context.contentResolver
-        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR"
+        val relativePath = buildString {
+            append(Environment.DIRECTORY_DOWNLOADS)
+            append('/')
+            append(PUBLIC_SUBDIR)
+            if (!subfolder.isNullOrBlank()) {
+                append('/')
+                append(subfolder)
+            }
+        }
         val expected = source.length()
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, uniqueDisplayName(displayName))
@@ -595,11 +705,17 @@ class ParallelDownloadEngine @Inject constructor(
         return uri.toString()
     }
 
-    private fun publishViaPublicDir(source: File, displayName: String, mimeType: String): String {
-        val dir = File(
+    private fun publishViaPublicDir(
+        source: File,
+        displayName: String,
+        mimeType: String,
+        subfolder: String? = null,
+    ): String {
+        val base = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             PUBLIC_SUBDIR,
         )
+        val dir = if (subfolder.isNullOrBlank()) base else File(base, subfolder)
         if (!dir.exists() && !dir.mkdirs()) {
             throw IOException("Could not create the VGallery download folder.")
         }

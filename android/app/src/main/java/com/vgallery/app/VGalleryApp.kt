@@ -12,6 +12,8 @@ import coil3.video.VideoFrameDecoder
 import coil3.request.crossfade
 import com.vgallery.app.data.gallery.scheduleTrashMaintenance
 import com.vgallery.app.di.ApplicationScope
+import com.vgallery.app.util.thumbnail.GridImageThumbFetcher
+import com.vgallery.app.util.thumbnail.GridImageThumbKeyer
 import com.vgallery.app.util.thumbnail.VideoThumbnailFetcher
 import com.vgallery.app.util.thumbnail.VideoThumbnailKeyer
 import dagger.hilt.android.HiltAndroidApp
@@ -53,6 +55,9 @@ class VGalleryApp : Application(), SingletonImageLoader.Factory {
                 // Video tiles use VideoThumbnail data; images keep Coil's native pipeline.
                 add(VideoThumbnailKeyer())
                 add(videoThumbnailFetcherFactory)
+                // Folder/grid stills: MediaStore thumbnails (or subsampled decode) — not full 10MB files.
+                add(GridImageThumbKeyer())
+                add(GridImageThumbFetcher.Factory())
             }
             .memoryCache {
                 MemoryCache.Builder()
@@ -62,7 +67,7 @@ class VGalleryApp : Application(), SingletonImageLoader.Factory {
             .diskCache {
                 DiskCache.Builder()
                     .directory(context.cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(100L * 1024 * 1024)
+                    .maxSizeBytes(250L * 1024 * 1024)
                     .build()
             }
             .crossfade(true)

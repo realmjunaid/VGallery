@@ -6,6 +6,7 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -38,6 +39,7 @@ import com.vgallery.app.data.preferences.AspectRatioMode
 import com.vgallery.app.player.PageState
 import com.vgallery.app.ui.theme.*
 import com.vgallery.app.util.thumbnail.videoThumbnailRequest
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 
 /** Test tags and semantics for [VideoPage] (read by `VideoPageTest`). */
@@ -72,7 +74,9 @@ fun VideoPage(
     onSeekTo: (Long) -> Unit,
     onSliderDragStart: () -> Unit,
     onSliderDragEnd: (Long) -> Unit,
-    onControlsTimeout: () -> Unit
+    onControlsTimeout: () -> Unit,
+    /** Side-swipe / double-tap skip length shown in the ± indicator. */
+    seekSkipSeconds: Int = 10,
 ) {
     val screenWidth = LocalConfiguration.current.screenWidthDp
 
@@ -165,6 +169,29 @@ fun VideoPage(
                             currentOnDoubleTapRight()
                         }
                     }
+                )
+            }
+            // Side swipe: left → −10s, right → +10s (does not fight the vertical pager).
+            .pointerInput(Unit) {
+                var totalDx = 0f
+                val thresholdPx = 48.dp.toPx()
+                detectHorizontalDragGestures(
+                    onDragStart = { totalDx = 0f },
+                    onHorizontalDrag = { _, dragAmount -> totalDx += dragAmount },
+                    onDragCancel = { totalDx = 0f },
+                    onDragEnd = {
+                        when {
+                            totalDx <= -thresholdPx -> {
+                                showSeekLeft.value = true
+                                currentOnDoubleTapLeft()
+                            }
+                            totalDx >= thresholdPx -> {
+                                showSeekRight.value = true
+                                currentOnDoubleTapRight()
+                            }
+                        }
+                        totalDx = 0f
+                    },
                 )
             }
     ) {
@@ -295,11 +322,11 @@ fun VideoPage(
                     tint = Color.White,
                     modifier = Modifier.size(36.dp)
                 )
-                Text("10s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("${seekSkipSeconds}s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
 
-        // Double-tap seek right indicator
+        // Double-tap / swipe seek right indicator
         LaunchedEffect(showSeekRight.value) {
             if (showSeekRight.value) {
                 delay(500)
@@ -321,7 +348,7 @@ fun VideoPage(
                     tint = Color.White,
                     modifier = Modifier.size(36.dp)
                 )
-                Text("10s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("${seekSkipSeconds}s", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
 

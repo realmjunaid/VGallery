@@ -254,7 +254,8 @@ private fun ReelsContent(
                     onSeekTo = { pos -> viewModel.seekTo(pos) },
                     onSliderDragStart = { viewModel.onSliderDragStart() },
                     onSliderDragEnd = { seekPos -> viewModel.onSliderDragEnd(seekPos) },
-                    onControlsTimeout = { viewModel.onControlsTimeout() }
+                    onControlsTimeout = { viewModel.onControlsTimeout() },
+                    seekSkipSeconds = uiState.settings.videoSeekSkipSeconds,
                 )
             } else {
                 ImagePage(

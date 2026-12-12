@@ -15,7 +15,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 <p>
   <img src="https://img.shields.io/badge/Android-9.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 9.0+">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/Android-1.2.9-7C3AED" alt="Android 1.2.9">
+  <img src="https://img.shields.io/badge/Android-1.2.10-7C3AED" alt="Android 1.2.10">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License">
   <img src="https://img.shields.io/badge/Offline-First-22c55e" alt="Offline First">
 </p>
@@ -34,7 +34,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 - **Themes** — System / Dark / Light + accent colours + pure black AMOLED.
 - **Private by design** — nothing leaves your device. No ads, no analytics.
 
-## 📱 Android highlights (1.2.9)
+## 📱 Android highlights (1.2.10)
 
 ### Gallery
 - Edge-to-edge glass chrome (no double status-bar gap)
@@ -45,16 +45,18 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 - Top chrome: Home · omnibox · tab count · ⋮ (no bottom browser nav)
 - **⋮ menu:** quick Back/Forward/Bookmark/Download/Reload row + History, Clear data, Downloads, Bookmarks, Share, Find in page…
 - **New tab page** — Google logo + search + shortcuts (no AI Mode / Incognito)
-- **Tab switcher** — blue `+`, search tabs, card grid, Close all
+- **Tab switcher** — blue `+`, search tabs, square card grid, Close all
+- Pull down at page top to reload; HTML5 video fullscreen on streaming sites
 - Long-press links → Open in new tab / Copy / Download / Share
 - **Popup sites** with downloads; browser stays alive across Photos/Video tabs
 
 ### Downloads (all-in-one manager)
 - 1DM-style tabs: ALL / DOWNLOADING / FINISHED / ERROR
-- **+ FAB** — Add link, From clipboard, Import text file
+- **+ FAB** — Add link, From clipboard, Import text file, Gallery album (multi-page post → one folder)
+- Browser media grabber (original/raw quality; select then download)
 - HTTP parallel downloads (lightweight — BitTorrent removed)
 - Background continue when minimized (foreground service); full close → pause; Resume from offset
-- Original filenames; Wi‑Fi only; speed limit; Properties sheet; → `Download/VGallery`
+- Original filenames; Wi‑Fi only; speed limit; Properties sheet; → `Download/VGallery` (albums under post title)
 
 ### Settings & backup
 - Appearance, autoplay, group similar folders, Trash, Tag folders, updates
@@ -63,8 +65,8 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 ## 📥 Download & Install
 
 ### Android
-1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.2.9**)
-2. Download `vgallery_v1.2.9-release.apk`
+1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.2.10**)
+2. Download `vgallery_v1.2.10-release.apk`
 3. Install and allow photo access (and notifications if you want download progress in the shade). Requires **Android 9+**.
 
 ### Windows
@@ -112,7 +114,7 @@ The installer will be in:
 cd android
 ./gradlew :app:assembleRelease
 ```
-APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.2.9-release.apk`).
+APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.2.10-release.apk`).
 
 ## 📄 License
 

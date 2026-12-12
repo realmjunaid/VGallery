@@ -269,10 +269,10 @@ private fun LandscapePagerContent(
                         val screenWidthPx = screenWidth * density
                         if (tapX < screenWidthPx / 2) {
                             showSeekLeft.value = true
-                            viewModel.seekBackward(10_000)
+                            viewModel.seekBackward()
                         } else {
                             showSeekRight.value = true
-                            viewModel.seekForward(10_000)
+                            viewModel.seekForward()
                         }
                     }
                 )
@@ -369,7 +369,12 @@ private fun LandscapePagerContent(
                 ) {
                     Icon(imageVector = Icons.Filled.FastRewind, contentDescription = null, tint = Color.White)
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("10s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        "${uiState.settings.videoSeekSkipSeconds}s",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                    )
                 }
             }
         }
@@ -391,7 +396,12 @@ private fun LandscapePagerContent(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                    Text("10s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        "${uiState.settings.videoSeekSkipSeconds}s",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                    )
                     Spacer(modifier = Modifier.width(4.dp))
                     Icon(imageVector = Icons.Filled.FastForward, contentDescription = null, tint = Color.White)
                 }
@@ -619,7 +629,7 @@ private fun LandscapePagerContent(
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                             IconButton(
-                                onClick = { viewModel.seekBackward(10_000) },
+                                onClick = { viewModel.seekBackward() },
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
@@ -630,7 +640,7 @@ private fun LandscapePagerContent(
                             }
 
                             IconButton(
-                                onClick = { viewModel.seekForward(10_000) },
+                                onClick = { viewModel.seekForward() },
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(

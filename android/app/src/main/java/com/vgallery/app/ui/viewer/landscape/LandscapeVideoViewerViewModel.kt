@@ -217,13 +217,16 @@ class LandscapeVideoViewerViewModel @Inject constructor(
         _uiState.update { it.copy(isLooping = newLoop) }
     }
 
-    fun seekForward(millis: Long = 10_000) {
-        pool.seekBy(millis)
+    fun seekForward(millis: Long? = null) {
+        pool.seekBy(millis ?: seekSkipMs())
     }
 
-    fun seekBackward(millis: Long = 10_000) {
-        pool.seekBy(-millis)
+    fun seekBackward(millis: Long? = null) {
+        pool.seekBy(-(millis ?: seekSkipMs()))
     }
+
+    private fun seekSkipMs(): Long =
+        _uiState.value.settings.videoSeekSkipSeconds.coerceAtLeast(1) * 1_000L
 
     fun seekTo(positionMs: Long) {
         pool.seekTo(positionMs)
