@@ -13,6 +13,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.vgallery.app.ui.main.MainScaffold
 import com.vgallery.app.ui.settings.SettingsScreen
 import com.vgallery.app.ui.trash.TrashScreen
 import com.vgallery.app.ui.viewer.FolderMediaGridScreen
@@ -78,11 +79,7 @@ object AppScreens : VGalleryScreens {
         onPlaySelected: (Uri, Int, Boolean) -> Unit,
         onSettingsClick: () -> Unit,
         onDeviceGalleryClick: () -> Unit,
-    ) = com.vgallery.app.ui.gallery.DeviceGalleryScreen(
-        onBack = {},
-        onSettingsClick = onSettingsClick,
-        isHome = true
-    )
+    ) = MainScaffold(onSettingsClick = onSettingsClick)
 
     @Composable
     override fun Grid(

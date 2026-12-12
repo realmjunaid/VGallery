@@ -16,10 +16,10 @@
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
     <!--
-      The app's only network use: asking GitHub (and, as a fallback, GitLab) for the newest release
-      tag, and downloading that release's APK. No analytics, no ads, no account, nothing uploaded.
-      The check is throttled, runs only when the user leaves it on, and can be turned off in
-      Settings — see data/update/UpdateManager.kt.
+      Network: in-app browser page loads, parallel downloads to Download/VGallery, and asking
+      GitHub (and, as a fallback, GitLab) for the newest release tag plus that release's APK.
+      No analytics, no ads, no account, nothing uploaded. The update check is throttled, runs
+      only when the user leaves it on, and can be turned off in Settings — see UpdateManager.kt.
     -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Installing the downloaded APK still needs the user's per-app consent in system settings. -->

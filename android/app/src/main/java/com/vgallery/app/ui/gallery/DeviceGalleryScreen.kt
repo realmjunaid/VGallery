@@ -197,9 +197,14 @@ fun DeviceGalleryScreen(
     onBack: () -> Unit,
     onSettingsClick: () -> Unit = {},
     isHome: Boolean = false,
+    homeTab: HomeTab = HomeTab.PHOTOS,
     viewModel: DeviceGalleryViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
+
+    LaunchedEffect(homeTab) {
+        viewModel.selectTab(homeTab)
+    }
     val context = LocalContext.current
     var viewerIndex by remember { mutableIntStateOf(-1) }
     // One continuous feed for everything: photos, GIFs, animated WebPs, videos.
@@ -454,12 +459,6 @@ fun DeviceGalleryScreen(
                     // Tabs stay visible even when a tab has nothing, so an empty Photos
                     // tab can never trap you away from the Videos tab.
                     Column(modifier = Modifier.fillMaxSize()) {
-                        if (isHome) {
-                            HomeTabs(
-                                selected = uiState.selectedTab,
-                                onSelect = { viewModel.selectTab(it) }
-                            )
-                        }
                         if (uiState.albums.isEmpty()) {
                             EmptyState(
                                 message = "No ${uiState.selectedTab.label.lowercase()} found on this device"
