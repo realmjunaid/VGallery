@@ -21,7 +21,8 @@
 # WorkManager instantiates workers by the class named in the WorkRequest.
 -keep class * extends androidx.work.ListenableWorker { *; }
 
-# libtorrent4j JNI
+# libtorrent4j JNI — keep the full package; UnsatisfiedLinkError must surface as FAILED, not crash.
+-keep class org.libtorrent4j.** { *; }
 -keep class org.libtorrent4j.swig.libtorrent_jni { *; }
 -keep class org.libtorrent4j.swig.** { *; }
 -dontwarn org.libtorrent4j.**

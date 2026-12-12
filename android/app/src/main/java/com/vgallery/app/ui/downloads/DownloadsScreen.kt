@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
@@ -119,6 +120,8 @@ private enum class DownloadsTab { ALL, DOWNLOADING, FINISHED, ERROR }
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DownloadsScreen(
+    /** Open a page or download URL in the in-app browser (Properties link taps). */
+    onOpenUrl: (String) -> Unit = {},
     viewModel: DownloadsViewModel = hiltViewModel(),
 ) {
     val items by viewModel.items.collectAsStateWithLifecycle()
@@ -553,6 +556,10 @@ fun DownloadsScreen(
                 openDownload(context, item)
                 propertiesItem = null
             },
+            onOpenUrl = { url ->
+                propertiesItem = null
+                onOpenUrl(url)
+            },
         )
     }
 
@@ -908,6 +915,15 @@ private fun DmDownloadRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                if (item.extracted) {
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Filled.Unarchive,
+                        contentDescription = "Extracted",
+                        tint = DmAccent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
                 Spacer(Modifier.width(4.dp))
                 Text("(Resume: ", color = DmMuted, fontSize = 11.sp)
                 Text(
@@ -1043,6 +1059,7 @@ private fun PropertiesDialog(
     onDismiss: () -> Unit,
     onShare: () -> Unit,
     onOpen: () -> Unit,
+    onOpenUrl: (String) -> Unit = {},
 ) {
     val path = remember(item.localUri) {
         item.localUri?.let { uri ->
@@ -1092,8 +1109,21 @@ private fun PropertiesDialog(
                     .verticalScroll(rememberScrollState()),
             ) {
                 PropRow("Name", item.fileName)
-                PropRow("Download page", item.referer?.takeIf { it.isNotBlank() } ?: "—")
-                PropRow("Download link", item.url)
+                PropRow(
+                    label = "Download page",
+                    value = item.referer?.takeIf { it.isNotBlank() } ?: "—",
+                    clickable = !item.referer.isNullOrBlank(),
+                    onClick = { item.referer?.takeIf { it.isNotBlank() }?.let(onOpenUrl) },
+                )
+                PropRow(
+                    label = "Download link",
+                    value = item.url,
+                    clickable = item.url.isNotBlank() &&
+                        (item.url.startsWith("http://", true) ||
+                            item.url.startsWith("https://", true) ||
+                            item.url.startsWith("magnet:", true)),
+                    onClick = { onOpenUrl(item.url) },
+                )
                 PropRow("Path", path)
                 PropRow("Wifi only", if (wifiOnly) "Yes" else "No")
                 PropRow("Resume", "Yes")
@@ -1150,11 +1180,23 @@ private fun PropertiesDialog(
 }
 
 @Composable
-private fun PropRow(label: String, value: String) {
+private fun PropRow(
+    label: String,
+    value: String,
+    clickable: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 3.dp),
+            .padding(vertical = 3.dp)
+            .then(
+                if (clickable && onClick != null) {
+                    Modifier.clickable(onClick = onClick)
+                } else {
+                    Modifier
+                },
+            ),
         verticalAlignment = Alignment.Top,
     ) {
         Text(
@@ -1165,7 +1207,7 @@ private fun PropRow(label: String, value: String) {
         )
         Text(
             text = value,
-            color = DmText,
+            color = if (clickable) DmAccent else DmText,
             fontSize = 12.sp,
             modifier = Modifier.weight(1f),
         )

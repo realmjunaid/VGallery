@@ -44,9 +44,20 @@ class TorrentEngine @Inject constructor(
     private val jobs = ConcurrentHashMap<String, Job>()
 
     private fun ensureSession(): SessionManager = synchronized(sessionLock) {
-        session ?: SessionManager().also { sm ->
-            sm.start()
-            session = sm
+        session ?: try {
+            SessionManager().also { sm ->
+                sm.start()
+                session = sm
+            }
+        } catch (e: UnsatisfiedLinkError) {
+            throw IOException(
+                "Torrent engine unavailable on this device (native library missing).",
+                e,
+            )
+        } catch (e: NoClassDefFoundError) {
+            throw IOException("Torrent engine unavailable on this device.", e)
+        } catch (e: Exception) {
+            throw IOException(e.message?.takeIf { it.isNotBlank() } ?: "Could not start torrent engine.", e)
         }
     }
 

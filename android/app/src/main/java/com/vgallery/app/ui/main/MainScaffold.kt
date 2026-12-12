@@ -89,6 +89,7 @@ fun MainScaffold(
     var showBottomBar by rememberSaveable { mutableStateOf(true) }
     var browserKeptAlive by rememberSaveable { mutableStateOf(false) }
     var downloadsKeptAlive by rememberSaveable { mutableStateOf(false) }
+    var pendingBrowserUrl by remember { mutableStateOf<String?>(null) }
     val openDownloadsTick by DownloadNotifier.openDownloadsSignal.collectAsStateWithLifecycle()
 
     LaunchedEffect(openDownloadsTick) {
@@ -157,13 +158,21 @@ fun MainScaffold(
                     BrowserScreen(
                         onOpenDownloads = { destination = MainDestination.DOWNLOADS },
                         isActive = destination == MainDestination.BROWSER,
+                        pendingOpenUrl = pendingBrowserUrl,
+                        onPendingOpenUrlConsumed = { pendingBrowserUrl = null },
                     )
                 }
             }
 
             if (downloadsKeptAlive) {
                 KeptAliveLayer(visible = destination == MainDestination.DOWNLOADS) {
-                    DownloadsScreen()
+                    DownloadsScreen(
+                        onOpenUrl = { url ->
+                            pendingBrowserUrl = url
+                            browserKeptAlive = true
+                            destination = MainDestination.BROWSER
+                        },
+                    )
                 }
             }
         }

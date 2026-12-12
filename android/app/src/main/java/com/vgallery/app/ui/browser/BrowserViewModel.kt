@@ -32,6 +32,8 @@ data class BrowserTab(
     val url: String = BrowserViewModel.DEFAULT_HOME_URL,
     val title: String = "New tab",
     val muted: Boolean = false,
+    /** Absolute path to a JPEG preview captured for the tab switcher, if any. */
+    val previewPath: String? = null,
 )
 
 data class BrowserUiState(
@@ -47,6 +49,8 @@ data class BrowserUiState(
     val adBlockEnabled: Boolean = true,
     val showTabSwitcher: Boolean = false,
     val pendingLoadUrl: String? = null,
+    /** Short one-shot status line (bookmark saved, etc.). */
+    val statusToast: String? = null,
     val downloadQueuedMessage: String? = null,
     val pendingDownload: PendingDownloadConfirm? = null,
     val showFindInPage: Boolean = false,
@@ -282,8 +286,33 @@ class BrowserViewModel @Inject constructor(
 
     fun toggleAdBlock() {
         val next = !_uiState.value.adBlockEnabled
-        _uiState.update { it.copy(adBlockEnabled = next) }
+        _uiState.update {
+            it.copy(
+                adBlockEnabled = next,
+                statusToast = if (next) "Ad blocker on" else "Ad blocker off",
+            )
+        }
         viewModelScope.launch { preferences.setBrowserAdBlockEnabled(next) }
+    }
+
+    /** Background tab navigated — update that tab's url/title without stealing the omnibox. */
+    fun onTabNavigated(tabId: String, url: String?, title: String?) {
+        val display = url?.takeIf { it.isNotBlank() && it != "about:blank" } ?: return
+        val label = title?.trim()?.takeIf { it.isNotBlank() }
+        _uiState.update { state ->
+            val isActive = tabId == state.activeTabId
+            state.copy(
+                addressBar = if (isActive) display else state.addressBar,
+                pageTitle = if (isActive) (label ?: state.pageTitle) else state.pageTitle,
+                tabs = state.tabs.map { tab ->
+                    if (tab.id != tabId) tab
+                    else tab.copy(
+                        url = display,
+                        title = label ?: tab.title,
+                    )
+                },
+            )
+        }
     }
 
     fun toggleAdBlockExceptionForCurrentHost() {
@@ -378,6 +407,8 @@ class BrowserViewModel @Inject constructor(
             _uiState.update { it.copy(showTabSwitcher = false) }
             return
         }
+        // Do NOT set pendingLoadUrl — each tab keeps its own WebView so switching
+        // must not reload. Address/title come from the tab model (updated as it navigates).
         _uiState.update {
             it.copy(
                 activeTabId = tab.id,
@@ -385,7 +416,7 @@ class BrowserViewModel @Inject constructor(
                 pageTitle = tab.title,
                 canGoBack = false,
                 canGoForward = false,
-                pendingLoadUrl = tab.url,
+                pendingLoadUrl = null,
                 showTabSwitcher = false,
                 readerMode = false,
             )
@@ -394,6 +425,9 @@ class BrowserViewModel @Inject constructor(
 
     fun closeTab(id: String) {
         val state = _uiState.value
+        state.tabs.find { it.id == id }?.previewPath?.let { path ->
+            runCatching { File(path).delete() }
+        }
         if (state.tabs.size <= 1) {
             val tab = BrowserTab()
             _uiState.update {
@@ -416,14 +450,31 @@ class BrowserViewModel @Inject constructor(
         } else {
             remaining.first { it.id == state.activeTabId }
         }
+        // Switching to an existing tab must not force loadUrl — its WebView stays alive.
         _uiState.update {
             it.copy(
                 tabs = remaining,
                 activeTabId = next.id,
                 addressBar = next.url,
                 pageTitle = next.title,
-                pendingLoadUrl = if (switching) next.url else null,
+                pendingLoadUrl = null,
                 showTabSwitcher = remaining.size > 1,
+            )
+        }
+    }
+
+    fun setTabPreview(tabId: String, previewPath: String?) {
+        _uiState.update { state ->
+            state.copy(
+                tabs = state.tabs.map { tab ->
+                    if (tab.id != tabId) tab
+                    else {
+                        if (tab.previewPath != null && tab.previewPath != previewPath) {
+                            runCatching { File(tab.previewPath).delete() }
+                        }
+                        tab.copy(previewPath = previewPath)
+                    }
+                },
             )
         }
     }
@@ -503,7 +554,7 @@ class BrowserViewModel @Inject constructor(
     fun addBookmarkCurrent() {
         val state = _uiState.value
         val url = state.addressBar
-        if (url.isBlank()) return
+        if (url.isBlank() || isNewTabPage(url)) return
         val bookmark = BrowserBookmark(
             id = UUID.randomUUID().toString(),
             title = state.pageTitle.ifBlank { hostLabel(url) },
@@ -511,6 +562,15 @@ class BrowserViewModel @Inject constructor(
         )
         val next = (listOf(bookmark) + state.bookmarks.filterNot { it.url == url }).take(100)
         persistBookmarks(next)
+        _uiState.update { it.copy(statusToast = "Bookmark saved") }
+    }
+
+    fun clearStatusToast() {
+        _uiState.update { it.copy(statusToast = null) }
+    }
+
+    fun showStatusToast(message: String) {
+        _uiState.update { it.copy(statusToast = message) }
     }
 
     fun removeBookmark(id: String) {
@@ -541,6 +601,7 @@ class BrowserViewModel @Inject constructor(
         val next = (listOf(page) + _uiState.value.savedPages.filterNot { it.url == url })
             .take(MAX_SAVED_PAGES)
         persistSavedPages(next)
+        _uiState.update { it.copy(statusToast = "Page saved") }
     }
 
     fun removeSavedPage(id: String) {
@@ -646,21 +707,32 @@ class BrowserViewModel @Inject constructor(
         }
     }
 
-    fun newTabWithUrl(url: String) {
+    /**
+     * @param switchToTab when false (e.g. open-from-popup), the new tab is created in the
+     * background and the current page / popup stay as they are.
+     */
+    fun newTabWithUrl(url: String, switchToTab: Boolean = true) {
         val normalized = normalizeUrl(url)
         val tab = BrowserTab(url = normalized, title = hostLabel(normalized))
         _uiState.update { state ->
-            state.copy(
-                tabs = state.tabs + tab,
-                activeTabId = tab.id,
-                addressBar = normalized,
-                pageTitle = tab.title,
-                canGoBack = false,
-                canGoForward = false,
-                pendingLoadUrl = normalized,
-                showTabSwitcher = false,
-                readerMode = false,
-            )
+            if (!switchToTab) {
+                state.copy(
+                    tabs = state.tabs + tab,
+                    showTabSwitcher = false,
+                )
+            } else {
+                state.copy(
+                    tabs = state.tabs + tab,
+                    activeTabId = tab.id,
+                    addressBar = normalized,
+                    pageTitle = tab.title,
+                    canGoBack = false,
+                    canGoForward = false,
+                    pendingLoadUrl = normalized,
+                    showTabSwitcher = false,
+                    readerMode = false,
+                )
+            }
         }
     }
 

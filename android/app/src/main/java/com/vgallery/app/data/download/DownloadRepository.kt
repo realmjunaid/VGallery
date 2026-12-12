@@ -53,6 +53,8 @@ class DownloadRepository @Inject constructor(
     private val requestExtras = ConcurrentHashMap<String, DownloadRequest>()
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val lastPersistAt = ConcurrentHashMap<String, AtomicLong>()
+    /** Ids that already received one automatic retry after a transient HTTP failure. */
+    private val autoRetried = ConcurrentHashMap.newKeySet<String>()
     private val scheduleMutex = Mutex()
     private var runningCount = 0
     @Volatile private var wifiOnly = false
@@ -672,25 +674,47 @@ class DownloadRepository @Inject constructor(
         } catch (e: IOException) {
             val msg = e.message.orEmpty()
             val soft403 = msg.contains("403") || msg.contains("Forbidden", ignoreCase = true)
+            val diskFull = msg.contains("ENOSPC", ignoreCase = true) ||
+                msg.contains("No space", ignoreCase = true)
             patch(id) {
                 it.copy(
                     status = DownloadStatus.FAILED,
-                    errorMessage = if (soft403) {
-                        "Blocked (403). Retry refreshes cookies from the browser."
-                    } else {
-                        e.message?.takeIf { m -> m.isNotBlank() } ?: "The download failed."
+                    errorMessage = when {
+                        soft403 -> "Blocked (403). Retry refreshes cookies from the browser."
+                        diskFull -> "Storage full. Free space and retry."
+                        else -> e.message?.takeIf { m -> m.isNotBlank() } ?: "The download failed."
                     },
                     speedBytesPerSec = 0L,
                     updatedAt = System.currentTimeMillis(),
                 )
             }
             notifier.cancel(id)
+            // One soft auto-retry for transient HTTP failures (not torrents / 403 / disk).
+            if (!torrent && !soft403 && !diskFull && autoRetried.add(id)) {
+                scope.launch {
+                    delay(2_000L)
+                    val latest = _items.value.firstOrNull { it.id == id } ?: return@launch
+                    if (latest.status == DownloadStatus.FAILED) retry(id)
+                }
+            }
         } catch (e: Exception) {
             patch(id) {
                 it.copy(
                     status = DownloadStatus.FAILED,
                     errorMessage = e.message?.takeIf { msg -> msg.isNotBlank() }
                         ?: "The download failed.",
+                    speedBytesPerSec = 0L,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            }
+            notifier.cancel(id)
+        } catch (e: Throwable) {
+            // Native torrent / JNI failures are often LinkageError, not Exception.
+            patch(id) {
+                it.copy(
+                    status = DownloadStatus.FAILED,
+                    errorMessage = e.message?.takeIf { msg -> msg.isNotBlank() }
+                        ?: "Torrent engine failed on this device.",
                     speedBytesPerSec = 0L,
                     updatedAt = System.currentTimeMillis(),
                 )
@@ -753,7 +777,7 @@ class DownloadRepository @Inject constructor(
 
 
     private companion object {
-        const val MAX_CONCURRENT = 3
+        const val MAX_CONCURRENT = 4
         const val PERSIST_THROTTLE_MS = 500L
     }
 }
