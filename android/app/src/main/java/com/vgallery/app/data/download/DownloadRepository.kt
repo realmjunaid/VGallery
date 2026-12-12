@@ -37,7 +37,6 @@ class DownloadRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val store: DownloadStore,
     private val engine: ParallelDownloadEngine,
-    private val torrentEngine: TorrentEngine,
     private val network: DownloadNetwork,
     private val notifier: DownloadNotifier,
     private val preferences: AppPreferences,
@@ -83,25 +82,21 @@ class DownloadRepository @Inject constructor(
 
     fun enqueue(request: DownloadRequest, allowDuplicate: Boolean = false) {
         scope.launch {
-            val torrent = isTorrentFileUrl(request.url, request.mimeType, request.fileName) ||
-                request.category == DownloadCategory.TORRENT
-            val mime = when {
-                torrent && request.mimeType.isNullOrBlank() -> "application/x-bittorrent"
-                else -> request.mimeType
+            val url = request.url.trim()
+            if (url.startsWith("magnet:", ignoreCase = true)) {
+                _toast.tryEmit("Torrent / magnet links are not supported")
+                return@launch
             }
+            val mime = request.mimeType
             val fileName = request.fileName?.takeIf { it.isNotBlank() }
-                ?: when {
-                    isMagnetUrl(request.url) ->
-                        DownloadFileNames.magnetDisplayName(request.url) ?: "Torrent download"
-                    else -> DownloadFileNames.resolve(
-                        url = request.url,
-                        contentDisposition = null,
-                        mimeType = mime,
-                    )
-                }
+                ?: DownloadFileNames.resolve(
+                    url = url,
+                    contentDisposition = null,
+                    mimeType = mime,
+                )
             if (!allowDuplicate) {
                 val activeDup = _items.value.firstOrNull { existing ->
-                    existing.url == request.url &&
+                    existing.url == url &&
                         existing.status in setOf(
                             DownloadStatus.QUEUED,
                             DownloadStatus.RUNNING,
@@ -113,7 +108,7 @@ class DownloadRepository @Inject constructor(
                     return@launch
                 }
                 val completedDup = _items.value.firstOrNull {
-                    it.url == request.url && it.status == DownloadStatus.COMPLETED
+                    it.url == url && it.status == DownloadStatus.COMPLETED
                 }
                 if (completedDup != null) {
                     _toast.tryEmit("Already downloaded: ${completedDup.fileName}")
@@ -122,13 +117,10 @@ class DownloadRepository @Inject constructor(
             }
             val now = System.currentTimeMillis()
             val id = UUID.randomUUID().toString()
-            val category = when {
-                torrent -> DownloadCategory.TORRENT
-                else -> request.category ?: guessCategory(fileName, mime)
-            }
+            val category = request.category ?: guessCategory(fileName, mime)
             val item = DownloadItem(
                 id = id,
-                url = request.url,
+                url = url,
                 fileName = fileName,
                 mimeType = mime,
                 status = DownloadStatus.QUEUED,
@@ -146,15 +138,14 @@ class DownloadRepository @Inject constructor(
                 referer = request.referer,
             )
             requestExtras[id] = request.copy(
+                url = url,
                 fileName = fileName,
                 mimeType = mime,
                 category = category,
             )
             _items.value = store.append(item)
             notifier.notifyProgress(item)
-            _toast.tryEmit(
-                if (torrent) "Torrent added: $fileName" else "Download added: $fileName",
-            )
+            _toast.tryEmit("Download added: $fileName")
             pumpQueue()
         }
     }
@@ -178,7 +169,7 @@ class DownloadRepository @Inject constructor(
                 )
             }
             if (current.status == DownloadStatus.RUNNING) {
-                if (current.isTorrentDownload()) torrentEngine.pause(id) else engine.pause(id)
+                engine.pause(id)
             }
             syncForegroundService()
         }
@@ -204,7 +195,7 @@ class DownloadRepository @Inject constructor(
                     )
                 }
                 if (item.status == DownloadStatus.RUNNING) {
-                    if (item.isTorrentDownload()) torrentEngine.pause(item.id) else engine.pause(item.id)
+                    engine.pause(item.id)
                 }
             }
             store.save(_items.value)
@@ -297,7 +288,7 @@ class DownloadRepository @Inject constructor(
         scope.launch {
             val current = _items.value.firstOrNull { it.id == id }
             activeJobs.remove(id)?.cancel()
-            if (current?.isTorrentDownload() == true) torrentEngine.cancel(id) else engine.cancel(id)
+            engine.cancel(id)
             requestExtras.remove(id)
             notifier.cancel(id)
             patch(id) {
@@ -363,7 +354,7 @@ class DownloadRepository @Inject constructor(
             val targets = _items.value.filter { it.id in idSet }
             targets.forEach { item ->
                 activeJobs.remove(item.id)?.cancel()
-                if (item.isTorrentDownload()) torrentEngine.cancel(item.id) else engine.cancel(item.id)
+                engine.cancel(item.id)
                 requestExtras.remove(item.id)
                 notifier.cancel(item.id)
                 if (deleteFromStorage) {
@@ -572,8 +563,6 @@ class DownloadRepository @Inject constructor(
 
     private suspend fun runDownload(id: String, request: DownloadRequest) {
         val snapshot = _items.value.firstOrNull { it.id == id } ?: return
-        val torrent = snapshot.isTorrentDownload() ||
-            isTorrentFileUrl(request.url, request.mimeType, request.fileName)
         try {
             val onProgress: DownloadProgressCallback = { bytes, total, speed ->
                 val now = System.currentTimeMillis()
@@ -603,35 +592,19 @@ class DownloadRepository @Inject constructor(
                         it.copy(
                             fileName = name,
                             mimeType = mime ?: it.mimeType,
-                            category = if (torrent) {
-                                DownloadCategory.TORRENT
-                            } else {
-                                guessCategory(name, mime ?: it.mimeType)
-                            },
+                            category = guessCategory(name, mime ?: it.mimeType),
                         )
                     }
                 }
             }
-            val localUri = if (torrent) {
-                val path = torrentEngine.download(
-                    id = id,
-                    sourceUrl = request.url,
-                    suggestedName = request.fileName ?: snapshot.fileName,
-                    onProgress = onProgress,
-                    onMetaResolved = onMeta,
-                )
-                // Prefer file:// so open/share works without MediaStore for torrent payloads.
-                Uri.fromFile(java.io.File(path)).toString()
-            } else {
-                engine.download(
-                    item = snapshot,
-                    request = request,
-                    onProgress = onProgress,
-                    onMetaResolved = onMeta,
-                )
-            }
+            val localUri = engine.download(
+                item = snapshot,
+                request = request,
+                onProgress = onProgress,
+                onMetaResolved = onMeta,
+            )
             lastPersistAt.remove(id)
-            if (!torrent) engine.deleteWorkDir(id)
+            engine.deleteWorkDir(id)
             requestExtras.remove(id)
             patch(id) {
                 it.copy(
@@ -689,8 +662,7 @@ class DownloadRepository @Inject constructor(
                 )
             }
             notifier.cancel(id)
-            // One soft auto-retry for transient HTTP failures (not torrents / 403 / disk).
-            if (!torrent && !soft403 && !diskFull && autoRetried.add(id)) {
+            if (!soft403 && !diskFull && autoRetried.add(id)) {
                 scope.launch {
                     delay(2_000L)
                     val latest = _items.value.firstOrNull { it.id == id } ?: return@launch
@@ -703,18 +675,6 @@ class DownloadRepository @Inject constructor(
                     status = DownloadStatus.FAILED,
                     errorMessage = e.message?.takeIf { msg -> msg.isNotBlank() }
                         ?: "The download failed.",
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-            notifier.cancel(id)
-        } catch (e: Throwable) {
-            // Native torrent / JNI failures are often LinkageError, not Exception.
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.FAILED,
-                    errorMessage = e.message?.takeIf { msg -> msg.isNotBlank() }
-                        ?: "Torrent engine failed on this device.",
                     speedBytesPerSec = 0L,
                     updatedAt = System.currentTimeMillis(),
                 )

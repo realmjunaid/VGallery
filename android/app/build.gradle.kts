@@ -41,7 +41,7 @@ val missingReleaseSigning: List<String> = buildList {
 }
 
 /** Single place for the version: also names the APK file (vgallery_vX.Y.Z.apk). */
-val APP_VERSION_NAME = "1.2.8"
+val APP_VERSION_NAME = "1.2.9"
 
 android {
     namespace = "com.vgallery.app"
@@ -58,12 +58,11 @@ android {
 
     defaultConfig {
         applicationId = "com.vgallery.app"
-        // libtorrent4j 2.1.x requires API 28+ for in-app torrent downloads.
         minSdk = 28
         targetSdk = 36
         // VGallery starts fresh: new package identity, first version.
         // Bump APP_VERSION_NAME (and code) here; the APK file is named from it below.
-        versionCode = 32
+        versionCode = 33
         versionName = APP_VERSION_NAME
     }
 
@@ -209,11 +208,6 @@ dependencies {
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.webkit)
-
-    // In-app BitTorrent (magnet + .torrent). One artifact per ABI; AGP merges .so files.
-    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
-    implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-39")
-    implementation("org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-39")
 
     // Unit tests (JVM + Robolectric)
     testImplementation(composeBom)

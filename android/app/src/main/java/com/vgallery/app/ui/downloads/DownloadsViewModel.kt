@@ -3,12 +3,9 @@ package com.vgallery.app.ui.downloads
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vgallery.app.data.download.DownloadCategory
-import com.vgallery.app.data.download.DownloadFileNames
 import com.vgallery.app.data.download.DownloadItem
 import com.vgallery.app.data.download.DownloadRepository
 import com.vgallery.app.data.download.DownloadRequest
-import com.vgallery.app.data.download.isMagnetUrl
-import com.vgallery.app.data.download.isTorrentFileUrl
 import com.vgallery.app.data.preferences.AppPreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
@@ -38,9 +35,7 @@ class DownloadsViewModel @Inject constructor(
     fun cancel(id: String) = repository.cancel(id)
     fun retry(id: String) = repository.retry(id)
 
-    /**
-     * Manual add from the 1DM-style dialog: HTTP, magnet, `.torrent` URL, or local torrent path.
-     */
+    /** Manual add from the FAB dialog: HTTP(S) download links only. */
     fun addLink(
         rawUrl: String,
         fileName: String? = null,
@@ -52,16 +47,11 @@ class DownloadsViewModel @Inject constructor(
         if (wifiOnlyThis == true) {
             repository.setWifiOnly(true)
         }
-        val torrent = isMagnetUrl(url) || isTorrentFileUrl(url, null, fileName)
-        val resolvedName = fileName?.takeIf { it.isNotBlank() }
-            ?: if (isMagnetUrl(url)) DownloadFileNames.magnetDisplayName(url) else null
         repository.enqueue(
             DownloadRequest(
                 url = url,
-                fileName = resolvedName,
-                mimeType = if (torrent) "application/x-bittorrent" else null,
+                fileName = fileName?.takeIf { it.isNotBlank() },
                 referer = referer?.takeIf { it.isNotBlank() },
-                category = if (torrent) DownloadCategory.TORRENT else null,
             ),
         )
     }
@@ -70,10 +60,7 @@ class DownloadsViewModel @Inject constructor(
         text.lineSequence()
             .map { it.trim() }
             .filter { line ->
-                line.startsWith("http://", true) ||
-                    line.startsWith("https://", true) ||
-                    line.startsWith("magnet:", true) ||
-                    line.endsWith(".torrent", true)
+                line.startsWith("http://", true) || line.startsWith("https://", true)
             }
             .forEach { addLink(it) }
     }

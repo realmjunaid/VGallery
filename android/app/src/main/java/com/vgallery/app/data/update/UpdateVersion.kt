@@ -18,15 +18,18 @@ const val UPDATE_RELEASE_API = "https://api.github.com/repos/$UPDATE_REPO/releas
  */
 const val UPDATE_RELEASE_ATOM = "https://github.com/$UPDATE_REPO/releases.atom"
 
-/** The GitLab mirror's releases, asked only when GitHub cannot answer. */
-const val UPDATE_GITLAB_API = "https://gitlab.com/api/v4/projects/realmjunaid%2Fvgallery/releases"
+/** GitLab project path (URL-encoded) — same repo mirrored for update fallback + APK hosting. */
+const val UPDATE_GITLAB_PROJECT = "realmjunaid%2Fvgallery"
+
+/** The GitLab mirror's releases (includes uploaded APK links when published there). */
+const val UPDATE_GITLAB_API = "https://gitlab.com/api/v4/projects/$UPDATE_GITLAB_PROJECT/releases"
 
 /**
- * The mirror's tags. A tag is pushed to GitLab with every release even when no GitLab *release* is
- * created there, so this is what keeps the check working when GitHub's API is rate limited.
+ * The mirror's tags. Tags are pushed with every release so this keeps the check working when
+ * GitHub's API is rate limited, even before a GitLab *release* object exists.
  */
 const val UPDATE_GITLAB_TAGS_API =
-    "https://gitlab.com/api/v4/projects/realmjunaid%2Fvgallery/repository/tags?per_page=30"
+    "https://gitlab.com/api/v4/projects/$UPDATE_GITLAB_PROJECT/repository/tags?per_page=50"
 
 /** Downloads, the APK, and installs are refused on anything but HTTPS. */
 const val UPDATE_HTTPS_PREFIX = "https://"
@@ -146,14 +149,28 @@ fun isTrustedDownloadUrl(url: String?): Boolean {
     return TRUSTED_HOSTS.any { host -> url.startsWith("$UPDATE_HTTPS_PREFIX$host/") }
 }
 
-/**
- * The download URL for a release whose assets we cannot enumerate (the GitLab fallback). GitHub is
- * still the host: the same tag is pushed to both remotes, and only GitHub carries the APK.
- */
+/** GitHub release asset URL for [versionName] under [tag]. */
 fun githubApkUrl(tag: String, versionName: String): String =
     "$UPDATE_HTTPS_PREFIX$GITHUB_HOST/$UPDATE_REPO/releases/download/$tag/${releaseApkName(versionName)}"
 
-/** GitHub itself, the object host its asset downloads redirect to, and the GitLab mirror. */
-private val TRUSTED_HOSTS = listOf(GITHUB_HOST, "objects.githubusercontent.com", "gitlab.com")
+/**
+ * GitLab release permalink for an uploaded APK (`glab release create … file.apk`).
+ * Used when GitHub assets cannot be listed; the same file is published on both hosts.
+ */
+fun gitlabApkUrl(tag: String, versionName: String): String =
+    "$UPDATE_HTTPS_PREFIX$GITLAB_HOST/$UPDATE_REPO/-/releases/$tag/downloads/${releaseApkName(versionName)}"
+
+/** Prefer a live asset URL, else GitHub download, else GitLab download. */
+fun preferredApkUrl(assetUrl: String?, tag: String, versionName: String): String =
+    assetUrl?.takeIf(::isTrustedDownloadUrl)
+        ?: githubApkUrl(tag, versionName)
+
+/** GitHub itself, its object CDN, and the GitLab mirror (releases + uploads). */
+private val TRUSTED_HOSTS = listOf(
+    GITHUB_HOST,
+    "objects.githubusercontent.com",
+    GITLAB_HOST,
+)
 
 private const val GITHUB_HOST = "github.com"
+private const val GITLAB_HOST = "gitlab.com"

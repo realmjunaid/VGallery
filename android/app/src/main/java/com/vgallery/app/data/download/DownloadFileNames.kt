@@ -110,19 +110,8 @@ object DownloadFileNames {
                 mimeType.contains("pdf", true) -> "pdf"
                 mimeType.contains("zip", true) -> "zip"
                 mimeType.contains("apk", true) -> "apk"
-                mimeType.contains("bittorrent", true) -> "torrent"
                 else -> null
             }
-    }
-
-    /** Best-effort display name from a magnet `dn=` (display name) parameter. */
-    fun magnetDisplayName(magnetUrl: String): String? {
-        val raw = Regex("""[?&]dn=([^&]+)""", RegexOption.IGNORE_CASE)
-            .find(magnetUrl)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?: return null
-        return decodeUrl(raw).trim().takeIf { it.isNotBlank() }?.let { sanitize(it) }
     }
 
     private fun decodeUrl(value: String): String =

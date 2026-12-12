@@ -760,30 +760,24 @@ class BrowserViewModel @Inject constructor(
         referer: String? = null,
         contentLength: Long = -1L,
     ) {
-        val torrent = com.vgallery.app.data.download.isMagnetUrl(url) ||
-            com.vgallery.app.data.download.isTorrentFileUrl(url, mimeType, suggestedFileName)
-        val resolvedMime = when {
-            torrent && mimeType.isNullOrBlank() -> "application/x-bittorrent"
-            else -> mimeType
+        if (url.trim().startsWith("magnet:", ignoreCase = true)) {
+            _uiState.update {
+                it.copy(downloadQueuedMessage = "Torrent / magnet links are not supported")
+            }
+            return
         }
-        val fileName = when {
-            com.vgallery.app.data.download.isMagnetUrl(url) ->
-                suggestedFileName?.takeIf { it.isNotBlank() }
-                    ?: DownloadFileNames.magnetDisplayName(url)
-                    ?: "Torrent download"
-            else -> DownloadFileNames.resolve(
-                url = url,
-                contentDisposition = contentDisposition,
-                mimeType = resolvedMime,
-                suggested = suggestedFileName,
-            )
-        }
+        val fileName = DownloadFileNames.resolve(
+            url = url,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            suggested = suggestedFileName,
+        )
         _uiState.update {
             it.copy(
                 pendingDownload = PendingDownloadConfirm(
                     url = url,
                     fileName = fileName,
-                    mimeType = resolvedMime,
+                    mimeType = mimeType,
                     contentLength = contentLength,
                     userAgent = userAgent,
                     cookies = cookies,
@@ -795,8 +789,6 @@ class BrowserViewModel @Inject constructor(
 
     fun confirmPendingDownload(fileNameOverride: String? = null, allowDuplicate: Boolean = false) {
         val pending = _uiState.value.pendingDownload ?: return
-        val torrent = com.vgallery.app.data.download.isMagnetUrl(pending.url) ||
-            com.vgallery.app.data.download.isTorrentFileUrl(pending.url, pending.mimeType, pending.fileName)
         downloadRepository.enqueue(
             DownloadRequest(
                 url = pending.url,
@@ -805,18 +797,13 @@ class BrowserViewModel @Inject constructor(
                 userAgent = pending.userAgent,
                 cookies = pending.cookies,
                 referer = pending.referer,
-                category = if (torrent) {
-                    com.vgallery.app.data.download.DownloadCategory.TORRENT
-                } else {
-                    null
-                },
             ),
             allowDuplicate = allowDuplicate,
         )
         _uiState.update {
             it.copy(
                 pendingDownload = null,
-                downloadQueuedMessage = if (torrent) "Torrent added" else "Download added",
+                downloadQueuedMessage = "Download added",
             )
         }
     }

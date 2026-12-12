@@ -14,7 +14,6 @@ enum class DownloadCategory {
     IMAGE,
     ARCHIVE,
     AUDIO,
-    TORRENT,
     OTHER,
 }
 
@@ -59,9 +58,6 @@ fun guessCategory(fileName: String, mimeType: String?): DownloadCategory {
     val name = fileName.lowercase()
     val mime = mimeType?.lowercase().orEmpty()
     return when {
-        name.endsWith(".torrent") ||
-            mime.contains("bittorrent") ||
-            mime == "application/x-bittorrent" -> DownloadCategory.TORRENT
         name.endsWith(".zip") || name.endsWith(".rar") ||
             mime.contains("zip") || mime.contains("rar") -> DownloadCategory.ARCHIVE
         mime.startsWith("video/") ||
@@ -76,20 +72,6 @@ fun guessCategory(fileName: String, mimeType: String?): DownloadCategory {
         else -> DownloadCategory.OTHER
     }
 }
-
-fun isMagnetUrl(url: String?): Boolean =
-    url?.trim()?.startsWith("magnet:", ignoreCase = true) == true
-
-fun isTorrentFileUrl(url: String?, mimeType: String? = null, fileName: String? = null): Boolean {
-    if (isMagnetUrl(url)) return true
-    val mime = mimeType?.lowercase().orEmpty()
-    if (mime.contains("bittorrent") || mime == "application/x-bittorrent") return true
-    val name = (fileName ?: url.orEmpty()).lowercase().substringBefore('?')
-    return name.endsWith(".torrent")
-}
-
-fun DownloadItem.isTorrentDownload(): Boolean =
-    category == DownloadCategory.TORRENT || isMagnetUrl(url) || isTorrentFileUrl(url, mimeType, fileName)
 
 data class DownloadRequest(
     val url: String,

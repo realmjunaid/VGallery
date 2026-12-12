@@ -261,16 +261,7 @@ fun BrowserScreen(
         val url = pendingOpenUrl?.trim()?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         onPendingOpenUrlConsumed()
         if (url.startsWith("magnet:", ignoreCase = true)) {
-            viewModel.promptDownload(
-                url = url,
-                suggestedFileName = null,
-                mimeType = "application/x-bittorrent",
-                userAgent = null,
-                contentDisposition = null,
-                cookies = null,
-                referer = null,
-            )
-            onOpenDownloads()
+            viewModel.showStatusToast("Torrent / magnet links are not supported")
         } else {
             viewModel.newTabWithUrl(url)
         }
@@ -2664,7 +2655,6 @@ private fun BrowserWebView(
                     ): Boolean {
                         val u = request.url?.toString().orEmpty()
                         if (u.startsWith("magnet:", ignoreCase = true)) {
-                            onDownload(u, settings.userAgentString, null, "application/x-bittorrent", -1L)
                             return true
                         }
                         return false

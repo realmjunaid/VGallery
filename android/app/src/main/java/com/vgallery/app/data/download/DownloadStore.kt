@@ -126,7 +126,10 @@ class DownloadStore @Inject constructor(
                 updatedAt = obj.getLong("updatedAt"),
                 extracted = obj.optBoolean("extracted", false),
                 category = runCatching {
-                    DownloadCategory.valueOf(obj.optString("category", DownloadCategory.OTHER.name))
+                    val raw = obj.optString("category", DownloadCategory.OTHER.name)
+                    // Legacy "TORRENT" entries (engine removed) map to OTHER.
+                    if (raw.equals("TORRENT", ignoreCase = true)) DownloadCategory.OTHER
+                    else DownloadCategory.valueOf(raw)
                 }.getOrDefault(DownloadCategory.OTHER).let { stored ->
                     if (stored == DownloadCategory.OTHER) {
                         guessCategory(obj.getString("fileName"), obj.optString("mimeType").takeIf { it.isNotBlank() })

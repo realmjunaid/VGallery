@@ -57,7 +57,6 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Unarchive
-import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -146,37 +145,6 @@ fun DownloadsScreen(
     var addLinkWifiOnly by remember { mutableStateOf(false) }
 
     val selectionMode = selectedIds.isNotEmpty()
-
-    val pickTorrent = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        fabExpanded = false
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
-        }
-        val name = runCatching {
-            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (c.moveToFirst() && idx >= 0) c.getString(idx) else null
-            }
-        }.getOrNull() ?: "download.torrent"
-        // Copy into app files so libtorrent can open a real path.
-        val dest = java.io.File(context.filesDir, "import_torrents").apply { mkdirs() }
-            .let { dir -> java.io.File(dir, name.ifBlank { "import.torrent" }) }
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
-            }
-        }.onFailure {
-            Toast.makeText(context, "Could not open torrent file", Toast.LENGTH_SHORT).show()
-            return@rememberLauncherForActivityResult
-        }
-        viewModel.addLink(dest.absolutePath, fileName = name.removeSuffix(".torrent"))
-    }
 
     val pickTextFile = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -431,15 +399,6 @@ fun DownloadsScreen(
                         addLinkOpen = true
                     }
                 },
-                onImportTorrent = {
-                    pickTorrent.launch(
-                        arrayOf(
-                            "application/x-bittorrent",
-                            "application/octet-stream",
-                            "*/*",
-                        ),
-                    )
-                },
                 onImportText = {
                     pickTextFile.launch(arrayOf("text/plain", "text/*", "*/*"))
                 },
@@ -465,7 +424,7 @@ fun DownloadsScreen(
             onAdd = {
                 val url = addLinkUrl.trim()
                 if (url.isBlank()) {
-                    Toast.makeText(context, "Paste a download / magnet / .torrent link", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Paste an HTTP(S) download link", Toast.LENGTH_SHORT).show()
                     return@AddLinkDialog
                 }
                 viewModel.addLink(
@@ -589,7 +548,6 @@ private fun AddDownloadFab(
     onToggle: () -> Unit,
     onAddLink: () -> Unit,
     onFromClipboard: () -> Unit,
-    onImportTorrent: () -> Unit,
     onImportText: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -599,12 +557,6 @@ private fun AddDownloadFab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (expanded) {
-            FabSpeedItem(
-                label = "Import .torrent file",
-                icon = Icons.Filled.UploadFile,
-                color = Color(0xFF66BB6A),
-                onClick = onImportTorrent,
-            )
             FabSpeedItem(
                 label = "Import from text file",
                 icon = Icons.Filled.Description,
@@ -721,7 +673,7 @@ private fun AddLinkDialog(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = false,
                 maxLines = 3,
-                placeholder = { Text("HTTP / magnet / .torrent link", color = DmMuted) },
+                placeholder = { Text("HTTP(S) download link", color = DmMuted) },
                 colors = fieldColors,
             )
             Spacer(Modifier.height(10.dp))
@@ -761,7 +713,7 @@ private fun AddLinkDialog(
                 Text("Wifi only", color = DmText, fontSize = 13.sp)
             }
             Text(
-                "Supports direct links, magnet:, and .torrent URLs/files.",
+                "Supports direct HTTP(S) download links.",
                 color = DmMuted,
                 fontSize = 11.sp,
             )
@@ -1120,8 +1072,7 @@ private fun PropertiesDialog(
                     value = item.url,
                     clickable = item.url.isNotBlank() &&
                         (item.url.startsWith("http://", true) ||
-                            item.url.startsWith("https://", true) ||
-                            item.url.startsWith("magnet:", true)),
+                            item.url.startsWith("https://", true)),
                     onClick = { onOpenUrl(item.url) },
                 )
                 PropRow("Path", path)
@@ -1253,7 +1204,6 @@ private fun categoryIcon(item: DownloadItem): ImageVector = when (item.category)
     DownloadCategory.IMAGE -> Icons.Filled.Image
     DownloadCategory.ARCHIVE -> Icons.Filled.FolderZip
     DownloadCategory.AUDIO -> Icons.Filled.AudioFile
-    DownloadCategory.TORRENT -> Icons.Filled.CloudDownload
     DownloadCategory.OTHER -> Icons.Filled.Description
 }
 

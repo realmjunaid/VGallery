@@ -15,11 +15,11 @@ import javax.inject.Singleton
 /**
  * Finds the newest published release.
  *
- * GitHub's JSON API is preferred because it lists APK assets and digests. When that API is
- * rate-limited (HTTP 403), the public releases Atom feed is used next — same tags, no API quota.
- * The GitLab mirror is asked last and only for the version; the APK still comes from GitHub.
- *
- * Across sources the highest final version wins, so a stale mirror cannot hide a newer GitHub tag.
+ * Sources (all tried; highest final Android version wins):
+ * 1. GitHub releases/latest JSON (assets + digests)
+ * 2. GitHub public Atom feed (survives API rate limits)
+ * 3. GitLab releases API (APK uploaded there as fallback host)
+ * 4. GitLab repository tags (version only → APK URL rebuilt for GitHub then GitLab)
  *
  * Everything here is best-effort: no network, a proxy, a rate limit or a malformed reply all end in
  * `null`, which the UI reports as "could not check" and never as a crash.
@@ -75,7 +75,7 @@ class UpdateChecker @Inject constructor() {
                 versionName = version,
                 tag = tag,
                 notes = null,
-                apkUrl = githubApkUrl(tag, version),
+                apkUrl = preferredApkUrl(null, tag, version),
                 apkSha256 = null,
                 source = "GitHub feed",
             )
@@ -125,11 +125,12 @@ class UpdateChecker @Inject constructor() {
             }
             val version = newestVersionName(names) ?: return null
             val tag = releaseTag(version)
+            // Prefer GitLab-hosted APK when GitHub discovery failed; installer still accepts GitHub.
             AppRelease(
                 versionName = version,
                 tag = tag,
                 notes = null,
-                apkUrl = githubApkUrl(tag, version),
+                apkUrl = gitlabApkUrl(tag, version),
                 apkSha256 = null,
                 source = "GitLab tag",
             )
@@ -154,12 +155,17 @@ class UpdateChecker @Inject constructor() {
         if (!isFinalReleaseName(version)) return null
         val canonicalTag = releaseTag(version)
         val apk = pickApkAsset(assets)
+        val fromAsset = apk?.url?.takeIf(::isTrustedDownloadUrl)
+        val apkUrl = when {
+            fromAsset != null -> fromAsset
+            source.startsWith("GitLab") -> gitlabApkUrl(canonicalTag, version)
+            else -> preferredApkUrl(null, canonicalTag, version)
+        }
         return AppRelease(
             versionName = version,
             tag = canonicalTag,
             notes = notes,
-            apkUrl = apk?.url?.takeIf(::isTrustedDownloadUrl)
-                ?: githubApkUrl(canonicalTag, version),
+            apkUrl = apkUrl,
             apkSha256 = sha256Hex(apk?.digest),
             source = source,
         )
