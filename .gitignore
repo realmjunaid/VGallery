@@ -23,3 +23,11 @@ keystore.properties
 .kiro
 .kotlin
 .vscode
+
+# Local release signing (never commit)
+vgallery-release.jks
+*.jks
+
+
+VGallery_Windows_Setup.exe
+

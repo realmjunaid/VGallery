@@ -75,6 +75,16 @@ class AppPreferences @Inject constructor(
         val ACCENT_CHOICE = stringPreferencesKey("accent_choice")
         val AMOLED_BLACK = booleanPreferencesKey("amoled_black")
         val GROUP_SIMILAR_FOLDERS = booleanPreferencesKey("group_similar_folders")
+        val BROWSER_AD_BLOCK = booleanPreferencesKey("browser_ad_block")
+        val DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("download_wifi_only")
+        val DOWNLOAD_SPEED_LIMIT_KBPS = intPreferencesKey("download_speed_limit_kbps")
+        val BROWSER_BOOKMARKS = stringPreferencesKey("browser_bookmarks_json")
+        val BROWSER_HISTORY = stringPreferencesKey("browser_history_json")
+        val ADBLOCK_EXCEPTIONS = stringSetPreferencesKey("adblock_exceptions")
+        val DESKTOP_SITE_HOSTS = stringSetPreferencesKey("desktop_site_hosts")
+        val POPUP_SITE_HOSTS = stringSetPreferencesKey("popup_site_hosts")
+        val TAG_FOLDERS_JSON = stringPreferencesKey("tag_folders_json")
+        val BROWSER_SAVED_PAGES = stringPreferencesKey("browser_saved_pages_json")
     }
 
     /** The stored preferences; an `IOException` while reading yields empty preferences (defaults). */
@@ -175,6 +185,86 @@ class AppPreferences @Inject constructor(
 
     suspend fun updateGroupSimilarFolders(value: Boolean): Boolean =
         safeEdit { it[Keys.GROUP_SIMILAR_FOLDERS] = value }
+
+    /** In-app browser ad blocker; default on. */
+    val browserAdBlockEnabled: Flow<Boolean> = data.map { prefs ->
+        prefs[Keys.BROWSER_AD_BLOCK] ?: true
+    }
+
+    suspend fun setBrowserAdBlockEnabled(value: Boolean): Boolean =
+        safeEdit { it[Keys.BROWSER_AD_BLOCK] = value }
+
+    /** When true, downloads only run on unmetered (Wi‑Fi) networks. */
+    val downloadWifiOnly: Flow<Boolean> = data.map { prefs ->
+        prefs[Keys.DOWNLOAD_WIFI_ONLY] ?: false
+    }
+
+    suspend fun setDownloadWifiOnly(value: Boolean): Boolean =
+        safeEdit { it[Keys.DOWNLOAD_WIFI_ONLY] = value }
+
+    /** 0 = unlimited. Soft throttle in KB/s for the download engine. */
+    val downloadSpeedLimitKbps: Flow<Int> = data.map { prefs ->
+        (prefs[Keys.DOWNLOAD_SPEED_LIMIT_KBPS] ?: 0).coerceAtLeast(0)
+    }
+
+    suspend fun setDownloadSpeedLimitKbps(value: Int): Boolean =
+        safeEdit { it[Keys.DOWNLOAD_SPEED_LIMIT_KBPS] = value.coerceAtLeast(0) }
+
+    /** JSON array of bookmarks: [{id,title,url,createdAt}, ...] */
+    val browserBookmarksJson: Flow<String> = data.map { prefs ->
+        prefs[Keys.BROWSER_BOOKMARKS] ?: "[]"
+    }
+
+    suspend fun setBrowserBookmarksJson(json: String): Boolean =
+        safeEdit { it[Keys.BROWSER_BOOKMARKS] = json }
+
+    /** JSON array of history: [{id,title,url,visitedAt}, ...] newest first. */
+    val browserHistoryJson: Flow<String> = data.map { prefs ->
+        prefs[Keys.BROWSER_HISTORY] ?: "[]"
+    }
+
+    suspend fun setBrowserHistoryJson(json: String): Boolean =
+        safeEdit { it[Keys.BROWSER_HISTORY] = json }
+
+    /** Hostnames where ad blocking is skipped (e.g. "youtube.com"). */
+    val adBlockExceptions: Flow<Set<String>> = data.map { prefs ->
+        prefs[Keys.ADBLOCK_EXCEPTIONS] ?: emptySet()
+    }
+
+    suspend fun setAdBlockExceptions(hosts: Set<String>): Boolean =
+        safeEdit { it[Keys.ADBLOCK_EXCEPTIONS] = hosts }
+
+    /** Hostnames that should load with desktop UA. */
+    val desktopSiteHosts: Flow<Set<String>> = data.map { prefs ->
+        prefs[Keys.DESKTOP_SITE_HOSTS] ?: emptySet()
+    }
+
+    suspend fun setDesktopSiteHosts(hosts: Set<String>): Boolean =
+        safeEdit { it[Keys.DESKTOP_SITE_HOSTS] = hosts }
+
+    /** Hostnames that open target=_blank in an in-app borderless popup instead of a new tab. */
+    val popupSiteHosts: Flow<Set<String>> = data.map { prefs ->
+        prefs[Keys.POPUP_SITE_HOSTS] ?: emptySet()
+    }
+
+    suspend fun setPopupSiteHosts(hosts: Set<String>): Boolean =
+        safeEdit { it[Keys.POPUP_SITE_HOSTS] = hosts }
+
+    /** JSON array of saved pages: [{id,title,url,savedAt,archivePath?}, ...] */
+    val browserSavedPagesJson: Flow<String> = data.map { prefs ->
+        prefs[Keys.BROWSER_SAVED_PAGES] ?: "[]"
+    }
+
+    suspend fun setBrowserSavedPagesJson(json: String): Boolean =
+        safeEdit { it[Keys.BROWSER_SAVED_PAGES] = json }
+
+    /** App-only tag folders (virtual labels). Never written to device storage. */
+    val tagFoldersJson: Flow<String> = data.map { prefs ->
+        prefs[Keys.TAG_FOLDERS_JSON] ?: "[]"
+    }
+
+    suspend fun setTagFoldersJson(json: String): Boolean =
+        safeEdit { it[Keys.TAG_FOLDERS_JSON] = json }
 
     suspend fun addRecentFolder(uriString: String, displayName: String): Boolean = safeEdit { prefs ->
         val existing = (prefs[Keys.RECENT_FOLDERS] ?: "")

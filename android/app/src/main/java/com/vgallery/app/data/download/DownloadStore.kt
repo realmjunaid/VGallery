@@ -92,6 +92,13 @@ class DownloadStore @Inject constructor(
             put("localUri", item.localUri)
             put("createdAt", item.createdAt)
             put("updatedAt", item.updatedAt)
+            put("extracted", item.extracted)
+            put("category", item.category.name)
+            put("scheduledAtMs", item.scheduledAtMs)
+            put("checksumSha256", item.checksumSha256)
+            put("userAgent", item.userAgent)
+            put("cookies", item.cookies)
+            put("referer", item.referer)
         }
 
         fun decodeItems(array: JSONArray): List<DownloadItem> = buildList {
@@ -117,6 +124,19 @@ class DownloadStore @Inject constructor(
                 localUri = obj.optString("localUri").takeIf { it.isNotBlank() },
                 createdAt = obj.getLong("createdAt"),
                 updatedAt = obj.getLong("updatedAt"),
+                extracted = obj.optBoolean("extracted", false),
+                category = runCatching {
+                    DownloadCategory.valueOf(obj.optString("category", DownloadCategory.OTHER.name))
+                }.getOrDefault(DownloadCategory.OTHER).let { stored ->
+                    if (stored == DownloadCategory.OTHER) {
+                        guessCategory(obj.getString("fileName"), obj.optString("mimeType").takeIf { it.isNotBlank() })
+                    } else stored
+                },
+                scheduledAtMs = obj.optLong("scheduledAtMs", 0L),
+                checksumSha256 = obj.optString("checksumSha256").takeIf { it.isNotBlank() },
+                userAgent = obj.optString("userAgent").takeIf { it.isNotBlank() },
+                cookies = obj.optString("cookies").takeIf { it.isNotBlank() },
+                referer = obj.optString("referer").takeIf { it.isNotBlank() },
             )
         }.getOrNull()
     }

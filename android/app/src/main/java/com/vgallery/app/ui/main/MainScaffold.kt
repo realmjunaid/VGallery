@@ -1,34 +1,56 @@
 package com.vgallery.app.ui.main
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vgallery.app.data.download.DownloadNotifier
 import com.vgallery.app.data.gallery.HomeTab
 import com.vgallery.app.ui.browser.BrowserScreen
 import com.vgallery.app.ui.downloads.DownloadsScreen
 import com.vgallery.app.ui.gallery.DeviceGalleryScreen
 import com.vgallery.app.ui.theme.Black
-import com.vgallery.app.ui.theme.SurfaceElevated
 import com.vgallery.app.ui.theme.TextMuted
 import com.vgallery.app.ui.theme.Violet500
+import com.vgallery.app.ui.theme.glassDock
 
 /** Top-level home destinations shown as icon-only bottom navigation. */
 enum class MainDestination {
@@ -40,54 +62,68 @@ enum class MainDestination {
 
 private data class DestSpec(
     val dest: MainDestination,
-    val icon: ImageVector,
+    val outlined: ImageVector,
+    val filled: ImageVector,
     val label: String,
 )
 
 private val Destinations = listOf(
-    DestSpec(MainDestination.IMAGE, Icons.Outlined.Image, "Image"),
-    DestSpec(MainDestination.VIDEO, Icons.Outlined.Videocam, "Video"),
-    DestSpec(MainDestination.BROWSER, Icons.Outlined.Language, "Browser"),
-    DestSpec(MainDestination.DOWNLOADS, Icons.Outlined.Download, "Downloads"),
+    DestSpec(MainDestination.IMAGE, Icons.Outlined.Image, Icons.Filled.Image, "Image"),
+    DestSpec(MainDestination.VIDEO, Icons.Outlined.Videocam, Icons.Filled.Videocam, "Video"),
+    DestSpec(MainDestination.BROWSER, Icons.Outlined.Language, Icons.Filled.Language, "Browser"),
+    DestSpec(MainDestination.DOWNLOADS, Icons.Outlined.Download, Icons.Filled.Download, "Downloads"),
 )
 
 /**
- * Home shell: icon-only bottom bar for Image / Video / Browser / Downloads.
- * Secondary screens (settings, viewer, trash) live above this route and hide the bar.
+ * Home shell: compact glass bottom dock for Image / Video / Browser / Downloads.
+ *
+ * Browser and Downloads stay in composition after the first visit so the WebView
+ * (and download UI) are not destroyed when switching to Photos/Video. The open
+ * site remains until the app process is killed.
  */
 @Composable
 fun MainScaffold(
     onSettingsClick: () -> Unit,
 ) {
     var destination by rememberSaveable { mutableStateOf(MainDestination.IMAGE) }
+    var showBottomBar by rememberSaveable { mutableStateOf(true) }
+    var browserKeptAlive by rememberSaveable { mutableStateOf(false) }
+    var downloadsKeptAlive by rememberSaveable { mutableStateOf(false) }
+    val openDownloadsTick by DownloadNotifier.openDownloadsSignal.collectAsStateWithLifecycle()
+
+    LaunchedEffect(openDownloadsTick) {
+        if (openDownloadsTick > 0) {
+            destination = MainDestination.DOWNLOADS
+            showBottomBar = true
+        }
+    }
+
+    LaunchedEffect(destination) {
+        when (destination) {
+            MainDestination.BROWSER -> {
+                browserKeptAlive = true
+                showBottomBar = true
+            }
+            MainDestination.DOWNLOADS -> {
+                downloadsKeptAlive = true
+                showBottomBar = true
+            }
+            else -> Unit
+        }
+    }
 
     Scaffold(
         containerColor = Black,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            NavigationBar(
-                containerColor = SurfaceElevated,
-                contentColor = Violet500,
-            ) {
-                Destinations.forEach { spec ->
-                    val selected = destination == spec.dest
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = { destination = spec.dest },
-                        icon = {
-                            Icon(
-                                imageVector = spec.icon,
-                                contentDescription = spec.label,
-                            )
-                        },
-                        label = null,
-                        alwaysShowLabel = false,
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = Violet500,
-                            unselectedIconColor = TextMuted,
-                            indicatorColor = Color.Transparent,
-                        ),
-                    )
-                }
+            if (showBottomBar) {
+                GlassBottomDock(
+                    selected = destination,
+                    onSelect = {
+                        showBottomBar = true
+                        destination = it
+                    },
+                )
             }
         },
     ) { padding ->
@@ -96,23 +132,107 @@ fun MainScaffold(
                 .fillMaxSize()
                 .padding(padding),
         ) {
+            // Gallery tabs — composed only while selected (lighter than WebView).
             when (destination) {
                 MainDestination.IMAGE -> DeviceGalleryScreen(
                     onBack = {},
                     onSettingsClick = onSettingsClick,
                     isHome = true,
                     homeTab = HomeTab.PHOTOS,
+                    onViewerChromeVisible = { showBottomBar = it },
                 )
                 MainDestination.VIDEO -> DeviceGalleryScreen(
                     onBack = {},
                     onSettingsClick = onSettingsClick,
                     isHome = true,
                     homeTab = HomeTab.VIDEOS,
+                    onViewerChromeVisible = { showBottomBar = it },
                 )
-                MainDestination.BROWSER -> BrowserScreen(
-                    onOpenDownloads = { destination = MainDestination.DOWNLOADS },
-                )
-                MainDestination.DOWNLOADS -> DownloadsScreen()
+                else -> Unit
+            }
+
+            // Keep one Browser instance alive under/over other tabs.
+            if (browserKeptAlive) {
+                KeptAliveLayer(visible = destination == MainDestination.BROWSER) {
+                    BrowserScreen(
+                        onOpenDownloads = { destination = MainDestination.DOWNLOADS },
+                        isActive = destination == MainDestination.BROWSER,
+                    )
+                }
+            }
+
+            if (downloadsKeptAlive) {
+                KeptAliveLayer(visible = destination == MainDestination.DOWNLOADS) {
+                    DownloadsScreen()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Leaves [content] composed while hidden: alpha 0 + parked off-screen so it
+ * neither paints nor steals touches from the active tab.
+ */
+@Composable
+private fun KeptAliveLayer(
+    visible: Boolean,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(if (visible) 1f else 0f)
+            .graphicsLayer {
+                alpha = if (visible) 1f else 0f
+                translationX = if (visible) 0f else 100_000f
+            },
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun GlassBottomDock(
+    selected: MainDestination,
+    onSelect: (MainDestination) -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .glassDock(topRadius = 16.dp, fillAlpha = 0.10f)
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Destinations.forEach { spec ->
+                val isSelected = selected == spec.dest
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isSelected) Violet500.copy(alpha = 0.20f) else Color.Transparent,
+                        )
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() },
+                        ) { onSelect(spec.dest) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isSelected) spec.filled else spec.outlined,
+                        contentDescription = spec.label,
+                        tint = if (isSelected) Violet500 else TextMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
     }

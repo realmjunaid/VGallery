@@ -48,8 +48,16 @@ class ParallelDownloadEngine @Inject constructor(
 
     private val jobs = ConcurrentHashMap<String, Job>()
     private val pauseFlags = ConcurrentHashMap<String, Boolean>()
+    private val speedLimitKbps = AtomicLong(0L)
+    private val throttleWindowStartNs = AtomicLong(System.nanoTime())
+    private val throttleWindowBytes = AtomicLong(0L)
 
     fun jobFor(id: String): Job? = jobs[id]
+
+    /** Soft global download throttle. 0 = unlimited. */
+    fun setSpeedLimitKbps(kbps: Int) {
+        speedLimitKbps.set(kbps.coerceAtLeast(0).toLong())
+    }
 
     suspend fun pause(id: String) {
         pauseFlags[id] = true
@@ -71,6 +79,7 @@ class ParallelDownloadEngine @Inject constructor(
         request: DownloadRequest,
         existingBytesDownloaded: Long = item.bytesDownloaded,
         onProgress: DownloadProgressCallback,
+        onMetaResolved: (fileName: String, mimeType: String?) -> Unit = { _, _ -> },
         registerJob: (Job) -> Unit = {},
     ): String = withContext(Dispatchers.IO) {
         val id = item.id
@@ -80,6 +89,16 @@ class ParallelDownloadEngine @Inject constructor(
 
         try {
             val probe = probeUrl(request)
+            val resolvedName = DownloadFileNames.resolve(
+                url = request.url,
+                contentDisposition = probe.contentDisposition,
+                mimeType = probe.mimeType ?: request.mimeType,
+                suggested = request.fileName ?: item.fileName,
+            )
+            val resolvedMime = request.mimeType?.takeIf { it.isNotBlank() } ?: probe.mimeType
+            if (resolvedName != item.fileName || resolvedMime != item.mimeType) {
+                onMetaResolved(resolvedName, resolvedMime)
+            }
             val totalBytes = when {
                 probe.contentLength > 0L -> probe.contentLength
                 item.totalBytes > 0L -> item.totalBytes
@@ -91,16 +110,33 @@ class ParallelDownloadEngine @Inject constructor(
 
             if (useRanges) {
                 prepareFile(tempFile, totalBytes)
-                downloadRanged(
-                    id = id,
-                    request = request,
-                    tempFile = tempFile,
-                    totalBytes = totalBytes,
-                    workDir = workDir,
-                    segmentCount = min(MAX_SEGMENTS, 4),
-                    onProgress = onProgress,
-                    registerJob = registerJob,
-                )
+                try {
+                    downloadRanged(
+                        id = id,
+                        request = request,
+                        tempFile = tempFile,
+                        totalBytes = totalBytes,
+                        workDir = workDir,
+                        segmentCount = min(MAX_SEGMENTS, 4),
+                        onProgress = onProgress,
+                        registerJob = registerJob,
+                    )
+                } catch (e: IOException) {
+                    // CDNs often forbid multi-range / unusual clients with 403 — fall back to one stream.
+                    // Keep any bytes already on disk so resume stays lossless (no re-encode, no wipe).
+                    if (!isForbidden(e)) throw e
+                    val keep = tempFile.isFile && tempFile.length() > 0L
+                    if (!keep) tempFile.delete()
+                    downloadSingleStream(
+                        id = id,
+                        request = request,
+                        tempFile = tempFile,
+                        totalBytes = totalBytes,
+                        append = keep,
+                        onProgress = onProgress,
+                        registerJob = registerJob,
+                    )
+                }
             } else {
                 downloadSingleStream(
                     id = id,
@@ -113,10 +149,16 @@ class ParallelDownloadEngine @Inject constructor(
                 )
             }
 
-            val mime = request.mimeType?.takeIf { it.isNotBlank() }
-                ?: probe.mimeType
-                ?: guessMimeType(item.fileName)
-            publishDownload(tempFile, item.fileName, mime)
+            // Bit-exact publish: raw copy only — never decode/re-encode images or video.
+            // Refuse undersized files when the server advertised a length (oversized is rare CDN quirk).
+            if (totalBytes > 0L && tempFile.length() < totalBytes) {
+                throw IOException(
+                    "Download incomplete (${tempFile.length()} of $totalBytes bytes) — not publishing a partial file.",
+                )
+            }
+            val mime = resolvedMime?.takeIf { it.isNotBlank() }
+                ?: guessMimeType(resolvedName)
+            publishDownload(tempFile, resolvedName, mime)
         } catch (e: CancellationException) {
             if (pauseFlags.remove(id) == true) throw PauseRequestedException()
             throw e
@@ -125,16 +167,56 @@ class ParallelDownloadEngine @Inject constructor(
         }
     }
 
-    fun workDir(id: String): File = File(context.cacheDir, "$CACHE_DIR_NAME/$id")
+    /**
+     * Partials live under [Context.getFilesDir] (not cache) so a process death / minimize
+     * does not lose bytes the system might purge from cacheDir.
+     */
+    fun workDir(id: String): File {
+        val modern = File(context.filesDir, "$CACHE_DIR_NAME/$id")
+        if (modern.isDirectory) return modern
+        // One-time migrate pre-1.2.6 partials out of cacheDir.
+        val legacy = File(context.cacheDir, "$CACHE_DIR_NAME/$id")
+        if (legacy.isDirectory) {
+            modern.parentFile?.mkdirs()
+            if (legacy.renameTo(modern)) return modern
+            runCatching {
+                legacy.copyRecursively(modern, overwrite = false)
+                legacy.deleteRecursively()
+            }
+            if (modern.isDirectory) return modern
+        }
+        return modern
+    }
 
     fun deleteWorkDir(id: String) {
         workDir(id).deleteRecursively()
+    }
+
+    fun openInputStream(uri: Uri): java.io.InputStream? =
+        context.contentResolver.openInputStream(uri)
+
+    /** Deletes a published download from MediaStore / public Downloads when possible. */
+    fun deletePublishedFile(uriString: String?) {
+        if (uriString.isNullOrBlank()) return
+        runCatching {
+            val uri = Uri.parse(uriString)
+            when (uri.scheme?.lowercase()) {
+                "file" -> uri.path?.let { path -> File(path).takeIf { it.isFile }?.delete() }
+                "content" -> context.contentResolver.delete(uri, null, null)
+                else -> {
+                    // Best-effort: try content delete, then file path.
+                    runCatching { context.contentResolver.delete(uri, null, null) }
+                    uri.path?.let { path -> File(path).takeIf { it.isFile }?.delete() }
+                }
+            }
+        }
     }
 
     private data class UrlProbe(
         val contentLength: Long,
         val acceptsRanges: Boolean,
         val mimeType: String?,
+        val contentDisposition: String? = null,
     )
 
     private suspend fun downloadSingleStream(
@@ -150,7 +232,7 @@ class ParallelDownloadEngine @Inject constructor(
         jobs[id] = job
         registerJob(job)
 
-        val existing = if (append && tempFile.isFile) tempFile.length() else 0L
+        var existing = if (append && tempFile.isFile) tempFile.length() else 0L
         val connection = openConnection(request.url, request, "GET") {
             if (existing > 0L) setRequestProperty("Range", "bytes=$existing-")
         }
@@ -159,9 +241,20 @@ class ParallelDownloadEngine @Inject constructor(
             if (code !in ACCEPTED_CODES) {
                 throw IOException("Download failed (HTTP $code).")
             }
+            // Server ignored Range and sent the full body — restart from byte 0 (still raw, no quality loss).
+            val useAppend = when {
+                existing <= 0L -> false
+                code == HttpURLConnection.HTTP_PARTIAL -> true
+                code == HttpURLConnection.HTTP_OK && existing > 0L -> {
+                    existing = 0L
+                    tempFile.delete()
+                    false
+                }
+                else -> existing > 0L
+            }
             val stream = connection.inputStream
             stream.use { input ->
-                java.io.FileOutputStream(tempFile, append).use { output ->
+                java.io.FileOutputStream(tempFile, useAppend).use { output ->
                     copyStream(
                         input = input,
                         output = output,
@@ -277,11 +370,29 @@ class ParallelDownloadEngine @Inject constructor(
                         raf.write(buffer, 0, toWrite)
                         position += toWrite
                         onBytes(toWrite.toLong())
+                        throttleAfterWrite(toWrite)
                     }
                 }
             }
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private suspend fun throttleAfterWrite(written: Int) {
+        val limitKbps = speedLimitKbps.get()
+        if (limitKbps <= 0L || written <= 0) return
+        val bytes = throttleWindowBytes.addAndGet(written.toLong())
+        val start = throttleWindowStartNs.get()
+        val elapsedMs = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(1L)
+        val allowed = limitKbps * 1024L * elapsedMs / 1000L
+        if (bytes > allowed) {
+            val needMs = (bytes * 1000L) / (limitKbps * 1024L) - elapsedMs
+            if (needMs > 0L) delay(needMs.coerceAtMost(2_000L))
+        }
+        if (elapsedMs >= 1_000L) {
+            throttleWindowStartNs.set(System.nanoTime())
+            throttleWindowBytes.set(0L)
         }
     }
 
@@ -321,6 +432,7 @@ class ParallelDownloadEngine @Inject constructor(
             if (read < 0) break
             output.write(buffer, 0, read)
             received += read
+            throttleAfterWrite(read)
             val now = System.nanoTime()
             val elapsedSec = (now - lastReportTime) / 1_000_000_000.0
             if (elapsedSec >= 0.25 || received == totalBytes) {
@@ -385,10 +497,12 @@ class ParallelDownloadEngine @Inject constructor(
                 ?.equals("bytes", ignoreCase = true) == true ||
                 contentRange?.startsWith("bytes", ignoreCase = true) == true
             val mime = connection.contentType?.substringBefore(';')?.trim()
+            val disposition = connection.getHeaderField("Content-Disposition")
             UrlProbe(
                 contentLength = length,
                 acceptsRanges = acceptRanges,
                 mimeType = mime,
+                contentDisposition = disposition,
             )
         } finally {
             connection.disconnect()
@@ -406,11 +520,36 @@ class ParallelDownloadEngine @Inject constructor(
             readTimeout = READ_TIMEOUT_MS
             instanceFollowRedirects = true
             requestMethod = method
+            // Look like a normal Chrome download — custom UA strings get HTTP 403 on many hosts.
+            setRequestProperty(
+                "User-Agent",
+                request.userAgent?.takeIf { it.isNotBlank() } ?: CHROME_MOBILE_UA,
+            )
+            // Ask for the original binary — never prefer WebP/AVIF "optimized" variants.
             setRequestProperty("Accept", "*/*")
-            setRequestProperty("User-Agent", request.userAgent?.takeIf { it.isNotBlank() } ?: USER_AGENT)
+            setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            // identity = raw bytes only; no gzip/br that we would have to (or fail to) inflate.
+            setRequestProperty("Accept-Encoding", "identity")
+            // Hint CDNs not to serve resized / quality-reduced variants for "Save as".
+            setRequestProperty("Sec-Fetch-Dest", "document")
+            setRequestProperty("Sec-Fetch-Mode", "navigate")
+            setRequestProperty("Sec-Fetch-Site", "cross-site")
+            setRequestProperty("Connection", "keep-alive")
+            request.referer?.takeIf { it.isNotBlank() }?.let {
+                setRequestProperty("Referer", it)
+                runCatching {
+                    val origin = URL(it)
+                    setRequestProperty("Origin", "${origin.protocol}://${origin.host}")
+                }
+            }
             request.cookies?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
             extra?.invoke(this)
         }
+
+    private fun isForbidden(error: IOException): Boolean {
+        val msg = error.message.orEmpty()
+        return msg.contains("403") || msg.contains("Forbidden", ignoreCase = true)
+    }
 
     private fun publishDownload(source: File, displayName: String, mimeType: String): String {
         if (!source.isFile || source.length() <= 0L) {
@@ -427,18 +566,22 @@ class ParallelDownloadEngine @Inject constructor(
     private fun publishViaMediaStore(source: File, displayName: String, mimeType: String): String {
         val resolver = context.contentResolver
         val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR"
+        val expected = source.length()
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, uniqueDisplayName(displayName))
             put(MediaStore.Downloads.MIME_TYPE, mimeType)
             put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
             put(MediaStore.Downloads.IS_PENDING, 1)
+            // Declared size helps some OEMs avoid re-processing media on scan.
+            put(MediaStore.Downloads.SIZE, expected)
         }
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         val uri = resolver.insert(collection, values)
             ?: throw IOException("Could not create a Downloads entry.")
         try {
+            // Raw byte copy into Downloads — not Images/Video collections (those may transcode).
             resolver.openOutputStream(uri)?.use { out ->
-                source.inputStream().use { it.copyTo(out) }
+                source.inputStream().use { input -> copyExact(input, out, expected) }
             } ?: throw IOException("Could not open the destination.")
             val clearPending = ContentValues().apply {
                 put(MediaStore.Downloads.IS_PENDING, 0)
@@ -461,11 +604,32 @@ class ParallelDownloadEngine @Inject constructor(
             throw IOException("Could not create the VGallery download folder.")
         }
         val dest = uniqueFileIn(dir, displayName)
+        val expected = source.length()
         source.inputStream().use { input ->
-            dest.outputStream().use { output -> input.copyTo(output) }
+            dest.outputStream().use { output -> copyExact(input, output, expected) }
+        }
+        if (dest.length() != expected) {
+            dest.delete()
+            throw IOException("Published file size mismatch — refused to keep a corrupted copy.")
         }
         scanPublishedFile(Uri.fromFile(dest), mimeType, dest.absolutePath)
         return Uri.fromFile(dest).toString()
+    }
+
+    /** Byte-for-byte copy with no buffering transforms beyond a plain array. */
+    private fun copyExact(input: java.io.InputStream, output: java.io.OutputStream, expected: Long) {
+        val buffer = ByteArray(BUFFER_SIZE)
+        var written = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            output.write(buffer, 0, read)
+            written += read
+        }
+        output.flush()
+        if (expected > 0L && written != expected) {
+            throw IOException("Byte copy mismatch ($written != $expected).")
+        }
     }
 
     private fun scanPublishedFile(uri: Uri, mimeType: String, path: String? = null) {
@@ -549,7 +713,9 @@ class ParallelDownloadEngine @Inject constructor(
         const val TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 30_000
         const val BUFFER_SIZE = 64 * 1024
-        const val USER_AGENT = "VGallery-Android"
+        const val CHROME_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         const val MAX_SEGMENTS = 4
         val ACCEPTED_CODES = 200..299
         val PROBE_CODES = 200..299

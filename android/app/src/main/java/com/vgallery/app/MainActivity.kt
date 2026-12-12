@@ -1,6 +1,7 @@
 package com.vgallery.app
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -13,6 +14,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vgallery.app.data.download.DownloadNotifier
 import com.vgallery.app.data.preferences.AppPreferences
 import com.vgallery.app.data.preferences.ThemeSettings
 import com.vgallery.app.data.update.UpdateManager
@@ -38,6 +40,7 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        DownloadNotifier.offerOpenDownloads(intent)
         setContent {
             // The theme the user chose. DataStore is the single source, so Settings edits the app's
             // look live, from anywhere, without a restart.
@@ -75,6 +78,12 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) { updateManager.checkOnLaunch() }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        DownloadNotifier.offerOpenDownloads(intent)
     }
 }
 

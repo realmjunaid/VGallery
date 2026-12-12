@@ -22,6 +22,11 @@
       only when the user leaves it on, and can be turned off in Settings — see UpdateManager.kt.
     -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Keep parallel downloads alive while the UI is minimized (Home / app switcher). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Installing the downloaded APK still needs the user's per-app consent in system settings. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -58,6 +63,26 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/update_file_paths" />
         </provider>
+
+        <receiver
+            android:name=".data.download.DownloadActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.vgallery.app.download.PAUSE" />
+                <action android:name="com.vgallery.app.download.RESUME" />
+                <action android:name="com.vgallery.app.download.CANCEL" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+          Minimized app: service keeps downloads running.
+          Recents swipe / task removed (stopWithTask): service stops and pauses with partials.
+        -->
+        <service
+            android:name=".data.download.DownloadForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="true" />
     </application>
 
 </manifest>

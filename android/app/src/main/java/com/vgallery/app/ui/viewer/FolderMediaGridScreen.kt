@@ -85,6 +85,7 @@ fun FolderMediaGridScreen(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = { 
@@ -125,6 +126,7 @@ fun FolderMediaGridScreen(
                         )
                     }
                 },
+                windowInsets = WindowInsets.statusBars,
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = Color(0xFF1E1E1E)
                 )

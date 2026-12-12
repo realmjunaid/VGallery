@@ -4,17 +4,18 @@
 VGallery is a free, **offline-first** photo & video gallery for **Android** and **Windows**. Scroll through your own files vertically like Instagram Reels or TikTok — no accounts, no uploads, no tracking.
 
 <p>
-  <a href="https://github.com/realmjunaid/vgallery/releases/latest">
+  <a href="https://github.com/realmjunaid/VGallery/releases/latest">
     <img src="https://img.shields.io/badge/Download-Android_APK-7C3AED?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK">
   </a>
-  <a href="https://github.com/realmjunaid/vgallery/releases/tag/v1.0.2-windows">
+  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.0.2-windows">
     <img src="https://img.shields.io/badge/Download-Windows_Setup-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer">
   </a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8.0+">
+  <img src="https://img.shields.io/badge/Android-9.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 9.0+">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?logo=windows&logoColor=white" alt="Windows 10/11">
+  <img src="https://img.shields.io/badge/Android-1.2.6-7C3AED" alt="Android 1.2.6">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License">
   <img src="https://img.shields.io/badge/Offline-First-22c55e" alt="Offline First">
 </p>
@@ -33,15 +34,41 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 - **Themes** — System / Dark / Light + accent colours + pure black AMOLED.
 - **Private by design** — nothing leaves your device. No ads, no analytics.
 
+## 📱 Android highlights (1.2.6)
+
+### Gallery
+- Edge-to-edge glass chrome (no double status-bar gap)
+- **Tag folders** — app-only labels (create in Settings). Long-press media/folders → Add to tag. Home shows non-empty tags; opening a tag shows **folders** inside it, not a flat file dump
+- Multi-select share / info / delete / add to tag
+
+### In-app browser (Chrome-style)
+- Top chrome: Home · omnibox · tab count · ⋮ (no bottom browser nav)
+- **⋮ menu:** quick Back/Forward/Bookmark/Download/Reload row + History, Clear data, Downloads, Bookmarks, Share, Find in page…
+- **New tab page** — Google logo + search + shortcuts (no AI Mode / Incognito)
+- **Tab switcher** — blue `+`, search tabs, card grid, Close all
+- Long-press links → Open in new tab / Copy / Download / Share
+- **Popup sites** with downloads; browser stays alive across Photos/Video tabs
+
+### Downloads (all-in-one manager)
+- 1DM-style tabs: ALL / DOWNLOADING / FINISHED / ERROR
+- **+ FAB** — Add link, From clipboard, Import `.torrent`, Import text file
+- HTTP parallel downloads + **BitTorrent** (magnet, `.torrent` URL, local `.torrent` file)
+- Background continue when minimized (foreground service); full close → pause; Resume from offset
+- Original filenames; Wi‑Fi only; speed limit; Properties sheet; → `Download/VGallery`
+
+### Settings & backup
+- Appearance, autoplay, group similar folders, Trash, Tag folders, updates
+- **Backup** — export / import a local JSON of theme, library prefs, tags, bookmarks, history, saved pages, popup hosts, download prefs, and more
+
 ## 📥 Download & Install
 
 ### Android
-1. Go to the [latest release](https://github.com/realmjunaid/vgallery/releases/latest)
-2. Download the `.apk`
-3. Install and allow photo access.
+1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.2.6**)
+2. Download `vgallery_v1.2.6-release.apk`
+3. Install and allow photo access (and notifications if you want download progress in the shade). Requires **Android 9+**.
 
 ### Windows
-**Recommended:** Download the installer from the [Windows release](https://github.com/realmjunaid/vgallery/releases/tag/v1.0.2-windows)
+**Recommended:** Download the installer from the [Windows release](https://github.com/realmjunaid/VGallery/releases/tag/v1.0.2-windows)
 
 Or go to Releases → look for "VGallery for Windows 1.0.2"
 
@@ -64,8 +91,9 @@ Full details and data locations are in [`windows/README.md`](windows/README.md).
 
 ## 🔒 Privacy
 
-- 100% offline (except an update you start yourself, which installs inside the app)
-- Your files never leave your device
+- Gallery & media stay on-device (except an update you start yourself)
+- Browser / downloads use the network only when you browse or download
+- Your photos are never uploaded by VGallery
 - No accounts, no tracking, no ads
 
 ## 🛠 Build from Source
@@ -82,9 +110,9 @@ The installer will be in:
 ### Android
 ```bash
 cd android
-./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
 ```
-APK will be in `android/app/build/outputs/apk/debug/`.
+APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.2.6-release.apk`).
 
 ## 📄 License
 
@@ -93,4 +121,4 @@ MIT — see [LICENSE](LICENSE).
 ---
 
 **Made with ❤️ by one developer.**  
-Report issues or ideas on [GitHub](https://github.com/realmjunaid/vgallery/issues).
+Report issues or ideas on [GitHub](https://github.com/realmjunaid/VGallery/issues).

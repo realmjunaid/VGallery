@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,11 +16,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -36,7 +40,10 @@ import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
@@ -44,8 +51,11 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Update
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,17 +63,21 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -132,6 +146,7 @@ fun SettingsScreen(
     viewModel: UpdateViewModel = hiltViewModel(),
     themeViewModel: ThemeSettingsViewModel = hiltViewModel(),
     libraryViewModel: LibrarySettingsViewModel = hiltViewModel(),
+    backupViewModel: BackupViewModel = hiltViewModel(),
 ) {
     val updateState by viewModel.state.collectAsStateWithLifecycle()
     val autoCheck by viewModel.autoCheckEnabled.collectAsStateWithLifecycle()
@@ -139,6 +154,40 @@ fun SettingsScreen(
     val groupSimilarFolders by libraryViewModel.groupSimilarFolders.collectAsStateWithLifecycle()
     val autoplaySeconds by libraryViewModel.autoplaySeconds.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val json = backupViewModel.exportBackupJson()
+                context.contentResolver.openOutputStream(uri)?.use { stream ->
+                    stream.write(json.toByteArray(Charsets.UTF_8))
+                } ?: error("Cannot write file")
+                Toast.makeText(context, "Backup exported", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val json = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    stream.bufferedReader(Charsets.UTF_8).readText()
+                } ?: error("Cannot read file")
+                val ok = backupViewModel.importBackupJson(json)
+                val msg = if (ok) "Backup imported" else "Import failed"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context, "Import failed", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     SettingsScreen(
         onBack = onBack,
         updateSummary = updateStateSummary(updateState, viewModel.currentVersionName),
@@ -155,6 +204,12 @@ fun SettingsScreen(
         onGroupSimilarFoldersChange = libraryViewModel::setGroupSimilarFolders,
         autoplaySeconds = autoplaySeconds,
         onAutoplaySecondsChange = libraryViewModel::setAutoplaySeconds,
+        onExportBackup = {
+            exportLauncher.launch("vgallery-backup.json")
+        },
+        onImportBackup = {
+            importLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+        },
     )
 }
 
@@ -180,6 +235,8 @@ fun SettingsScreen(
     onGroupSimilarFoldersChange: (Boolean) -> Unit = {},
     autoplaySeconds: Int = AUTOPLAY_DEFAULT_SECONDS,
     onAutoplaySecondsChange: (Int) -> Unit = {},
+    onExportBackup: () -> Unit = {},
+    onImportBackup: () -> Unit = {},
 ) {
     var page by remember { mutableStateOf<AboutPage?>(null) }
 
@@ -188,6 +245,7 @@ fun SettingsScreen(
 
     Scaffold(
         containerColor = Black,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -210,6 +268,7 @@ fun SettingsScreen(
                         )
                     }
                 },
+                windowInsets = WindowInsets.statusBars,
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
             )
         }
@@ -237,6 +296,8 @@ fun SettingsScreen(
                     onGroupSimilarFoldersChange = onGroupSimilarFoldersChange,
                     autoplaySeconds = autoplaySeconds,
                     onAutoplaySecondsChange = onAutoplaySecondsChange,
+                    onExportBackup = onExportBackup,
+                    onImportBackup = onImportBackup,
                 )
                 AboutPage.APP -> AboutAppPage()
                 AboutPage.DEVELOPER -> AboutDeveloperPage(onOpenLink = onOpenLink)
@@ -284,6 +345,8 @@ private fun SettingsMenu(
     onGroupSimilarFoldersChange: (Boolean) -> Unit,
     autoplaySeconds: Int,
     onAutoplaySecondsChange: (Int) -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
 ) {
     SettingsSectionHeader("Appearance")
 
@@ -360,6 +423,26 @@ private fun SettingsMenu(
             title = "Trash",
             subtitle = "Deleted items, restorable for 30 days",
             onClick = onTrashClick
+        )
+    }
+
+    TagFoldersSettingsSection()
+
+    SettingsSectionHeader("Backup")
+
+    SettingsCard {
+        SettingsClickItem(
+            icon = Icons.Filled.Upload,
+            title = "Export settings",
+            subtitle = "Save theme, browser and library preferences to a JSON file",
+            onClick = onExportBackup,
+        )
+        HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+        SettingsClickItem(
+            icon = Icons.Filled.Save,
+            title = "Import settings",
+            subtitle = "Restore from a previously exported backup file",
+            onClick = onImportBackup,
         )
     }
 
@@ -896,4 +979,175 @@ private fun SettingsClickItem(
             modifier = Modifier.size(20.dp)
         )
     }
+}
+
+/** App-only tag folders: create / rename / delete. Never writes to device storage. */
+@Composable
+private fun TagFoldersSettingsSection(
+    viewModel: TagFoldersViewModel = hiltViewModel(),
+) {
+    val tags by viewModel.tags.collectAsStateWithLifecycle()
+    var showCreate by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<com.vgallery.app.data.gallery.TagFolder?>(null) }
+    var deleteTarget by remember { mutableStateOf<com.vgallery.app.data.gallery.TagFolder?>(null) }
+    var draftName by remember { mutableStateOf("") }
+
+    SettingsSectionHeader("Tag folders")
+
+    SettingsCard {
+        SettingsClickItem(
+            icon = Icons.Filled.Add,
+            title = "Create tag folder",
+            subtitle = "App-only label — does not create a folder on storage",
+            onClick = {
+                draftName = ""
+                showCreate = true
+            },
+        )
+        if (tags.isNotEmpty()) {
+            HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+            tags.forEachIndexed { index, tag ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Label,
+                        contentDescription = null,
+                        tint = Violet400,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = tag.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = when {
+                                tag.isEmpty -> "Empty — add media from Gallery"
+                                else -> {
+                                    val parts = buildList {
+                                        if (tag.folderNames.isNotEmpty()) {
+                                            add("${tag.folderNames.size} folder${if (tag.folderNames.size == 1) "" else "s"}")
+                                        }
+                                        if (tag.mediaUris.isNotEmpty()) {
+                                            add("${tag.mediaUris.size} item${if (tag.mediaUris.size == 1) "" else "s"}")
+                                        }
+                                    }
+                                    parts.joinToString(" · ")
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted,
+                        )
+                    }
+                    IconButton(onClick = {
+                        draftName = tag.name
+                        renameTarget = tag
+                    }) {
+                        Icon(Icons.Filled.Edit, contentDescription = "Rename", tint = TextSecondary)
+                    }
+                    IconButton(onClick = { deleteTarget = tag }) {
+                        Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete", tint = TextSecondary)
+                    }
+                }
+                if (index < tags.lastIndex) {
+                    HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+                }
+            }
+        }
+    }
+
+    if (showCreate) {
+        TagNameDialog(
+            title = "New tag folder",
+            initial = draftName,
+            confirmLabel = "Create",
+            onDismiss = { showCreate = false },
+            onConfirm = { name ->
+                viewModel.createTag(name)
+                showCreate = false
+            },
+        )
+    }
+    renameTarget?.let { tag ->
+        TagNameDialog(
+            title = "Rename tag",
+            initial = draftName,
+            confirmLabel = "Save",
+            onDismiss = { renameTarget = null },
+            onConfirm = { name ->
+                viewModel.renameTag(tag.id, name)
+                renameTarget = null
+            },
+        )
+    }
+    deleteTarget?.let { tag ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = SurfaceVariant,
+            title = { Text("Delete \"${tag.name}\"?", color = TextPrimary) },
+            text = {
+                Text(
+                    "Removes the tag only. Photos and folders on your device stay where they are.",
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteTag(tag.id)
+                    deleteTarget = null
+                }) {
+                    Text("Delete", color = Color(0xFFE57373))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun TagNameDialog(
+    title: String,
+    initial: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var value by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceVariant,
+        title = { Text(title, color = TextPrimary) },
+        text = {
+            OutlinedTextField(
+                value = value,
+                onValueChange = { value = it },
+                singleLine = true,
+                placeholder = { Text("Name", color = TextMuted) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(value) },
+                enabled = value.trim().isNotEmpty(),
+            ) {
+                Text(confirmLabel, color = Violet400)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+    )
 }

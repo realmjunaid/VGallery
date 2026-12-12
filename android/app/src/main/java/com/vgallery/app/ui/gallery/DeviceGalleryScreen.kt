@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,6 +46,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -69,6 +71,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
@@ -166,6 +169,8 @@ import com.vgallery.app.data.gallery.formatMediaDate
 import com.vgallery.app.data.gallery.formatResolution
 import com.vgallery.app.data.gallery.hasDeviceGalleryPermission
 import com.vgallery.app.data.gallery.groupAlbums
+import com.vgallery.app.data.gallery.isTagAlbumKey
+import com.vgallery.app.data.gallery.tagIdFromAlbumKey
 import com.vgallery.app.ui.theme.Black
 import com.vgallery.app.ui.theme.ErrorRed
 import com.vgallery.app.ui.theme.NewFolderDot
@@ -181,6 +186,7 @@ import com.vgallery.app.ui.theme.Violet400
 import com.vgallery.app.ui.theme.Violet500
 import com.vgallery.app.ui.theme.DarkViewerTheme
 import com.vgallery.app.ui.theme.ViewerBackdrop
+import com.vgallery.app.ui.theme.glassPanel
 
 /**
  * Auto device gallery (Google Photos style): no manual folder pick.
@@ -198,6 +204,8 @@ fun DeviceGalleryScreen(
     onSettingsClick: () -> Unit = {},
     isHome: Boolean = false,
     homeTab: HomeTab = HomeTab.PHOTOS,
+    /** Full-view feed: false hides the app bottom tabs; double-tap restores them with chrome. */
+    onViewerChromeVisible: (Boolean) -> Unit = {},
     viewModel: DeviceGalleryViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -242,6 +250,17 @@ fun DeviceGalleryScreen(
     // Shared delete targets (grid, folders, albums) with one confirm dialog.
     var deleteTargets by remember { mutableStateOf<List<DevicePhotoRow>?>(null) }
     var infoTargets by remember { mutableStateOf<List<DevicePhotoRow>?>(null) }
+    var showTagPicker by remember { mutableStateOf(false) }
+
+    val selectedAlbumTitle = remember(uiState.selectedAlbum, uiState.allTags) {
+        val key = uiState.selectedAlbum
+        when {
+            key == null -> null
+            isTagAlbumKey(key) ->
+                uiState.allTags.find { it.id == tagIdFromAlbumKey(key) }?.name ?: "Tag"
+            else -> key
+        }
+    }
 
     fun toast(msg: String) {
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -280,6 +299,13 @@ fun DeviceGalleryScreen(
     fun dismissViewer() {
         viewerIndex = -1
         searchViewerPhotos = null
+        onViewerChromeVisible(true)
+    }
+
+    // Entering the full-view feed hides bottom tabs immediately (immersive).
+    LaunchedEffect(viewerIndex) {
+        if (viewerIndex >= 0) onViewerChromeVisible(false)
+        else onViewerChromeVisible(true)
     }
 
     // System back: close viewer first, then clear selections, then back to albums.
@@ -317,10 +343,23 @@ fun DeviceGalleryScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = Black,
+            // Edge-to-edge: we pad the top chrome once; don't let Scaffold add a second status gap.
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             // A selection replaces the app bar instead of being stacked under it: two bars
             // pushed the grid down and left a big empty gap at the top.
             val foldersSelected = selectedFolders.isNotEmpty()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // Glass first so it draws under the status bar; then pad chrome content only.
+                    .glassPanel(
+                        shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
+                        fillAlpha = 0.07f,
+                        strokeAlpha = 0.12f,
+                    )
+                    .statusBarsPadding(),
+            ) {
             if (foldersSelected || selectedPhotoIds.isNotEmpty()) {
                 SelectionBar(
                     count = if (foldersSelected) selectedFolders.size else selectedPhotoIds.size,
@@ -328,6 +367,13 @@ fun DeviceGalleryScreen(
                     onShare = { sharePhotos(context, selectionRows()) },
                     onInfo = { infoTargets = selectionRows() },
                     onDelete = { deleteTargets = selectionRows() },
+                    onTag = {
+                        if (uiState.allTags.isEmpty()) {
+                            toast("Create a tag folder in Settings first")
+                        } else {
+                            showTagPicker = true
+                        }
+                    },
                     onClear = {
                         selectedFolders = emptySet()
                         selectedPhotoIds = emptySet()
@@ -350,11 +396,8 @@ fun DeviceGalleryScreen(
                 title = {
                     Column {
                         Text(
-                            text = if (isHome) {
-                                uiState.selectedAlbum ?: "VGallery"
-                            } else {
-                                uiState.selectedAlbum ?: "Device Photos"
-                            },
+                            text = selectedAlbumTitle
+                                ?: if (isHome) "VGallery" else "Device Photos",
                             color = TextPrimary,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 18.sp,
@@ -368,7 +411,7 @@ fun DeviceGalleryScreen(
                             Text(
                                 text = homeSummary(
                                     items = uiState.totalCount,
-                                    folders = uiState.albums.size,
+                                    folders = uiState.albums.size + uiState.tagAlbums.size,
                                     totalBytes = uiState.albums.sumOf { it.sizeBytes }
                                 ),
                                 color = TextMuted,
@@ -378,7 +421,7 @@ fun DeviceGalleryScreen(
                     }
                 },
                 navigationIcon = {
-                    if (!isHome) {
+                    if (!isHome || uiState.selectedAlbum != null) {
                         IconButton(onClick = {
                             if (uiState.selectedAlbum != null) viewModel.backToAlbums() else onBack()
                         }) {
@@ -423,8 +466,10 @@ fun DeviceGalleryScreen(
                         }
                     }
                 },
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
             )
+            }
             }
         }
     ) { padding ->
@@ -459,7 +504,7 @@ fun DeviceGalleryScreen(
                     // Tabs stay visible even when a tab has nothing, so an empty Photos
                     // tab can never trap you away from the Videos tab.
                     Column(modifier = Modifier.fillMaxSize()) {
-                        if (uiState.albums.isEmpty()) {
+                        if (uiState.albums.isEmpty() && uiState.tagAlbums.isEmpty()) {
                             EmptyState(
                                 message = "No ${uiState.selectedTab.label.lowercase()} found on this device"
                             )
@@ -494,6 +539,7 @@ fun DeviceGalleryScreen(
                             if (homeQuery.isBlank()) {
                                 AlbumGrid(
                                     albums = uiState.albums,
+                                    tagAlbums = uiState.tagAlbums,
                                     newFolders = uiState.newFolders,
                                     state = albumGridState,
                                     selected = selectedFolders,
@@ -508,18 +554,27 @@ fun DeviceGalleryScreen(
                                     },
                                     onAlbumLongClick = { album ->
                                         selectedFolders = selectedFolders + album.name
-                                    }
+                                    },
+                                    onTagClick = { card ->
+                                        selectedPhotoIds = emptySet()
+                                        selectedFolders = emptySet()
+                                        viewModel.openTag(card.tag.id)
+                                    },
                                 )
                             } else {
                                 // A query on home looks for *folders*, never loose files: this
                                 // screen is a folder picker, so "IMG_2024" finds nothing on purpose
                                 // and a folder name opens straight into its contents.
                                 val matchingFolders = filterAlbumsByName(uiState.albums, homeQuery)
-                                if (matchingFolders.isEmpty()) {
+                                val matchingTags = uiState.tagAlbums.filter {
+                                    it.tag.name.contains(homeQuery.trim(), ignoreCase = true)
+                                }
+                                if (matchingFolders.isEmpty() && matchingTags.isEmpty()) {
                                     EmptyState(message = "No folders match \"${homeQuery.trim()}\"")
                                 } else {
                                     AlbumGrid(
                                         albums = matchingFolders,
+                                        tagAlbums = matchingTags,
                                         newFolders = uiState.newFolders,
                                         state = searchAlbumGridState,
                                         selected = selectedFolders,
@@ -533,7 +588,12 @@ fun DeviceGalleryScreen(
                                         },
                                         onAlbumLongClick = { album ->
                                             selectedFolders = selectedFolders + album.name
-                                        }
+                                        },
+                                        onTagClick = { card ->
+                                            selectedPhotoIds = emptySet()
+                                            selectedFolders = emptySet()
+                                            viewModel.openTag(card.tag.id)
+                                        },
                                     )
                                 }
                             }
@@ -541,42 +601,70 @@ fun DeviceGalleryScreen(
                     }
                 }
                 else -> {
-                    if (uiState.photos.isEmpty()) {
-                        EmptyState(message = "No media in this folder")
-                    } else {
-                        // Grid or line-by-line list: whichever the folder's toggle last chose.
-                        val onPhotoClick: (Int) -> Unit = { gridIndex ->
-                            val id = visiblePhotos.getOrNull(gridIndex)?.id
-                            if (id != null) {
-                                if (selectedPhotoIds.isNotEmpty()) {
-                                    selectedPhotoIds = selectedPhotoIds.toggle(id)
-                                } else {
-                                    searchViewerPhotos = null
-                                    viewerIndex = gridIndex
+                    val inTag = isTagAlbumKey(uiState.selectedAlbum)
+                    val tagFolders = uiState.tagMemberFolders
+                    when {
+                        inTag && tagFolders.isEmpty() && uiState.photos.isEmpty() -> {
+                            EmptyState(message = "Nothing in this tag yet")
+                        }
+                        !inTag && uiState.photos.isEmpty() -> {
+                            EmptyState(message = "No media in this folder")
+                        }
+                        // Tag root: show tagged folders as cards (folder-wise, not flat files).
+                        inTag && tagFolders.isNotEmpty() -> {
+                            AlbumGrid(
+                                albums = tagFolders,
+                                tagAlbums = emptyList(),
+                                newFolders = emptySet(),
+                                state = folderGridState,
+                                selected = selectedFolders,
+                                onAlbumClick = { album ->
+                                    if (selectedFolders.isNotEmpty()) {
+                                        selectedFolders = selectedFolders.toggle(album.name)
+                                    } else {
+                                        selectedPhotoIds = emptySet()
+                                        viewModel.openAlbum(album.name)
+                                    }
+                                },
+                                onAlbumLongClick = { album ->
+                                    selectedFolders = selectedFolders + album.name
+                                },
+                            )
+                        }
+                        else -> {
+                            val onPhotoClick: (Int) -> Unit = { gridIndex ->
+                                val id = visiblePhotos.getOrNull(gridIndex)?.id
+                                if (id != null) {
+                                    if (selectedPhotoIds.isNotEmpty()) {
+                                        selectedPhotoIds = selectedPhotoIds.toggle(id)
+                                    } else {
+                                        searchViewerPhotos = null
+                                        viewerIndex = gridIndex
+                                    }
                                 }
                             }
-                        }
-                        val onPhotoLongClick: (Int) -> Unit = { gridIndex ->
-                            visiblePhotos.getOrNull(gridIndex)?.let {
-                                selectedPhotoIds = selectedPhotoIds + it.id
+                            val onPhotoLongClick: (Int) -> Unit = { gridIndex ->
+                                visiblePhotos.getOrNull(gridIndex)?.let {
+                                    selectedPhotoIds = selectedPhotoIds + it.id
+                                }
                             }
-                        }
-                        if (listMode) {
-                            MediaList(
-                                photos = visiblePhotos,
-                                state = folderListState,
-                                selectedIds = selectedPhotoIds,
-                                onPhotoClick = onPhotoClick,
-                                onPhotoLongClick = onPhotoLongClick
-                            )
-                        } else {
-                            PhotoGrid(
-                                photos = visiblePhotos,
-                                state = folderGridState,
-                                selectedIds = selectedPhotoIds,
-                                onPhotoClick = onPhotoClick,
-                                onPhotoLongClick = onPhotoLongClick
-                            )
+                            if (listMode) {
+                                MediaList(
+                                    photos = visiblePhotos,
+                                    state = folderListState,
+                                    selectedIds = selectedPhotoIds,
+                                    onPhotoClick = onPhotoClick,
+                                    onPhotoLongClick = onPhotoLongClick
+                                )
+                            } else {
+                                PhotoGrid(
+                                    photos = visiblePhotos,
+                                    state = folderGridState,
+                                    selectedIds = selectedPhotoIds,
+                                    onPhotoClick = onPhotoClick,
+                                    onPhotoLongClick = onPhotoLongClick
+                                )
+                            }
                         }
                     }
                 }
@@ -600,7 +688,8 @@ fun DeviceGalleryScreen(
                     startIndex = viewerIndex,
                     title = uiState.selectedAlbum ?: "",
                     autoplaySeconds = uiState.autoplaySeconds,
-                    onDismiss = { dismissViewer() }
+                    onDismiss = { dismissViewer() },
+                    onChromeVisibleChange = onViewerChromeVisible,
                 )
             }
         }
@@ -627,6 +716,59 @@ fun DeviceGalleryScreen(
         ) {
             MediaDetailsSheet(photos = infos)
         }
+    }
+
+    if (showTagPicker) {
+        AlertDialog(
+            onDismissRequest = { showTagPicker = false },
+            containerColor = SurfaceVariant,
+            title = { Text("Add to tag", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    uiState.allTags.forEach { tag ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    if (selectedFolders.isNotEmpty()) {
+                                        viewModel.addSelectionToTag(
+                                            tagId = tag.id,
+                                            folderNames = selectedFolders,
+                                        )
+                                    } else {
+                                        viewModel.addSelectionToTag(
+                                            tagId = tag.id,
+                                            mediaUris = selectedAlbumRows().map { it.uri.toString() },
+                                        )
+                                    }
+                                    showTagPicker = false
+                                    selectedFolders = emptySet()
+                                    selectedPhotoIds = emptySet()
+                                    toast("Added to \"${tag.name}\"")
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Filled.Label,
+                                contentDescription = null,
+                                tint = Violet400,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(tag.name, color = TextPrimary, fontSize = 15.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showTagPicker = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
     }
     } // root Box
 }
@@ -795,6 +937,8 @@ internal fun AlbumGrid(
     onAlbumLongClick: (DeviceAlbum) -> Unit,
     state: LazyGridState = rememberLazyGridState(),
     grouped: Boolean = false,
+    tagAlbums: List<TagAlbumCard> = emptyList(),
+    onTagClick: (TagAlbumCard) -> Unit = {},
 ) {
     LazyVerticalGrid(
         state = state,
@@ -804,6 +948,35 @@ internal fun AlbumGrid(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (tagAlbums.isNotEmpty()) {
+            item(key = "tags-heading", span = { GridItemSpan(maxLineSpan) }) {
+                Text(
+                    text = "Tags",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            items(tagAlbums, key = { "tag/${it.tag.id}" }) { card ->
+                TagAlbumCardView(
+                    card = card,
+                    onClick = { onTagClick(card) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+            if (albums.isNotEmpty()) {
+                item(key = "folders-heading", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        text = "Folders",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            }
+        }
         if (grouped) {
             // Similar names under one heading. A folder with no relatives is drawn on its own,
             // exactly as it is ungrouped, so the grid only changes where a family exists.
@@ -838,6 +1011,68 @@ internal fun AlbumGrid(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun TagAlbumCardView(
+    card: TagAlbumCard,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(SurfaceCard)
+            .clickable(onClick = onClick)
+            .padding(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1.4f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(SurfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            val cover = card.coverUri
+            if (cover != null) {
+                StaticGalleryImage(
+                    uri = cover,
+                    isVideo = false,
+                    contentDescription = card.tag.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.Label,
+                    contentDescription = null,
+                    tint = TextDisabled,
+                    modifier = Modifier.size(36.dp),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Filled.Label,
+                contentDescription = null,
+                tint = Violet400,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = card.tag.name,
+                color = TextPrimary,
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Text(text = "${card.count} items", color = TextMuted, fontSize = 12.sp)
     }
 }
 
@@ -1372,6 +1607,7 @@ private fun DevicePhotoViewer(
     title: String,
     autoplaySeconds: Int,
     onDismiss: () -> Unit,
+    onChromeVisibleChange: (Boolean) -> Unit = {},
     viewModel: DeviceGalleryViewModel = hiltViewModel()
 ) {
     // Drive-PDF style: one continuous vertical feed, every photo full-width back to back,
@@ -1403,8 +1639,8 @@ private fun DevicePhotoViewer(
     // item has to travel and the gap it travels over are the same measurement.
     val feedGap = 2.dp
     val feedGapPx = remember(density) { with(density) { feedGap.roundToPx() } }
-    // Double-tap toggles all chrome (top bar + bottom title) for pure-image viewing.
-    var uiVisible by remember { mutableStateOf(true) }
+    // Start immersive (chrome + app bottom tabs hidden); double-tap restores them.
+    var uiVisible by remember { mutableStateOf(false) }
     // One global pinch-zoom (1x-10x) owned by the feed, Google Drive PDF-viewer style.
     val feedZoom = remember { FeedZoomState() }
     // derivedStateOf so the feed only recomposes when the zoom *starts or ends*, never on every
@@ -1412,6 +1648,11 @@ private fun DevicePhotoViewer(
     val zoomed by remember { derivedStateOf { feedZoom.isZoomed } }
     // Fresh toggle inside gesture detectors (pointerInput blocks outlive recompositions).
     val toggleChrome = rememberUpdatedState({ uiVisible = !uiVisible })
+    LaunchedEffect(uiVisible) { onChromeVisibleChange(uiVisible) }
+    DisposableEffect(Unit) {
+        onChromeVisibleChange(false)
+        onDispose { onChromeVisibleChange(true) }
+    }
     // Playback follows the tapped item (Google Photos style) unless Autoplay is running, which
     // walks the whole feed: videos to their end, stills on a timer.
     var playingIndex by remember {
@@ -2066,7 +2307,7 @@ private fun DeleteConfirmDialog(
     }
 }
 
-/** Contextual bar for multi-select: count + share/info/delete/clear. */
+/** Contextual bar for multi-select: count + share/info/tag/delete/clear. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SelectionBar(
@@ -2076,7 +2317,8 @@ internal fun SelectionBar(
     onInfo: () -> Unit,
     onDelete: () -> Unit,
     onClear: () -> Unit,
-    onSelectAll: () -> Unit = {}
+    onSelectAll: () -> Unit = {},
+    onTag: (() -> Unit)? = null,
 ) {
     TopAppBar(
         title = {
@@ -2102,6 +2344,11 @@ internal fun SelectionBar(
             TextButton(onClick = onSelectAll) {
                 Text("All", color = TextPrimary, fontWeight = FontWeight.SemiBold)
             }
+            if (onTag != null) {
+                IconButton(onClick = onTag) {
+                    Icon(Icons.Filled.Label, contentDescription = "Add to tag", tint = TextPrimary)
+                }
+            }
             IconButton(onClick = onShare) {
                 Icon(Icons.Filled.Share, contentDescription = "Share", tint = TextPrimary)
             }
@@ -2112,6 +2359,7 @@ internal fun SelectionBar(
                 Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = TextPrimary)
             }
         },
+        windowInsets = WindowInsets(0, 0, 0, 0),
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
     )
 }

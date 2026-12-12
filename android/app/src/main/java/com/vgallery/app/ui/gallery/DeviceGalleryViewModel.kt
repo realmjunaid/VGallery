@@ -1,5 +1,6 @@
 package com.vgallery.app.ui.gallery
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vgallery.app.data.gallery.AUTOPLAY_DEFAULT_SECONDS
@@ -7,73 +8,86 @@ import com.vgallery.app.data.gallery.DeviceAlbum
 import com.vgallery.app.data.gallery.DeviceGalleryRepository
 import com.vgallery.app.data.gallery.DevicePhotoRow
 import com.vgallery.app.data.gallery.HomeTab
+import com.vgallery.app.data.gallery.TagFolder
 import com.vgallery.app.data.gallery.TrashedItem
+import com.vgallery.app.data.gallery.decodeTagFolders
+import com.vgallery.app.data.gallery.encodeTagFolders
 import com.vgallery.app.data.gallery.groupIntoAlbums
 import com.vgallery.app.data.gallery.inTab
+import com.vgallery.app.data.gallery.isTagAlbumKey
 import com.vgallery.app.data.gallery.sortAlbumsForHome
 import com.vgallery.app.data.gallery.sortDevicePhotos
+import com.vgallery.app.data.gallery.tagAlbumKey
+import com.vgallery.app.data.gallery.tagIdFromAlbumKey
 import com.vgallery.app.data.preferences.AppPreferences
 import com.vgallery.app.data.preferences.SortOrder
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
+/** Home card for a non-empty app-only tag folder. */
+data class TagAlbumCard(
+    val tag: TagFolder,
+    val count: Int,
+    val coverUri: Uri?,
+)
+
 data class DeviceGalleryUiState(
     val albums: List<DeviceAlbum> = emptyList(),
     val photos: List<DevicePhotoRow> = emptyList(),
-    /** null = album list (folder-wise); non-null = inside one folder. */
+    /** null = album list; non-null = inside one device folder or a tag. */
     val selectedAlbum: String? = null,
-    /** Home tab: Photos (still images) or Videos (videos, GIFs, animated WebPs). */
     val selectedTab: HomeTab = HomeTab.PHOTOS,
     val isLoading: Boolean = true,
     val hasPermission: Boolean = false,
-    /** Items across the selected tab's albums. */
     val totalCount: Int = 0,
-    /** Folders detected on the device but never opened yet: the home green dot. */
     val newFolders: Set<String> = emptySet(),
-    /** Pull-to-refresh spinner (content stays visible underneath). */
     val isRefreshing: Boolean = false,
-    /** Name filter inside the open album. */
     val searchQuery: String = "",
-    /** Home: folders whose names open the same way, gathered under one heading (Settings › Library). */
     val groupSimilarFolders: Boolean = false,
-    /** Autoplay speed: seconds each photo holds the screen before the feed glides on (Settings › Playback). */
-    val autoplaySeconds: Int = AUTOPLAY_DEFAULT_SECONDS
+    val autoplaySeconds: Int = AUTOPLAY_DEFAULT_SECONDS,
+    val allTags: List<TagFolder> = emptyList(),
+    val tagAlbums: List<TagAlbumCard> = emptyList(),
+    val tagMemberFolders: List<DeviceAlbum> = emptyList(),
 )
 
 @HiltViewModel
 class DeviceGalleryViewModel @Inject constructor(
     private val repository: DeviceGalleryRepository,
-    private val preferences: AppPreferences
+    private val preferences: AppPreferences,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DeviceGalleryUiState())
     val uiState: StateFlow<DeviceGalleryUiState> = _uiState.asStateFlow()
 
     init {
-        // The two Settings the gallery draws with: home's folder grouping and autoplay's pace.
-        // Collected here so what is chosen in Settings is already in force on the next look.
         viewModelScope.launch {
             preferences.settings.collect { settings ->
                 _uiState.update {
                     it.copy(
                         groupSimilarFolders = settings.groupSimilarFolders,
-                        autoplaySeconds = settings.autoAdvanceDelaySeconds
+                        autoplaySeconds = settings.autoAdvanceDelaySeconds,
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            preferences.tagFoldersJson.collect { json ->
+                val tags = decodeTagFolders(json)
+                _uiState.update { state ->
+                    derive(state.copy(allTags = tags), repository.cachedSnapshot())
                 }
             }
         }
     }
 
-    // No silent background check on launch: the app is fully offline.
-
     fun requiredPermissions(): Array<String> = repository.requiredPermissions()
 
-    /** Called on screen entry and after the permission dialog resolves. */
     fun refresh(hasPermission: Boolean) {
         _uiState.update { it.copy(hasPermission = hasPermission) }
         if (!hasPermission) {
@@ -84,14 +98,11 @@ class DeviceGalleryViewModel @Inject constructor(
     }
 
     fun loadAlbums() {
-        // Stale-while-revalidate: a scan that already has folders must not flip isLoading, or the
-        // home grid is replaced by a spinner and its scroll position is lost on the way back.
         val keepVisible = _uiState.value.albums.isNotEmpty() || repository.cachedSnapshot().isNotEmpty()
         _uiState.update { it.copy(isLoading = !keepVisible, isRefreshing = false) }
         viewModelScope.launch { reload() }
     }
 
-    /** Pull-to-refresh: picks up new photos/folders without the full loading screen. */
     fun pullRefresh() {
         val state = _uiState.value
         if (state.isLoading || state.isRefreshing || !state.hasPermission) return
@@ -107,94 +118,149 @@ class DeviceGalleryViewModel @Inject constructor(
                 state.copy(
                     isLoading = false,
                     isRefreshing = false,
-                    // A scan that found nothing because access was revoked must show the prompt,
-                    // not an empty gallery.
                     hasPermission = repository.hasPermission(),
-                    newFolders = newFolders
+                    newFolders = newFolders,
                 ),
-                rows
+                rows,
             )
         }
-        // Paint first, sniff later: animated-WebP flags upgrade silently in background.
         refreshAnimatedFlags()
     }
 
     private suspend fun refreshAnimatedFlags() {
-        // An empty cache means the scan did not publish (permission just went away, or a delete
-        // reset it): deriving the gallery from it would blank every folder for a frame.
         val snapshot = repository.cachedSnapshot()
         if (snapshot.isEmpty()) return
         val refreshed = repository.sniffAnimatedWebps(snapshot)
-        // Nothing new to flag: keep the state as it is instead of deriving an identical one.
         if (refreshed === snapshot) return
         _uiState.update { derive(it, refreshed) }
     }
 
-    /**
-     * Albums and open-folder rows for [state]'s tab, derived from [rows].
-     *
-     * The tab filters [rows] first, so a folder only ever lists its own tab's media:
-     * Videos = videos + GIFs + animated WebPs, Photos = still images.
-     */
     private fun derive(state: DeviceGalleryUiState, rows: List<DevicePhotoRow>): DeviceGalleryUiState {
         val tabRows = rows.filter { it.inTab(state.selectedTab) }
-        // Home folders: new ones first, then newest date added (the green dot comes from state).
         val albums = sortAlbumsForHome(groupIntoAlbums(tabRows), state.newFolders)
         val selected = state.selectedAlbum
-        return state.copy(
-            albums = albums,
-            totalCount = albums.sumOf { it.count },
-            photos = if (selected == null) {
-                emptyList()
-            } else {
-                // Inside a folder the items are always A–Z, whatever the viewer's sort setting is.
-                sortDevicePhotos(
+        val tagCards = state.allTags.mapNotNull { tag ->
+            val matching = rowsInTag(tag, tabRows)
+            if (matching.isEmpty()) return@mapNotNull null
+            TagAlbumCard(
+                tag = tag,
+                count = matching.size,
+                coverUri = matching.maxByOrNull { it.dateModified }?.uri,
+            )
+        }
+        val photos: List<DevicePhotoRow>
+        val tagMemberFolders: List<DeviceAlbum>
+        when {
+            selected == null -> {
+                photos = emptyList()
+                tagMemberFolders = emptyList()
+            }
+            isTagAlbumKey(selected) -> {
+                val tag = state.allTags.find { it.id == tagIdFromAlbumKey(selected) }
+                val folderSet = tag?.folderNames?.map { it.ifBlank { "Unknown" } }?.toSet().orEmpty()
+                // Folder-tagged albums show as folders inside the tag — not flattened files.
+                tagMemberFolders = albums.filter { it.name in folderSet }
+                // Only individually tagged media that are not already covered by a tagged folder.
+                val loose = if (tag == null) {
+                    emptyList()
+                } else {
+                    tabRows.filter { row ->
+                        row.uri.toString() in tag.mediaUris &&
+                            row.bucketName.ifBlank { "Unknown" } !in folderSet
+                    }
+                }
+                photos = sortDevicePhotos(loose, SortOrder.NAME_ASC)
+            }
+            else -> {
+                photos = sortDevicePhotos(
                     tabRows.filter { row ->
                         row.bucketName.ifBlank { "Unknown" } == selected ||
                             selected == DeviceGalleryRepository.ALL_PHOTOS_ALBUM
                     },
-                    SortOrder.NAME_ASC
+                    SortOrder.NAME_ASC,
                 )
+                tagMemberFolders = emptyList()
             }
+        }
+        return state.copy(
+            albums = albums,
+            totalCount = albums.sumOf { it.count },
+            photos = photos,
+            tagAlbums = tagCards,
+            tagMemberFolders = tagMemberFolders,
         )
+    }
+
+    private fun rowsInTag(tag: TagFolder, tabRows: List<DevicePhotoRow>): List<DevicePhotoRow> {
+        if (tag.isEmpty) return emptyList()
+        val folders = tag.folderNames.map { it.ifBlank { "Unknown" } }.toSet()
+        return tabRows.filter { row ->
+            row.uri.toString() in tag.mediaUris ||
+                row.bucketName.ifBlank { "Unknown" } in folders
+        }
     }
 
     fun openAlbum(name: String?) {
         if (name == null) {
-            // Back to the folders: re-order now that an opened folder may have lost its flag.
             _uiState.update {
                 derive(
-                    it.copy(selectedAlbum = null, photos = emptyList(), searchQuery = ""),
-                    repository.cachedSnapshot()
+                    it.copy(
+                        selectedAlbum = null,
+                        photos = emptyList(),
+                        searchQuery = "",
+                        tagMemberFolders = emptyList(),
+                    ),
+                    repository.cachedSnapshot(),
                 )
             }
             return
         }
-        // Cache is warm after the first scan: open instantly, no loading flash.
-        val instant = _uiState.value.albums.isNotEmpty()
-        // Opening a folder clears its "new" dot: drop it from state now, persist in the background.
+        val instant = _uiState.value.albums.isNotEmpty() || _uiState.value.tagAlbums.isNotEmpty()
+        val openingRealFolder = !isTagAlbumKey(name)
         _uiState.update {
             it.copy(
                 selectedAlbum = name,
                 isLoading = !instant,
                 searchQuery = "",
-                newFolders = it.newFolders - name
+                newFolders = if (openingRealFolder) it.newFolders - name else it.newFolders,
             )
         }
         viewModelScope.launch {
-            repository.markFolderOpened(name)
+            if (openingRealFolder) repository.markFolderOpened(name)
             val rows = repository.loadAllPhotos(fresh = false)
             _uiState.update { derive(it.copy(isLoading = false), rows) }
         }
     }
 
-    /** Switches the home tab; albums and any open folder re-derive from the cached scan. */
+    fun openTag(tagId: String) = openAlbum(tagAlbumKey(tagId))
+
+    fun addSelectionToTag(
+        tagId: String,
+        mediaUris: Collection<String> = emptyList(),
+        folderNames: Collection<String> = emptyList(),
+    ) {
+        if (mediaUris.isEmpty() && folderNames.isEmpty()) return
+        viewModelScope.launch {
+            val list = decodeTagFolders(preferences.tagFoldersJson.first()).map { tag ->
+                if (tag.id != tagId) {
+                    tag
+                } else {
+                    tag.copy(
+                        mediaUris = tag.mediaUris + mediaUris,
+                        folderNames = tag.folderNames + folderNames.map { it.ifBlank { "Unknown" } },
+                    )
+                }
+            }
+            preferences.setTagFoldersJson(encodeTagFolders(list))
+        }
+    }
+
     fun selectTab(tab: HomeTab) {
         if (_uiState.value.selectedTab == tab) return
         _uiState.update {
             derive(
                 it.copy(selectedTab = tab, selectedAlbum = null, searchQuery = ""),
-                repository.cachedSnapshot()
+                repository.cachedSnapshot(),
             )
         }
     }
@@ -205,22 +271,14 @@ class DeviceGalleryViewModel @Inject constructor(
         _uiState.update { it.copy(searchQuery = query) }
     }
 
-    /** Photos of the open album matching the search box (empty query = everything). */
     fun visiblePhotos(photos: List<DevicePhotoRow>, query: String): List<DevicePhotoRow> =
         if (query.isBlank()) photos
         else photos.filter { it.name.contains(query.trim(), ignoreCase = true) }
 
-    /** Rescans after a consent grant or a viewer delete. */
     fun refreshAfterDelete() {
         viewModelScope.launch { reload() }
     }
 
-    /**
-     * Moves items to the Trash (Google-Photos style): the files stay on disk and are
-     * simply hidden from every scan, so this needs no MediaStore write permission and no
-     * consent dialog — which is what used to fail with "Permission denied". The items
-     * can be restored from the Trash screen until they are permanently deleted.
-     */
     fun moveToTrash(rows: List<DevicePhotoRow>, onDone: (Boolean, String) -> Unit) {
         if (rows.isEmpty()) return
         viewModelScope.launch {
@@ -234,6 +292,7 @@ class DeviceGalleryViewModel @Inject constructor(
             onDone(ok, if (ok) label else "Couldn't move to trash")
         }
     }
+
     fun photosInFolders(names: Set<String>): List<DevicePhotoRow> {
         if (names.isEmpty()) return emptyList()
         val normalized = names.map { it.ifBlank { "Unknown" } }.toSet()
