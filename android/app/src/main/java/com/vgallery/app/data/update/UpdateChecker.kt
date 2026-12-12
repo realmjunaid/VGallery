@@ -15,9 +15,11 @@ import javax.inject.Singleton
 /**
  * Finds the newest published release.
  *
- * GitHub is the primary source because it is the one that actually hosts the APK assets. The GitLab
- * mirror (same tags, pushed together) is asked only when GitHub cannot answer — and then just the
- * version is trusted, since the APK is still fetched from GitHub.
+ * GitHub's JSON API is preferred because it lists APK assets and digests. When that API is
+ * rate-limited (HTTP 403), the public releases Atom feed is used next — same tags, no API quota.
+ * The GitLab mirror is asked last and only for the version; the APK still comes from GitHub.
+ *
+ * Across sources the highest final version wins, so a stale mirror cannot hide a newer GitHub tag.
  *
  * Everything here is best-effort: no network, a proxy, a rate limit or a malformed reply all end in
  * `null`, which the UI reports as "could not check" and never as a crash.
@@ -27,7 +29,14 @@ class UpdateChecker @Inject constructor() {
 
     /** The newest release, or null when no host could be reached or understood. */
     suspend fun latest(): AppRelease? = withContext(Dispatchers.IO) {
-        fetchGitHub() ?: fetchGitLabRelease() ?: fetchGitLabTag()
+        newestRelease(
+            listOfNotNull(
+                fetchGitHub(),
+                fetchGitHubAtom(),
+                fetchGitLabRelease(),
+                fetchGitLabTag(),
+            ),
+        )
     }
 
     private fun fetchGitHub(): AppRelease? {
@@ -38,20 +47,37 @@ class UpdateChecker @Inject constructor() {
         }
         return try {
             val json = JSONObject(body)
-            val tag = json.optString("tag_name").trim()
-            val version = tag.removePrefix("v")
-            if (tag.isEmpty() || parseVersion(version) == null) return null
-            val canonicalTag = if (tag.startsWith("v")) tag else releaseTag(version)
-            val assets = json.optJSONArray("assets").toAssetList()
-            val apk = pickApkAsset(assets)
+            releaseFromTag(
+                tag = json.optString("tag_name").trim(),
+                notes = json.optString("body").takeIf { it.isNotBlank() }?.let { clamp(it) },
+                assets = json.optJSONArray("assets").toAssetList(),
+                source = "GitHub",
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Public Atom feed — not under the unauthenticated REST rate limit. Only the tag is read; the
+     * APK URL is rebuilt to the same path GitHub always publishes under.
+     */
+    private fun fetchGitHubAtom(): AppRelease? {
+        val body = try {
+            read(UPDATE_RELEASE_ATOM, "application/atom+xml")
+        } catch (_: Exception) {
+            return null
+        }
+        return try {
+            val version = newestVersionName(parseAtomReleaseTags(body)) ?: return null
+            val tag = releaseTag(version)
             AppRelease(
                 versionName = version,
-                tag = canonicalTag,
-                notes = json.optString("body").takeIf { it.isNotBlank() }?.let { clamp(it) },
-                apkUrl = apk?.url?.takeIf(::isTrustedDownloadUrl)
-                    ?: githubApkUrl(canonicalTag, version),
-                apkSha256 = sha256Hex(apk?.digest),
-                source = "GitHub",
+                tag = tag,
+                notes = null,
+                apkUrl = githubApkUrl(tag, version),
+                apkSha256 = null,
+                source = "GitHub feed",
             )
         } catch (_: Exception) {
             null
@@ -66,22 +92,16 @@ class UpdateChecker @Inject constructor() {
         }
         return try {
             val releases = JSONArray(body)
-            if (releases.length() == 0) return null
-            val release = releases.optJSONObject(0) ?: return null
-            val tag = release.optString("tag_name").trim()
-            val version = tag.removePrefix("v")
-            if (tag.isEmpty() || parseVersion(version) == null) return null
-            val canonicalTag = if (tag.startsWith("v")) tag else releaseTag(version)
-            val apk = pickApkAsset(release.optJSONObject("assets")?.optJSONArray("links").toAssetList())
-            AppRelease(
-                versionName = version,
-                tag = canonicalTag,
-                notes = release.optString("description").takeIf { it.isNotBlank() }?.let { clamp(it) },
-                apkUrl = apk?.url?.takeIf(::isTrustedDownloadUrl)
-                    ?: githubApkUrl(canonicalTag, version),
-                apkSha256 = null,
-                source = "GitLab",
-            )
+            val candidates = (0 until releases.length()).mapNotNull { index ->
+                val release = releases.optJSONObject(index) ?: return@mapNotNull null
+                releaseFromTag(
+                    tag = release.optString("tag_name").trim(),
+                    notes = release.optString("description").takeIf { it.isNotBlank() }?.let { clamp(it) },
+                    assets = release.optJSONObject("assets")?.optJSONArray("links").toAssetList(),
+                    source = "GitLab",
+                )
+            }
+            newestRelease(candidates)
         } catch (_: Exception) {
             null
         }
@@ -116,6 +136,33 @@ class UpdateChecker @Inject constructor() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Builds an [AppRelease] only for a final Android tag (`v1.2.6`, not `v1.0.2-windows` /
+     * `v1.1.0-rc1`). Non-final tags are ignored so a platform-specific or pre-release "latest"
+     * cannot be offered as an update.
+     */
+    private fun releaseFromTag(
+        tag: String,
+        notes: String?,
+        assets: List<ReleaseAsset>,
+        source: String,
+    ): AppRelease? {
+        if (tag.isEmpty()) return null
+        val version = tag.removePrefix("v").removePrefix("V").trim()
+        if (!isFinalReleaseName(version)) return null
+        val canonicalTag = releaseTag(version)
+        val apk = pickApkAsset(assets)
+        return AppRelease(
+            versionName = version,
+            tag = canonicalTag,
+            notes = notes,
+            apkUrl = apk?.url?.takeIf(::isTrustedDownloadUrl)
+                ?: githubApkUrl(canonicalTag, version),
+            apkSha256 = sha256Hex(apk?.digest),
+            source = source,
+        )
     }
 
     /** Normalises GitHub (`browser_download_url`, `digest`) and GitLab (`direct_asset_url`) assets. */

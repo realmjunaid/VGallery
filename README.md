@@ -15,7 +15,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 <p>
   <img src="https://img.shields.io/badge/Android-9.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 9.0+">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/Android-1.2.6-7C3AED" alt="Android 1.2.6">
+  <img src="https://img.shields.io/badge/Android-1.2.7-7C3AED" alt="Android 1.2.7">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License">
   <img src="https://img.shields.io/badge/Offline-First-22c55e" alt="Offline First">
 </p>
@@ -34,7 +34,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 - **Themes** — System / Dark / Light + accent colours + pure black AMOLED.
 - **Private by design** — nothing leaves your device. No ads, no analytics.
 
-## 📱 Android highlights (1.2.6)
+## 📱 Android highlights (1.2.7)
 
 ### Gallery
 - Edge-to-edge glass chrome (no double status-bar gap)
@@ -63,8 +63,8 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 ## 📥 Download & Install
 
 ### Android
-1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.2.6**)
-2. Download `vgallery_v1.2.6-release.apk`
+1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.2.7**)
+2. Download `vgallery_v1.2.7-release.apk`
 3. Install and allow photo access (and notifications if you want download progress in the shade). Requires **Android 9+**.
 
 ### Windows
@@ -112,7 +112,7 @@ The installer will be in:
 cd android
 ./gradlew :app:assembleRelease
 ```
-APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.2.6-release.apk`).
+APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.2.7-release.apk`).
 
 ## 📄 License
 

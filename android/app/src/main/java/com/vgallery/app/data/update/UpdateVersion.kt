@@ -12,6 +12,12 @@ const val UPDATE_REPO = "realmjunaid/vgallery"
 /** GitHub's "latest release" endpoint (drafts and pre-releases are excluded by GitHub itself). */
 const val UPDATE_RELEASE_API = "https://api.github.com/repos/$UPDATE_REPO/releases/latest"
 
+/**
+ * Public Atom feed of releases. Used when the JSON API is rate-limited (common on shared IPs):
+ * the feed is not under the same unauthenticated API quota and still lists every published tag.
+ */
+const val UPDATE_RELEASE_ATOM = "https://github.com/$UPDATE_REPO/releases.atom"
+
 /** The GitLab mirror's releases, asked only when GitHub cannot answer. */
 const val UPDATE_GITLAB_API = "https://gitlab.com/api/v4/projects/realmjunaid%2Fvgallery/releases"
 
@@ -95,6 +101,25 @@ fun newestVersionName(tags: List<String>): String? = tags
 /** True for a plain final release name: at least two numeric parts and no `-beta`/`+build` suffix. */
 fun isFinalReleaseName(name: String): Boolean =
     !name.contains('-') && !name.contains('+') && parseVersion(name) != null
+
+/**
+ * Tag names mentioned in a GitHub releases Atom feed (`…/releases/tag/v1.2.6`). Windows and
+ * pre-release tags are left in; [newestVersionName] drops anything that is not a final Android build.
+ */
+fun parseAtomReleaseTags(atomXml: String): List<String> {
+    val pattern = Regex("""/releases/tag/(v?[\w.-]+)""")
+    return pattern.findAll(atomXml).map { it.groupValues[1] }.distinct().toList()
+}
+
+/** The highest [AppRelease] by version; null when the list is empty or nothing is parseable. */
+fun newestRelease(releases: List<AppRelease>): AppRelease? = releases
+    .mapNotNull { release ->
+        val parts = parseVersion(release.versionName)?.takeIf { isFinalReleaseName(release.versionName) }
+            ?: return@mapNotNull null
+        release to parts
+    }
+    .maxWithOrNull { left, right -> compareVersions(left.second, right.second) }
+    ?.first
 
 /** The one asset worth downloading: the release APK first, any other APK after that. */
 fun pickApkAsset(assets: List<ReleaseAsset>): ReleaseAsset? =

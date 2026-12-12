@@ -7,7 +7,9 @@ import com.vgallery.app.data.update.compareVersions
 import com.vgallery.app.data.update.githubApkUrl
 import com.vgallery.app.data.update.isNewerVersion
 import com.vgallery.app.data.update.isTrustedDownloadUrl
+import com.vgallery.app.data.update.newestRelease
 import com.vgallery.app.data.update.newestVersionName
+import com.vgallery.app.data.update.parseAtomReleaseTags
 import com.vgallery.app.data.update.parseVersion
 import com.vgallery.app.data.update.pickApkAsset
 import com.vgallery.app.data.update.releaseApkName
@@ -184,5 +186,47 @@ class UpdateVersionTest {
         assertNull(newestVersionName(listOf("v1.1.0-rc1", "v1.0.8-beta.2")))
         assertEquals("1.1.0", newestVersionName(listOf("v1.1.0-rc1", "v1.1.0", "v1.0.8")))
         assertEquals("1.0.9", newestVersionName(listOf("v1.0.10+build.7", "v1.0.9")))
+    }
+
+    @Test
+    fun atomFeedTagsAreReadAndWindowsTagsDoNotWin() {
+        val atom = """
+            <feed>
+              <entry>
+                <link href="https://github.com/realmjunaid/vgallery/releases/tag/v1.2.6"/>
+                <title>VGallery Android 1.2.6</title>
+              </entry>
+              <entry>
+                <link href="https://github.com/realmjunaid/vgallery/releases/tag/v1.0.2-windows"/>
+                <title>VGallery for Windows 1.0.2</title>
+              </entry>
+              <entry>
+                <link href="https://github.com/realmjunaid/vgallery/releases/tag/v1.1.6"/>
+                <title>VGallery for Android 1.1.6</title>
+              </entry>
+            </feed>
+        """.trimIndent()
+        assertEquals(
+            listOf("v1.2.6", "v1.0.2-windows", "v1.1.6"),
+            parseAtomReleaseTags(atom),
+        )
+        assertEquals("1.2.6", newestVersionName(parseAtomReleaseTags(atom)))
+    }
+
+    @Test
+    fun theNewestSourceWinsEvenWhenAStaleMirrorAnswersFirst() {
+        fun release(version: String, source: String) = AppRelease(
+            versionName = version,
+            tag = "v$version",
+            notes = null,
+            apkUrl = "https://github.com/realmjunaid/vgallery/releases/download/v$version/x.apk",
+            apkSha256 = null,
+            source = source,
+        )
+        val staleMirror = release("1.1.6", "GitLab")
+        val feed = release("1.2.6", "GitHub feed")
+        assertEquals("1.2.6", newestRelease(listOf(staleMirror, feed))?.versionName)
+        assertEquals("GitHub feed", newestRelease(listOf(staleMirror, feed))?.source)
+        assertNull(newestRelease(emptyList()))
     }
 }
