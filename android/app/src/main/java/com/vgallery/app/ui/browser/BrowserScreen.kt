@@ -57,6 +57,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -150,6 +151,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.PlatformTextStyle
@@ -569,67 +571,110 @@ fun BrowserScreen(
                             modifier = Modifier.size(22.dp),
                         )
                     }
-                    Row(
+                    Box(
                         modifier = Modifier
                             .weight(1f)
                             .height(40.dp)
                             .clip(RoundedCornerShape(20.dp))
-                            .background(Color(0xFF303134))
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .background(Color(0xFF303134)),
                     ) {
-                        if (!showNtp && !addressFocused) {
-                            Icon(
-                                imageVector = if (isSecure) Icons.Filled.Lock else Icons.Filled.Info,
-                                contentDescription = null,
-                                tint = TextSecondary,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                        }
-                        BasicTextField(
-                            value = if (addressFocused) {
-                                if (BrowserViewModel.isNewTabPage(uiState.addressBar)) "" else uiState.addressBar
-                            } else {
-                                displayHost
-                            },
-                            onValueChange = {
-                                if (!addressFocused) addressFocused = true
-                                viewModel.onAddressBarChange(it)
-                            },
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(addressFocus)
-                                .onFocusChanged { focus ->
-                                    addressFocused = focus.isFocused
-                                },
-                            singleLine = true,
-                            textStyle = TextStyle(
-                                color = TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Normal,
-                            ),
-                            cursorBrush = SolidColor(ChromeBlue),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                            keyboardActions = KeyboardActions(onGo = { goToAddress() }),
-                            decorationBox = { inner ->
-                                Box(contentAlignment = Alignment.CenterStart) {
-                                    if (
-                                        (addressFocused &&
-                                            (uiState.addressBar.isBlank() ||
-                                                BrowserViewModel.isNewTabPage(uiState.addressBar))) ||
-                                        (!addressFocused && showNtp)
-                                    ) {
-                                        Text(
-                                            "Search Google or type URL",
-                                            color = TextMuted,
-                                            fontSize = 15.sp,
-                                        )
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (!showNtp && !addressFocused) {
+                                Icon(
+                                    imageVector = if (isSecure) Icons.Filled.Lock else Icons.Filled.Info,
+                                    contentDescription = null,
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            BasicTextField(
+                                value = if (addressFocused) {
+                                    if (BrowserViewModel.isNewTabPage(uiState.addressBar)) {
+                                        ""
+                                    } else {
+                                        uiState.addressBar
                                     }
-                                    inner()
-                                }
-                            },
-                        )
+                                } else {
+                                    displayHost
+                                },
+                                onValueChange = {
+                                    if (!addressFocused) addressFocused = true
+                                    viewModel.onAddressBarChange(it)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(addressFocus)
+                                    .onFocusChanged { focus ->
+                                        addressFocused = focus.isFocused
+                                    },
+                                singleLine = true,
+                                textStyle = TextStyle(
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Normal,
+                                ),
+                                cursorBrush = SolidColor(ChromeBlue),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(onGo = { goToAddress() }),
+                                decorationBox = { inner ->
+                                    Box(contentAlignment = Alignment.CenterStart) {
+                                        if (
+                                            (addressFocused &&
+                                                (uiState.addressBar.isBlank() ||
+                                                    BrowserViewModel.isNewTabPage(uiState.addressBar))) ||
+                                            (!addressFocused && showNtp)
+                                        ) {
+                                            Text(
+                                                "Search Google or type URL",
+                                                color = TextMuted,
+                                                fontSize = 15.sp,
+                                            )
+                                        }
+                                        inner()
+                                    }
+                                },
+                            )
+                        }
+                        // Unfocused omnibox: double-tap copies full URL; single tap focuses.
+                        if (!addressFocused) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(uiState.addressBar) {
+                                        detectTapGestures(
+                                            onDoubleTap = {
+                                                val url = uiState.addressBar.trim()
+                                                if (url.isBlank() ||
+                                                    BrowserViewModel.isNewTabPage(url)
+                                                ) {
+                                                    return@detectTapGestures
+                                                }
+                                                val cm = context.getSystemService(
+                                                    Context.CLIPBOARD_SERVICE,
+                                                ) as ClipboardManager
+                                                cm.setPrimaryClip(
+                                                    ClipData.newPlainText("url", url),
+                                                )
+                                                Toast.makeText(
+                                                    context,
+                                                    "URL copied",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            },
+                                            onTap = {
+                                                addressFocused = true
+                                                addressFocus.requestFocus()
+                                            },
+                                        )
+                                    },
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier.size(40.dp),

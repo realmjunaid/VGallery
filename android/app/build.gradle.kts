@@ -41,7 +41,7 @@ val missingReleaseSigning: List<String> = buildList {
 }
 
 /** Single place for the version: also names the APK file (vgallery_vX.Y.Z.apk). */
-val APP_VERSION_NAME = "1.2.11"
+val APP_VERSION_NAME = "1.2.12"
 
 android {
     namespace = "com.vgallery.app"
@@ -62,7 +62,7 @@ android {
         targetSdk = 36
         // VGallery starts fresh: new package identity, first version.
         // Bump APP_VERSION_NAME (and code) here; the APK file is named from it below.
-        versionCode = 35
+        versionCode = 36
         versionName = APP_VERSION_NAME
     }
 

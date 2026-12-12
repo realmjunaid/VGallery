@@ -492,7 +492,7 @@ fun DownloadsScreen(
             onGalleryModeChange = { addLinkGalleryMode = it },
             galleryBusy = galleryBusy,
             galleryStatus = galleryStatus,
-            onDismiss = { if (!galleryBusy) addLinkOpen = false },
+            onDismiss = { addLinkOpen = false },
             onAdd = {
                 val url = addLinkUrl.trim()
                 if (url.isBlank()) {
@@ -515,7 +515,11 @@ fun DownloadsScreen(
                         wifiOnlyThis = if (addLinkWifiOnly) true else null,
                         folderName = addLinkName.takeIf { it.isNotBlank() },
                     )
-                    addLinkOpen = false
+                    // Keep dialog open so another album link can be queued immediately.
+                    addLinkUrl = ""
+                    addLinkName = ""
+                    addLinkReferer = ""
+                    Toast.makeText(context, "Album queued — paste another link if needed", Toast.LENGTH_SHORT).show()
                 } else {
                     viewModel.addLink(
                         rawUrl = url,
@@ -783,11 +787,10 @@ private fun AddLinkDialog(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = false,
                 maxLines = 3,
-                enabled = !galleryBusy,
                 placeholder = {
                     Text(
                         if (galleryMode) {
-                            "e-hentai.org/g/… or pawchive.pw/fanbox/…/post/…"
+                            "Paste album/post link (multiple jobs OK)"
                         } else {
                             "HTTP(S) download link"
                         },
@@ -804,7 +807,6 @@ private fun AddLinkDialog(
                 onValueChange = onRefererChange,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                enabled = !galleryBusy,
                 placeholder = { Text("leave empty if not sure", color = DmMuted) },
                 colors = fieldColors,
             )
@@ -820,7 +822,6 @@ private fun AddLinkDialog(
                 onValueChange = onFileNameChange,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                enabled = !galleryBusy,
                 placeholder = {
                     Text(
                         if (galleryMode) "Uses gallery title if empty" else "File name (optional)",
@@ -842,14 +843,11 @@ private fun AddLinkDialog(
             Spacer(Modifier.height(8.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.clickable(enabled = !galleryBusy) {
-                    onGalleryModeChange(!galleryMode)
-                },
+                modifier = Modifier.clickable { onGalleryModeChange(!galleryMode) },
             ) {
                 Checkbox(
                     checked = galleryMode,
                     onCheckedChange = onGalleryModeChange,
-                    enabled = !galleryBusy,
                 )
                 Text(
                     "Grab all images (every pagination page)",
@@ -861,13 +859,12 @@ private fun AddLinkDialog(
                 Checkbox(
                     checked = wifiOnly,
                     onCheckedChange = onWifiOnlyChange,
-                    enabled = !galleryBusy,
                 )
                 Text("Wifi only", color = DmText, fontSize = 13.sp)
             }
             Text(
                 if (galleryMode) {
-                    "All pages → original/raw photos, GIFs & videos. Saved in Download/VGallery/<post title>/ (no compress)."
+                    "Photos/GIFs/videos only (no zip/rar). Each file starts downloading as soon as it is grabbed. Multiple links can run together."
                 } else {
                     "Supports direct HTTP(S) download links."
                 },
@@ -888,7 +885,7 @@ private fun AddLinkDialog(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                TextButton(onClick = onAdd, enabled = !galleryBusy) {
+                TextButton(onClick = onAdd) {
                     Text(
                         if (galleryMode) "GRAB ALL" else "ADD",
                         color = DmAccent,
@@ -896,10 +893,10 @@ private fun AddLinkDialog(
                     )
                 }
                 Row {
-                    TextButton(onClick = onDismiss, enabled = !galleryBusy) {
+                    TextButton(onClick = onDismiss) {
                         Text("CANCEL", color = DmAccent, fontWeight = FontWeight.Bold)
                     }
-                    TextButton(onClick = onAdd, enabled = !galleryBusy) {
+                    TextButton(onClick = onAdd) {
                         Text(
                             if (galleryMode) "START" else "CONNECT",
                             color = DmAccent,

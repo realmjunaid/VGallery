@@ -79,18 +79,42 @@ object GalleryAlbumCrawler {
             .takeIf { it.isNotBlank() }
     }
 
+    private val ARCHIVE_EXT_RE = Regex(
+        """\.(zip|rar|7z|tar|gz|bz2|xz|cbz|cbr)(?:$|\?|#)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Zip / rar / archiver.php — never grabbed or queued. */
+    fun isArchiveUrlOrName(urlOrName: String): Boolean {
+        val s = urlOrName.lowercase()
+        if (s.contains("archiver.php") || s.contains("/archiver?")) return true
+        if (ARCHIVE_EXT_RE.containsMatchIn(s)) return true
+        val f = runCatching { Uri.parse(urlOrName).getQueryParameter("f") }.getOrNull().orEmpty()
+        return f.isNotBlank() && ARCHIVE_EXT_RE.containsMatchIn(f)
+    }
+
     /**
      * Collect original/raw media URLs for the post. Folder name = post title.
+     *
+     * [onMeta] fires once the folder title is known.
+     * [onFile] fires for each media file as soon as it is resolved so downloads can start
+     * while the rest of the album is still being grabbed. Zip/rar are never emitted.
      */
     suspend fun crawl(
         galleryUrl: String,
         cookies: String? = null,
         userAgent: String? = null,
         onProgress: (phase: String, done: Int, total: Int) -> Unit = { _, _, _ -> },
+        onMeta: (title: String, galleryUrl: String) -> Unit = { _, _ -> },
+        onFile: (AlbumFile) -> Unit = {},
     ): Album = withContext(Dispatchers.IO) {
         when (detectSite(galleryUrl)) {
-            Site.PAWCHIVE -> crawlPawchive(galleryUrl, cookies, userAgent, onProgress)
-            Site.EHENTAI -> crawlEhentai(galleryUrl, cookies, userAgent, onProgress)
+            Site.PAWCHIVE -> crawlPawchive(
+                galleryUrl, cookies, userAgent, onProgress, onMeta, onFile,
+            )
+            Site.EHENTAI -> crawlEhentai(
+                galleryUrl, cookies, userAgent, onProgress, onMeta, onFile,
+            )
             null -> throw IOException("Not a supported gallery album link")
         }
     }
@@ -123,6 +147,8 @@ object GalleryAlbumCrawler {
         cookies: String?,
         userAgent: String?,
         onProgress: (phase: String, done: Int, total: Int) -> Unit,
+        onMeta: (title: String, galleryUrl: String) -> Unit,
+        onFile: (AlbumFile) -> Unit,
     ): Album {
         val base = normalizeGalleryUrl(galleryUrl)
             ?: throw IOException("Not a pawchive post link")
@@ -134,7 +160,9 @@ object GalleryAlbumCrawler {
         val title = sanitizeFolder(
             extractPawchiveTitle(html).ifBlank { "pawchive-${System.currentTimeMillis()}" },
         )
+        onMeta(title, base)
         val rawFiles = extractPawchiveFiles(html, base)
+            .filterNot { (url, name) -> isArchiveUrlOrName(url) || isArchiveUrlOrName(name) }
         if (rawFiles.isEmpty()) {
             throw IOException("No files found on this pawchive post")
         }
@@ -144,18 +172,21 @@ object GalleryAlbumCrawler {
         rawFiles.forEachIndexed { idx, (mediaUrl, suggestedName) ->
             coroutineContext.ensureActive()
             onProgress("Grabbing original ${idx + 1} / ${rawFiles.size}", idx + 1, rawFiles.size)
-            val ext = guessExt(mediaUrl, html).ifBlank {
+            val ext = guessExt(mediaUrl, html, suggestedName).ifBlank {
                 suggestedName.substringAfterLast('.', "jpg")
             }
+            if (isArchiveExt(ext)) return@forEachIndexed
             val name = suggestedName.takeIf { it.contains('.') }
                 ?: String.format("%03d.%s", idx + 1, ext)
-            files += AlbumFile(
+            val file = AlbumFile(
                 index = idx + 1,
                 pageUrl = base,
                 mediaUrl = mediaUrl,
                 fileName = sanitizeFileName(name, idx + 1, ext),
                 mimeType = mimeForExt(ext),
             )
+            files += file
+            onFile(file)
         }
         onProgress("Queued ${files.size} originals", files.size, files.size)
         return Album(title = title, galleryUrl = base, files = files)
@@ -252,6 +283,8 @@ object GalleryAlbumCrawler {
         val name = downloadAttr?.takeIf { it.isNotBlank() }
             ?: fromQuery
             ?: labelFromUrl(href)
+        // Skip zip / rar / 7z — gallery grab is media-only.
+        if (isArchiveUrlOrName(href) || isArchiveUrlOrName(name)) return
         out.putIfAbsent(href.substringBefore('#'), name)
     }
 
@@ -285,6 +318,8 @@ object GalleryAlbumCrawler {
         cookies: String?,
         userAgent: String?,
         onProgress: (phase: String, done: Int, total: Int) -> Unit,
+        onMeta: (title: String, galleryUrl: String) -> Unit,
+        onFile: (AlbumFile) -> Unit,
     ): Album {
         val base = normalizeGalleryUrl(galleryUrl)
             ?: throw IOException("Not a supported gallery album link")
@@ -296,6 +331,7 @@ object GalleryAlbumCrawler {
         val title = sanitizeFolder(
             extractEhentaiTitle(firstHtml).ifBlank { "gallery-${System.currentTimeMillis()}" },
         )
+        onMeta(title, base)
         val totalFiles = extractTotalImages(firstHtml)
         val pageCount = extractGalleryPageCount(firstHtml, totalFiles)
         if (totalFiles > 0) {
@@ -338,15 +374,20 @@ object GalleryAlbumCrawler {
             val html = fetchHtml(pageUrl, referer = base, cookies = cookieHeader, userAgent = ua)
             val mediaUrl = extractBestMediaUrl(html, pageUrl, cookies = cookieHeader)
                 ?: throw IOException("Could not find media on page ${idx + 1}")
+            // Never queue Archive Download / zip / rar.
+            if (isArchiveUrlOrName(mediaUrl)) return@forEachIndexed
             val ext = guessExt(mediaUrl, html)
+            if (isArchiveExt(ext)) return@forEachIndexed
             val name = String.format("%03d.%s", idx + 1, ext)
-            files += AlbumFile(
+            val file = AlbumFile(
                 index = idx + 1,
                 pageUrl = pageUrl,
                 mediaUrl = mediaUrl,
                 fileName = name,
                 mimeType = mimeForExt(ext),
             )
+            files += file
+            onFile(file)
         }
 
         onProgress("Queued ${files.size} originals", files.size, files.size)
@@ -534,7 +575,12 @@ object GalleryAlbumCrawler {
         return score
     }
 
-    private fun guessExt(mediaUrl: String, html: String): String {
+    private fun isArchiveExt(ext: String): Boolean =
+        ext.lowercase() in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "cbz", "cbr")
+
+    private fun guessExt(mediaUrl: String, html: String, suggestedName: String? = null): String {
+        suggestedName?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() && it.length <= 5 }
+            ?.lowercase()?.let { return if (it == "jpeg") "jpg" else it }
         val path = mediaUrl.substringBefore('?').lowercase()
         when {
             path.endsWith(".png") -> return "png"
@@ -546,8 +592,11 @@ object GalleryAlbumCrawler {
             path.endsWith(".mkv") -> return "mkv"
             path.endsWith(".mov") -> return "mov"
             path.endsWith(".m4v") -> return "m4v"
+            path.endsWith(".zip") -> return "zip"
+            path.endsWith(".rar") -> return "rar"
+            path.endsWith(".7z") -> return "7z"
             path.endsWith(".jpeg") || path.endsWith(".jpg") -> return "jpg"
-            "fullimg.php" in path -> {
+            "fullimg.php" in path || "/fullimg/" in path -> {
                 // Original download — extension often only in Content-Disposition later;
                 // sniff from page fileinfo panel: "File: foo.png"
                 Regex(
@@ -565,7 +614,10 @@ object GalleryAlbumCrawler {
                 return "jpg"
             }
         }
-        Regex("""\.(jpe?g|png|gif|webp|bmp|mp4|webm|mkv|mov)""", RegexOption.IGNORE_CASE)
+        runCatching { Uri.parse(mediaUrl).getQueryParameter("f") }.getOrNull()
+            ?.substringAfterLast('.')?.takeIf { it.isNotBlank() && it.length <= 5 }
+            ?.lowercase()?.let { return if (it == "jpeg") "jpg" else it }
+        Regex("""\.(jpe?g|png|gif|webp|bmp|mp4|webm|mkv|mov|zip|rar|7z)""", RegexOption.IGNORE_CASE)
             .find(mediaUrl)?.groupValues?.getOrNull(1)?.lowercase()?.let {
                 return if (it == "jpeg") "jpg" else it
             }
@@ -581,6 +633,9 @@ object GalleryAlbumCrawler {
         "webm" -> "video/webm"
         "mkv" -> "video/x-matroska"
         "mov" -> "video/quicktime"
+        "zip" -> "application/zip"
+        "rar" -> "application/vnd.rar"
+        "7z" -> "application/x-7z-compressed"
         else -> "image/jpeg"
     }
 
@@ -588,6 +643,7 @@ object GalleryAlbumCrawler {
         val e = ext.lowercase()
         return when {
             e in setOf("mp4", "webm", "mkv", "mov", "m4v") -> DownloadCategory.VIDEO
+            isArchiveExt(e) -> DownloadCategory.ARCHIVE
             else -> DownloadCategory.IMAGE
         }
     }

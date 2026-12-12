@@ -909,44 +909,56 @@ class BrowserViewModel @Inject constructor(
             try {
                 val pageUrl = GalleryAlbumCrawler.normalizeGalleryUrl(url) ?: url
                 val cookies = GalleryAlbumCrawler.mergeCookiesFor(url, pageUrl)
+                var folder = ""
+                var queued = 0
                 val album = withContext(Dispatchers.IO) {
                     GalleryAlbumCrawler.crawl(
                         galleryUrl = url,
                         cookies = cookies,
                         userAgent = null,
+                        onProgress = { phase, _, _ ->
+                            _uiState.update { it.copy(statusToast = phase) }
+                        },
+                        onMeta = { title, _ -> folder = title },
+                        onFile = { file ->
+                            if (!GalleryAlbumCrawler.isArchiveUrlOrName(file.mediaUrl) &&
+                                !GalleryAlbumCrawler.isArchiveUrlOrName(file.fileName)
+                            ) {
+                                val ext = file.fileName.substringAfterLast('.', "")
+                                val fileCookies = GalleryAlbumCrawler.mergeCookiesFor(
+                                    pageUrl,
+                                    file.mediaUrl,
+                                    file.pageUrl,
+                                )
+                                downloadRepository.enqueue(
+                                    DownloadRequest(
+                                        url = file.mediaUrl,
+                                        fileName = file.fileName,
+                                        mimeType = file.mimeType.ifBlank {
+                                            GalleryAlbumCrawler.mimeForExt(ext)
+                                        },
+                                        cookies = fileCookies,
+                                        referer = file.pageUrl,
+                                        category = GalleryAlbumCrawler.categoryForExt(ext),
+                                        subfolder = folder.ifBlank { "gallery" },
+                                    ),
+                                    allowDuplicate = false,
+                                )
+                                queued++
+                            }
+                        },
                     )
                 }
-                if (album.files.isEmpty()) {
+                if (folder.isBlank()) folder = album.title
+                if (queued == 0 && album.files.isEmpty()) {
                     showStatusToast("No media found on this post")
                     return@launch
-                }
-                album.files.forEach { file ->
-                    val ext = file.fileName.substringAfterLast('.', "")
-                    val fileCookies = GalleryAlbumCrawler.mergeCookiesFor(
-                        pageUrl,
-                        album.galleryUrl,
-                        file.mediaUrl,
-                        file.pageUrl,
-                    )
-                    downloadRepository.enqueue(
-                        DownloadRequest(
-                            url = file.mediaUrl,
-                            fileName = file.fileName,
-                            mimeType = file.mimeType.ifBlank {
-                                GalleryAlbumCrawler.mimeForExt(ext)
-                            },
-                            cookies = fileCookies,
-                            referer = file.pageUrl,
-                            category = GalleryAlbumCrawler.categoryForExt(ext),
-                            subfolder = album.title,
-                        ),
-                        allowDuplicate = false,
-                    )
                 }
                 _uiState.update {
                     it.copy(
                         downloadQueuedMessage =
-                            "Queued ${album.files.size} files → ${album.title}",
+                            "Queued $queued files → ${folder.ifBlank { album.title }}",
+                        statusToast = null,
                     )
                 }
             } catch (e: Exception) {
@@ -973,6 +985,11 @@ class BrowserViewModel @Inject constructor(
             var queued = 0
             var megaFiles = 0
             for (item in items) {
+                if (GalleryAlbumCrawler.isArchiveUrlOrName(item.url) ||
+                    GalleryAlbumCrawler.isArchiveUrlOrName(item.title)
+                ) {
+                    continue
+                }
                 when (item.kind) {
                     GrabbedMedia.Kind.MEGA_FILE, GrabbedMedia.Kind.MEGA_FOLDER -> {
                         val resolved = withContext(Dispatchers.IO) {

@@ -101,7 +101,7 @@ class DownloadsViewModel @Inject constructor(
     ) {
         val url = rawUrl.trim()
         if (url.isEmpty()) return
-        if (_galleryJobs.value.any { it.phase == GalleryJobProgress.Phase.SCANNING }) return
+        // Allow multiple album jobs at once (different links).
         if (wifiOnlyThis == true) {
             repository.setWifiOnly(true)
         }
@@ -119,26 +119,61 @@ class DownloadsViewModel @Inject constructor(
             try {
                 val pageUrl = GalleryAlbumCrawler.normalizeGalleryUrl(url) ?: url
                 val cookies = GalleryAlbumCrawler.mergeCookiesFor(url, pageUrl)
+                var folder = folderName?.takeIf { it.isNotBlank() }.orEmpty()
+                var queued = 0
                 val album = GalleryAlbumCrawler.crawl(
                     galleryUrl = url,
                     cookies = cookies,
                     userAgent = null,
-                ) { phase, done, total ->
-                    upsertJob(
-                        GalleryJobProgress(
-                            id = jobId,
-                            title = folderName?.takeIf { it.isNotBlank() }
-                                ?: _galleryJobs.value.firstOrNull { it.id == jobId }?.title
-                                ?: "Gallery album",
-                            galleryUrl = url,
-                            phase = GalleryJobProgress.Phase.SCANNING,
-                            grabDone = done.coerceAtLeast(0),
-                            grabTotal = total.coerceAtLeast(0),
-                            message = phase,
-                        ),
-                    )
-                }
-                val folder = folderName?.takeIf { it.isNotBlank() } ?: album.title
+                    onProgress = { phase, done, total ->
+                        val current = _galleryJobs.value.firstOrNull { it.id == jobId }
+                        upsertJob(
+                            GalleryJobProgress(
+                                id = jobId,
+                                title = folder.ifBlank {
+                                    current?.title ?: "Gallery album"
+                                },
+                                galleryUrl = url,
+                                phase = if (queued > 0) {
+                                    GalleryJobProgress.Phase.DOWNLOADING
+                                } else {
+                                    GalleryJobProgress.Phase.SCANNING
+                                },
+                                grabDone = done.coerceAtLeast(0),
+                                grabTotal = total.coerceAtLeast(0),
+                                downloadTotal = maxOf(queued, current?.downloadTotal ?: 0),
+                                downloadQueued = queued,
+                                message = phase,
+                            ),
+                        )
+                    },
+                    onMeta = { title, _ ->
+                        if (folder.isBlank()) folder = title
+                        upsertJob(
+                            GalleryJobProgress(
+                                id = jobId,
+                                title = folder,
+                                galleryUrl = url,
+                                phase = GalleryJobProgress.Phase.SCANNING,
+                                message = "Grabbing…",
+                            ),
+                        )
+                    },
+                    onFile = { file ->
+                        if (!GalleryAlbumCrawler.isArchiveUrlOrName(file.mediaUrl) &&
+                            !GalleryAlbumCrawler.isArchiveUrlOrName(file.fileName)
+                        ) {
+                            enqueueAlbumFile(
+                                file = file,
+                                pageUrl = pageUrl,
+                                folder = folder.ifBlank { "gallery" },
+                                referer = referer,
+                            )
+                            queued++
+                        }
+                    },
+                )
+                if (folder.isBlank()) folder = album.title
                 upsertJob(
                     GalleryJobProgress(
                         id = jobId,
@@ -147,41 +182,18 @@ class DownloadsViewModel @Inject constructor(
                         phase = GalleryJobProgress.Phase.DOWNLOADING,
                         grabDone = album.files.size,
                         grabTotal = album.files.size,
-                        downloadTotal = album.files.size,
-                        message = "Queuing ${album.files.size} original files…",
+                        downloadTotal = queued.coerceAtLeast(album.files.size),
+                        downloadQueued = queued,
+                        message = "Downloading $queued files…",
                     ),
                 )
-                album.files.forEach { file ->
-                    val ext = file.fileName.substringAfterLast('.', "")
-                    // CDN hosts (n*.pawchive.pw / hath.network) need page Referer + any host cookies.
-                    val fileCookies = GalleryAlbumCrawler.mergeCookiesFor(
-                        pageUrl,
-                        album.galleryUrl,
-                        file.mediaUrl,
-                        file.pageUrl,
-                    )
-                    repository.enqueue(
-                        DownloadRequest(
-                            url = file.mediaUrl,
-                            fileName = file.fileName,
-                            mimeType = file.mimeType.ifBlank {
-                                GalleryAlbumCrawler.mimeForExt(ext)
-                            },
-                            cookies = fileCookies,
-                            referer = referer?.takeIf { it.isNotBlank() } ?: file.pageUrl,
-                            category = GalleryAlbumCrawler.categoryForExt(ext),
-                            subfolder = folder,
-                        ),
-                        allowDuplicate = false,
-                    )
-                }
-                // Counts refresh via items collector.
                 syncGalleryJobsFromItems(repository.items.value)
             } catch (e: Exception) {
                 upsertJob(
                     GalleryJobProgress(
                         id = jobId,
-                        title = "Gallery album",
+                        title = _galleryJobs.value.firstOrNull { it.id == jobId }?.title
+                            ?: "Gallery album",
                         galleryUrl = url,
                         phase = GalleryJobProgress.Phase.FAILED,
                         message = "Gallery failed",
@@ -190,6 +202,34 @@ class DownloadsViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    private fun enqueueAlbumFile(
+        file: GalleryAlbumCrawler.AlbumFile,
+        pageUrl: String,
+        folder: String,
+        referer: String?,
+    ) {
+        val ext = file.fileName.substringAfterLast('.', "")
+        val fileCookies = GalleryAlbumCrawler.mergeCookiesFor(
+            pageUrl,
+            file.mediaUrl,
+            file.pageUrl,
+        )
+        repository.enqueue(
+            DownloadRequest(
+                url = file.mediaUrl,
+                fileName = file.fileName,
+                mimeType = file.mimeType.ifBlank {
+                    GalleryAlbumCrawler.mimeForExt(ext)
+                },
+                cookies = fileCookies,
+                referer = referer?.takeIf { it.isNotBlank() } ?: file.pageUrl,
+                category = GalleryAlbumCrawler.categoryForExt(ext),
+                subfolder = folder,
+            ),
+            allowDuplicate = false,
+        )
     }
 
     fun dismissGalleryJob(id: String) {
