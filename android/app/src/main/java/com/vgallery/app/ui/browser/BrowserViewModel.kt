@@ -14,6 +14,7 @@ import com.vgallery.app.data.download.DownloadFileNames
 import com.vgallery.app.data.download.DownloadRepository
 import com.vgallery.app.data.download.DownloadRequest
 import com.vgallery.app.data.download.DownloadStatus
+import com.vgallery.app.data.download.GalleryAlbumCrawler
 import com.vgallery.app.data.download.MegaNzPublic
 import com.vgallery.app.data.download.PendingDownloadConfirm
 import com.vgallery.app.data.preferences.AppPreferences
@@ -889,6 +890,69 @@ class BrowserViewModel @Inject constructor(
             referer = referer,
             contentLength = contentLength,
         )
+    }
+
+    /**
+     * Multi-file gallery / creator post: crawl originals into Downloads/VGallery/<title>/.
+     * Used when the browser Grab button is pressed on a supported album URL.
+     */
+    fun enqueueGalleryAlbum(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (url.isEmpty() || !GalleryAlbumCrawler.isGalleryAlbumUrl(url)) {
+            showStatusToast("Not a gallery album link")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(statusToast = "Grabbing gallery album…")
+            }
+            try {
+                val pageUrl = GalleryAlbumCrawler.normalizeGalleryUrl(url) ?: url
+                val cookies = GalleryAlbumCrawler.mergeCookiesFor(url, pageUrl)
+                val album = withContext(Dispatchers.IO) {
+                    GalleryAlbumCrawler.crawl(
+                        galleryUrl = url,
+                        cookies = cookies,
+                        userAgent = null,
+                    )
+                }
+                if (album.files.isEmpty()) {
+                    showStatusToast("No media found on this post")
+                    return@launch
+                }
+                album.files.forEach { file ->
+                    val ext = file.fileName.substringAfterLast('.', "")
+                    val fileCookies = GalleryAlbumCrawler.mergeCookiesFor(
+                        pageUrl,
+                        album.galleryUrl,
+                        file.mediaUrl,
+                        file.pageUrl,
+                    )
+                    downloadRepository.enqueue(
+                        DownloadRequest(
+                            url = file.mediaUrl,
+                            fileName = file.fileName,
+                            mimeType = file.mimeType.ifBlank {
+                                GalleryAlbumCrawler.mimeForExt(ext)
+                            },
+                            cookies = fileCookies,
+                            referer = file.pageUrl,
+                            category = GalleryAlbumCrawler.categoryForExt(ext),
+                            subfolder = album.title,
+                        ),
+                        allowDuplicate = false,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        downloadQueuedMessage =
+                            "Queued ${album.files.size} files → ${album.title}",
+                    )
+                }
+            } catch (e: Exception) {
+                showStatusToast("Gallery failed: ${e.message ?: "error"}")
+            }
+        }
     }
 
     /**

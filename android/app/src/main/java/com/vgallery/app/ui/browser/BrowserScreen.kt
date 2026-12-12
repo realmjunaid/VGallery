@@ -168,6 +168,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.vgallery.app.data.download.GalleryAlbumCrawler
 import com.vgallery.app.data.download.SavedPage
 import java.io.File
 import com.vgallery.app.ui.theme.Black
@@ -234,6 +235,14 @@ fun BrowserScreen(
         val wv = webView
         if (wv == null || BrowserViewModel.isNewTabPage(uiState.addressBar)) {
             viewModel.showStatusToast("Open a page first")
+            return
+        }
+        // Multi-file gallery posts → album crawler (not DOM sniff of thumbs/ads).
+        val pageUrl = uiState.addressBar.trim()
+        if (GalleryAlbumCrawler.isGalleryAlbumUrl(pageUrl)) {
+            grabSheetVisible = false
+            grabLoading = false
+            viewModel.enqueueGalleryAlbum(pageUrl)
             return
         }
         grabLoading = true

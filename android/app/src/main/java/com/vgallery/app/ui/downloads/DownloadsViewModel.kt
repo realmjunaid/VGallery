@@ -117,12 +117,8 @@ class DownloadsViewModel @Inject constructor(
                 ),
             )
             try {
-                val cookies = runCatching {
-                    CookieManager.getInstance().getCookie(url)
-                        ?: CookieManager.getInstance().getCookie(
-                            GalleryAlbumCrawler.normalizeGalleryUrl(url) ?: url,
-                        )
-                }.getOrNull()
+                val pageUrl = GalleryAlbumCrawler.normalizeGalleryUrl(url) ?: url
+                val cookies = GalleryAlbumCrawler.mergeCookiesFor(url, pageUrl)
                 val album = GalleryAlbumCrawler.crawl(
                     galleryUrl = url,
                     cookies = cookies,
@@ -157,6 +153,13 @@ class DownloadsViewModel @Inject constructor(
                 )
                 album.files.forEach { file ->
                     val ext = file.fileName.substringAfterLast('.', "")
+                    // CDN hosts (n*.pawchive.pw / hath.network) need page Referer + any host cookies.
+                    val fileCookies = GalleryAlbumCrawler.mergeCookiesFor(
+                        pageUrl,
+                        album.galleryUrl,
+                        file.mediaUrl,
+                        file.pageUrl,
+                    )
                     repository.enqueue(
                         DownloadRequest(
                             url = file.mediaUrl,
@@ -164,7 +167,7 @@ class DownloadsViewModel @Inject constructor(
                             mimeType = file.mimeType.ifBlank {
                                 GalleryAlbumCrawler.mimeForExt(ext)
                             },
-                            cookies = cookies,
+                            cookies = fileCookies,
                             referer = referer?.takeIf { it.isNotBlank() } ?: file.pageUrl,
                             category = GalleryAlbumCrawler.categoryForExt(ext),
                             subfolder = folder,

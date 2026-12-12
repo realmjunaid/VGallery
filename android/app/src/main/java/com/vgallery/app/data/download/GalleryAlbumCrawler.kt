@@ -1,6 +1,7 @@
 package com.vgallery.app.data.download
 
 import android.net.Uri
+import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -59,6 +60,23 @@ object GalleryAlbumCrawler {
         return host == "e-hentai.org" || host == "exhentai.org" ||
             host == "pawchive.pw" || host.endsWith(".pawchive.pw") ||
             isGalleryAlbumUrl(url)
+    }
+
+    /** Merge CookieManager cookies across page + CDN hosts. */
+    fun mergeCookiesFor(vararg urls: String): String? {
+        val map = LinkedHashMap<String, String>()
+        val cm = CookieManager.getInstance()
+        for (u in urls) {
+            if (u.isBlank()) continue
+            val raw = runCatching { cm.getCookie(u) }.getOrNull() ?: continue
+            raw.split(';').map { it.trim() }.filter { it.contains('=') }.forEach { part ->
+                val name = part.substringBefore('=').trim()
+                val value = part.substringAfter('=').trim()
+                if (name.isNotEmpty()) map[name] = value
+            }
+        }
+        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            .takeIf { it.isNotBlank() }
     }
 
     /**
@@ -178,22 +196,18 @@ object GalleryAlbumCrawler {
     }
 
     /**
-     * ONLY files under the post's Files section (`.post__files` / `.fileThumb`).
+     * ONLY original post files (`a.fileThumb` → `n*.pawchive.pw/data/...`).
      * Never picks ads, banners, icons, emoji, menu SVGs, or thumbnail CDN images.
+     *
+     * Scans the whole document but keeps the strict CDN + fileThumb filters —
+     * nested `</div>` inside `.post__files` made section-bounded regexes miss files.
      */
     private fun extractPawchiveFiles(html: String, pageUrl: String): List<Pair<String, String>> {
-        // Require the Files block — do NOT fall back to the whole page (that would grab ads/UI).
-        val section = Regex(
-            """<div\s+class=["']post__files["'][^>]*>([\s\S]*?)(?:</div>\s*<h2>|</div>\s*<div\s+class=["']ad-|</div>\s*<div\s+id=["']comments|<footer|</main>|$)""",
-            RegexOption.IGNORE_CASE,
-        ).find(html)?.groupValues?.getOrNull(1)
-            ?: return emptyList()
-
         val out = LinkedHashMap<String, String>() // mediaUrl -> fileName
         Regex(
             """<a\b([^>]*\bfileThumb\b[^>]*)>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-        ).findAll(section).forEach { tag ->
+        ).findAll(html).forEach { tag ->
             val attrs = tag.groupValues[1]
             val href = Regex("""href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                 .find(attrs)?.groupValues?.getOrNull(1) ?: return@forEach
@@ -201,11 +215,11 @@ object GalleryAlbumCrawler {
                 .find(attrs)?.groupValues?.getOrNull(1)
             addPawchiveFile(out, href, download, pageUrl)
         }
-        // Same section only: original CDN hosts n1/n2/…pawchive.pw/data/
+        // Original CDN only (never img.pawchive.pw/thumbnail)
         Regex(
             """href=["'](https?://n\d+\.pawchive\.pw/data/[^"']+)["']""",
             RegexOption.IGNORE_CASE,
-        ).findAll(section).forEach { m ->
+        ).findAll(html).forEach { m ->
             addPawchiveFile(out, m.groupValues[1], null, pageUrl)
         }
         return out.entries.map { it.key to it.value }
@@ -322,7 +336,7 @@ object GalleryAlbumCrawler {
             onProgress("Grabbing original ${idx + 1} / $expected", idx + 1, expected)
             if (idx > 0) delay(VIEWER_DELAY_MS)
             val html = fetchHtml(pageUrl, referer = base, cookies = cookieHeader, userAgent = ua)
-            val mediaUrl = extractBestMediaUrl(html, pageUrl)
+            val mediaUrl = extractBestMediaUrl(html, pageUrl, cookies = cookieHeader)
                 ?: throw IOException("Could not find media on page ${idx + 1}")
             val ext = guessExt(mediaUrl, html)
             val name = String.format("%03d.%s", idx + 1, ext)
@@ -382,33 +396,91 @@ object GalleryAlbumCrawler {
 
     private fun extractViewerLinks(html: String, galleryUrl: String): List<String> {
         val host = Uri.parse(galleryUrl).host ?: "e-hentai.org"
-        // Prefer the thumbnail grid (#gdt) so we don't pick random /s/ links from ads/comments.
-        val section = Regex(
-            """<(?:div|table)[^>]+id=["']gdt["'][^>]*>([\s\S]*?)</(?:div|table)>""",
-            RegexOption.IGNORE_CASE,
-        ).find(html)?.groupValues?.getOrNull(1) ?: html
-        val found = LinkedHashSet<String>()
+        val gid = EHENTAI_RE.find(galleryUrl)?.groupValues?.getOrNull(1)
+            ?: Regex("""/g/(\d+)/""").find(galleryUrl)?.groupValues?.getOrNull(1)
+        // IMPORTANT: do NOT slice #gdt with a non-greedy </div> — each thumb is a nested
+        // <div>, so that regex stopped after page 1 and only queued ~1 file per listing page.
+        val byPage = sortedMapOf<Int, String>()
+        fun consider(raw: String) {
+            val url = raw.substringBefore('#').trim()
+            val m = Regex(
+                """/s/[0-9a-fA-F-]+/(\d+)-(\d+)$""",
+                RegexOption.IGNORE_CASE,
+            ).find(url) ?: return
+            val linkGid = m.groupValues[1]
+            val page = m.groupValues[2].toIntOrNull() ?: return
+            if (gid != null && linkGid != gid) return
+            byPage.putIfAbsent(page, url)
+        }
         Regex(
             """https?://${Regex.escape(host)}/s/[0-9a-fA-F-]+/\d+-\d+""",
             RegexOption.IGNORE_CASE,
-        ).findAll(section).forEach { found += it.value.substringBefore('#') }
+        ).findAll(html).forEach { consider(it.value) }
         Regex(
             """href=["'](/s/[0-9a-fA-F-]+/\d+-\d+)["']""",
             RegexOption.IGNORE_CASE,
-        ).findAll(section).forEach {
-            found += "https://$host${it.groupValues[1]}"
+        ).findAll(html).forEach {
+            consider("https://$host${it.groupValues[1]}")
         }
-        return found.toList()
+        return byPage.values.toList()
     }
 
     /**
-     * Prefer fullimg / "Download original" (raw upload), then video sources, then #img.
+     * Resolve the best downloadable media on a viewer page.
+     *
+     * `fullimg` / "Download original" needs a logged-in account (else bounce_login HTML).
+     * Logged-out: use `#img` (Hath) so downloads actually complete.
      * Never picks thumbnail (/t/) paths.
      */
-    private fun extractBestMediaUrl(html: String, pageUrl: String): String? {
-        // 1) Official original (fullimg.php or "Download original …")
+    private fun extractBestMediaUrl(
+        html: String,
+        pageUrl: String,
+        cookies: String? = null,
+    ): String? {
+        val loggedIn = cookies.orEmpty().contains("ipb_member_id=")
+        val fullOriginal = extractFullOriginalUrl(html, pageUrl)
+        val mainImg = extractMainImgUrl(html, pageUrl)
+
+        if (loggedIn && fullOriginal != null) return fullOriginal
+
+        // 1) Direct video / animated file on the viewer page
         Regex(
-            """href=["']((?:https?:)?//[^"']*fullimg\.php[^"']*|https?://[^"']+)["'][^>]*>\s*Download\s+original""",
+            """<(?:video|source)[^>]+src=["'](https?://[^"']+\.(?:mp4|webm|mkv|mov|m4v)(?:\?[^"']*)?)["']""",
+            RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.getOrNull(1)?.let { return decodeHtml(it) }
+        Regex(
+            """src=["'](https?://[^"']+\.(?:mp4|webm|mkv|mov|m4v)(?:\?[^"']*)?)["']""",
+            RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.getOrNull(1)?.let { return decodeHtml(it) }
+
+        // 2) Main #img — works without GP / login
+        if (mainImg != null) return mainImg
+
+        // 3) fullimg only as last resort (often bounce_login when anonymous)
+        if (fullOriginal != null) return fullOriginal
+
+        // 4) Largest non-thumb media URL on the page (gif/png/jpg/webp/video)
+        Regex(
+            """(?:src|href)=["'](https?://[^"']+\.(?:jpe?g|png|gif|webp|bmp|mp4|webm|mkv|mov)(?:\?[^"']*)?)["']""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(html)
+            .map { decodeHtml(it.groupValues[1]) }
+            .filterNot {
+                it.contains("favicon", true) ||
+                    it.contains("/t/", true) ||
+                    it.contains("/thumb", true) ||
+                    it.contains("_thumb", true) ||
+                    it.contains("bounce_login", true)
+            }
+            .maxByOrNull { qualityRank(it) }
+            ?.let { return it }
+
+        return null
+    }
+
+    private fun extractFullOriginalUrl(html: String, pageUrl: String): String? {
+        Regex(
+            """href=["']((?:https?:)?//[^"']*fullimg[^"']*|https?://[^"']+)["'][^>]*>\s*Download\s+original""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         ).find(html)?.groupValues?.getOrNull(1)?.let {
             return absolutize(decodeHtml(it), pageUrl)
@@ -419,18 +491,22 @@ object GalleryAlbumCrawler {
         ).find(html)?.groupValues?.getOrNull(1)?.let {
             return absolutize(decodeHtml(it), pageUrl)
         }
-
-        // 2) Direct video / animated file on the viewer page
         Regex(
-            """<(?:video|source)[^>]+src=["'](https?://[^"']+\.(?:mp4|webm|mkv|mov|m4v)(?:\?[^"']*)?)["']""",
+            """href=["']((?:https?:)?//(?:e-hentai|exhentai)\.org/fullimg/[^"']+)["']""",
             RegexOption.IGNORE_CASE,
-        ).find(html)?.groupValues?.getOrNull(1)?.let { return decodeHtml(it) }
+        ).find(html)?.groupValues?.getOrNull(1)?.let {
+            return absolutize(decodeHtml(it), pageUrl)
+        }
         Regex(
-            """src=["'](https?://[^"']+\.(?:mp4|webm|mkv|mov|m4v)(?:\?[^"']*)?)["']""",
+            """href=["'](/fullimg/[^"']+)["']""",
             RegexOption.IGNORE_CASE,
-        ).find(html)?.groupValues?.getOrNull(1)?.let { return decodeHtml(it) }
+        ).find(html)?.groupValues?.getOrNull(1)?.let {
+            return absolutize(decodeHtml(it), pageUrl)
+        }
+        return null
+    }
 
-        // 3) Main #img (display file — best free-tier when original needs GP)
+    private fun extractMainImgUrl(html: String, pageUrl: String): String? {
         Regex(
             """<img[^>]+id=["']img["'][^>]+src=["']([^"']+)["']""",
             RegexOption.IGNORE_CASE,
@@ -443,22 +519,6 @@ object GalleryAlbumCrawler {
         ).find(html)?.groupValues?.getOrNull(1)?.let {
             return absolutize(decodeHtml(it), pageUrl)
         }
-
-        // 4) Largest non-thumb media URL on the page (gif/png/jpg/webp/video)
-        Regex(
-            """(?:src|href)=["'](https?://[^"']+\.(?:jpe?g|png|gif|webp|bmp|mp4|webm|mkv|mov)(?:\?[^"']*)?)["']""",
-            RegexOption.IGNORE_CASE,
-        ).findAll(html)
-            .map { decodeHtml(it.groupValues[1]) }
-            .filterNot {
-                it.contains("favicon", true) ||
-                    it.contains("/t/", true) ||
-                    it.contains("/thumb", true) ||
-                    it.contains("_thumb", true)
-            }
-            .maxByOrNull { qualityRank(it) }
-            ?.let { return it }
-
         return null
     }
 
