@@ -62,7 +62,6 @@ object AdBlocker {
     /** Obvious ad/tracker path fragments (checked on non-main-frame requests). */
     private val BLOCKED_PATH_MARKERS = listOf(
         "/ads/",
-        "/ad/",
         "/adserve",
         "/adservice",
         "/adserver",
@@ -75,10 +74,7 @@ object AdBlocker {
         "/pixel?",
         "/pixel/",
         "/beacon",
-        "/tracking/",
-        "/track/",
         "adsystem",
-        "/sponsor",
         "/prebid",
         "/preroll",
         "adsbygoogle",

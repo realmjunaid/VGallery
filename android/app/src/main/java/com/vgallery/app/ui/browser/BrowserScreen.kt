@@ -20,10 +20,12 @@ import android.print.PrintManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Message
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -189,7 +191,7 @@ private val OmniboxStroke = Color.White.copy(alpha = 0.14f)
 private val ChromeBlue = Color(0xFF8AB4F8)
 
 /** Chrome-style long-press target for links / images / selected text / paste / the current page. */
-private data class LinkContextMenu(
+internal data class LinkContextMenu(
     val url: String = "",
     val isImage: Boolean = false,
     val pageUrl: String = "",
@@ -228,6 +230,14 @@ fun BrowserScreen(
     var grabItems by remember { mutableStateOf<List<GrabbedMedia>>(emptyList()) }
     var grabSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var grabSniffEpoch by remember { mutableStateOf(0) }
+    val uploads = remember { FileUploadRequests() }
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result -> uploads.deliver(result.resultCode, result.data) }
+    val chooseFiles = { callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams ->
+        uploads.start(callback) { filePicker.launch(fileChooserIntent(params)) }
+        true
+    }
     val grabBadgeCount = remember(uiState.activeTabId, grabSniffEpoch) {
         MediaGrabber.sniffedCount(uiState.activeTabId)
     }
@@ -1057,6 +1067,14 @@ fun BrowserScreen(
                         val child = WebView(context)
                         child.settings.javaScriptEnabled = true
                         child.webViewClient = object : WebViewClient() {
+                            override fun onRenderProcessGone(
+                                view: WebView,
+                                detail: RenderProcessGoneDetail,
+                            ): Boolean {
+                                discardDeadWebView(view)
+                                return true
+                            }
+
                             override fun shouldOverrideUrlLoading(
                                 view: WebView,
                                 request: WebResourceRequest,
@@ -1075,6 +1093,13 @@ fun BrowserScreen(
                 },
                 onEnterFullscreen = ::enterVideoFullscreen,
                 onExitFullscreen = ::clearVideoFullscreenUi,
+                onFileChooser = chooseFiles,
+                onRendererCrash = { reloading ->
+                    viewModel.showStatusToast(
+                        if (reloading) "The page crashed and was reloaded"
+                        else "This page keeps crashing",
+                    )
+                },
             )
             if (showNtp) {
                 ChromeNewTabPage(
@@ -1193,6 +1218,12 @@ fun BrowserScreen(
                 },
                 onEnterFullscreen = ::enterVideoFullscreen,
                 onExitFullscreen = ::clearVideoFullscreenUi,
+                onFileChooser = chooseFiles,
+                onRendererGone = {
+                    popupWebView = null
+                    viewModel.closePopupSession()
+                    viewModel.showStatusToast("The popup crashed and was closed")
+                },
                 onOpenInNewTab = {
                     val url = popupWebView?.url
                         ?.takeIf { it.isNotBlank() && it != "about:blank" }
@@ -1647,6 +1678,8 @@ private fun BrowserPopupOverlay(
     onLinkContextMenu: (LinkContextMenu) -> Unit = {},
     onEnterFullscreen: (View, WebChromeClient.CustomViewCallback?) -> Unit = { _, _ -> },
     onExitFullscreen: () -> Unit = {},
+    onFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean,
+    onRendererGone: () -> Unit,
     onOpenInNewTab: () -> Unit,
     onClose: () -> Unit,
     onBack: () -> Unit,
@@ -1733,11 +1766,11 @@ private fun BrowserPopupOverlay(
                             javaScriptEnabled = true
                             domStorageEnabled = true
                             databaseEnabled = true
-                            setSupportMultipleWindows(true)
                             javaScriptCanOpenWindowsAutomatically = true
                             mediaPlaybackRequiresUserGesture = false
                             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                         }
+                        configurePopupWindows(settings)
                         webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView, url: String?) {
                                 onNavigation(view)
@@ -1759,22 +1792,23 @@ private fun BrowserPopupOverlay(
                                 ) {
                                     return true
                                 }
-                                return false
+                                return openExternalLink(view, request)
+                            }
+
+                            override fun onRenderProcessGone(
+                                view: WebView,
+                                detail: RenderProcessGoneDetail,
+                            ): Boolean {
+                                onRendererGone()
+                                return true
                             }
                         }
                         webChromeClient = object : WebChromeClient() {
-                            override fun onCreateWindow(
-                                view: WebView,
-                                isDialog: Boolean,
-                                isUserGesture: Boolean,
-                                resultMsg: Message,
-                            ): Boolean {
-                                // Nested popups load inside this same popup WebView.
-                                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
-                                transport.webView = view
-                                resultMsg.sendToTarget()
-                                return true
-                            }
+                            override fun onShowFileChooser(
+                                webView: WebView,
+                                filePathCallback: ValueCallback<Array<Uri>>,
+                                fileChooserParams: FileChooserParams,
+                            ): Boolean = onFileChooser(filePathCallback, fileChooserParams)
 
                             override fun onShowCustomView(
                                 view: View?,
@@ -3037,7 +3071,14 @@ private fun BrowserTabHost(
     onCreateWindow: (parentUrl: String, resultMsg: Message) -> Boolean,
     onEnterFullscreen: (View, WebChromeClient.CustomViewCallback?) -> Unit,
     onExitFullscreen: () -> Unit,
+    onFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean,
+    onRendererCrash: (reloading: Boolean) -> Unit,
 ) {
+    val crashGuard = remember { RendererCrashGuard() }
+    // Tabs whose page must not be loaded again after it kept crashing.
+    val crashedTabs = remember { mutableSetOf<String>() }
+    val onFileChooserState = rememberUpdatedState(onFileChooser)
+    val onRendererCrashState = rememberUpdatedState(onRendererCrash)
     val adBlockEnabledState = rememberUpdatedAdBlock(adBlockEnabled)
     val exceptionsState = rememberUpdatedAdBlockSet(adBlockExceptions)
     val desktopSiteState = rememberUpdatedAdBlock(desktopSite)
@@ -3138,11 +3179,23 @@ private fun BrowserTabHost(
                     onCreateWindow = { parent, msg -> onCreateWindowState.value(parent, msg) },
                     onEnterFullscreen = { v, cb -> enterFsState.value(v, cb) },
                     onExitFullscreen = { exitFsState.value() },
+                    onFileChooser = { cb, params -> onFileChooserState.value(cb, params) },
+                    onRendererGone = { dead ->
+                        // Dropping it from the map makes this block run again and build a new one.
+                        val reload = crashGuard.shouldReload(tab.id, SystemClock.elapsedRealtime())
+                        if (!reload) crashedTabs += tab.id
+                        if (tabWebViews[tab.id] === dead) tabWebViews.remove(tab.id)
+                        discardDeadWebView(dead)
+                        onRendererCrashState.value(reload)
+                    },
                 ).also { created ->
                     tabWebViews[tab.id] = created
                     // First paint only — never reload when returning to this tab.
                     val target = BrowserViewModel.normalizeUrl(tab.url)
-                    if (!BrowserViewModel.isNewTabPage(target) && created.url.isNullOrBlank()) {
+                    val keptCrashing = crashedTabs.remove(tab.id)
+                    if (!keptCrashing && !BrowserViewModel.isNewTabPage(target) &&
+                        created.url.isNullOrBlank()
+                    ) {
                         created.loadUrl(target)
                     }
                 }
@@ -3186,7 +3239,7 @@ private fun BrowserTabHost(
 }
 
 @SuppressLint("SetJavaScriptEnabled")
-private fun createTabWebView(
+internal fun createTabWebView(
     context: Context,
     tabId: String,
     desktopSiteState: androidx.compose.runtime.State<Boolean>,
@@ -3209,6 +3262,9 @@ private fun createTabWebView(
     onCreateWindow: (parentUrl: String, resultMsg: Message) -> Boolean,
     onEnterFullscreen: (View, WebChromeClient.CustomViewCallback?) -> Unit,
     onExitFullscreen: () -> Unit,
+    onRendererGone: (WebView) -> Unit = {},
+    onFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean =
+        { _, _ -> false },
 ): WebView {
     val desktopSite = desktopSiteState.value
     val mainHandler = Handler(Looper.getMainLooper())
@@ -3295,7 +3351,12 @@ private fun createTabWebView(
                 request: WebResourceRequest,
             ): Boolean {
                 val u = request.url?.toString().orEmpty()
-                return u.startsWith("magnet:", ignoreCase = true)
+                return u.startsWith("magnet:", ignoreCase = true) || openExternalLink(view, request)
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                onRendererGone(view)
+                return true
             }
 
             override fun onReceivedError(
@@ -3322,6 +3383,12 @@ private fun createTabWebView(
                 isUserGesture: Boolean,
                 resultMsg: Message,
             ): Boolean = onCreateWindow(view.url.orEmpty(), resultMsg)
+
+            override fun onShowFileChooser(
+                webView: WebView,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams,
+            ): Boolean = onFileChooser(filePathCallback, fileChooserParams)
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (view == null) {

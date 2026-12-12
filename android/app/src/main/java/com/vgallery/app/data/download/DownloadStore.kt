@@ -1,12 +1,15 @@
 package com.vgallery.app.data.download
 
 import android.content.Context
+import android.util.AtomicFile
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -60,20 +63,35 @@ class DownloadStore @Inject constructor(
     }
 
     private fun readQueueFile(): List<DownloadItem> {
-        val file = queueFile
-        if (!file.isFile) return emptyList()
-        return runCatching {
-            val text = file.readText()
-            if (text.isBlank()) emptyList()
-            else decodeItems(JSONArray(text))
-        }.getOrElse { emptyList() }
+        val atomic = AtomicFile(queueFile)
+        val bytes = try {
+            atomic.readFully()
+        } catch (_: FileNotFoundException) {
+            return emptyList()
+        }
+        val text = bytes.toString(Charsets.UTF_8)
+        if (text.isBlank()) return emptyList()
+        return runCatching { decodeItems(JSONArray(text)) }.getOrElse {
+            // The next write replaces the queue, so keep what could not be read.
+            File(context.filesDir, "$QUEUE_FILE_NAME.corrupt").writeBytes(bytes)
+            emptyList()
+        }
     }
 
+    /** Written beside the queue and renamed over it, so a killed process leaves the old list. */
     private fun writeQueueFile(items: List<DownloadItem>) {
         queueFile.parentFile?.mkdirs()
         val json = JSONArray()
         items.forEach { json.put(encodeItem(it)) }
-        queueFile.writeText(json.toString())
+        val atomic = AtomicFile(queueFile)
+        val stream = atomic.startWrite()
+        try {
+            stream.write(json.toString().toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(stream)
+        } catch (e: IOException) {
+            atomic.failWrite(stream)
+            throw e
+        }
     }
 
     private companion object {
