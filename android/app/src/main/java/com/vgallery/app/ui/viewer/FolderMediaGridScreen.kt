@@ -1,5 +1,8 @@
 package com.vgallery.app.ui.viewer
 
+import androidx.compose.material.icons.outlined.*
+import com.vgallery.app.ui.theme.OutlinedButton
+import com.vgallery.app.ui.theme.IconButton
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,7 +11,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -108,7 +111,7 @@ fun FolderMediaGridScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = "Back",
                             tint = Color.White
                         )
@@ -120,7 +123,7 @@ fun FolderMediaGridScreen(
                         onClick = { viewModel.toggleLandscapeMode() }
                     ) {
                         Icon(
-                            imageVector = if (isLandscapeMode) Icons.Filled.StayCurrentLandscape else Icons.Filled.StayCurrentPortrait,
+                            imageVector = if (isLandscapeMode) Icons.Outlined.StayCurrentLandscape else Icons.Outlined.StayCurrentPortrait,
                             contentDescription = if (isLandscapeMode) "Switch to Reels Mode" else "Switch to Landscape Mode",
                             tint = if (isLandscapeMode) Violet400 else Color.White
                         )

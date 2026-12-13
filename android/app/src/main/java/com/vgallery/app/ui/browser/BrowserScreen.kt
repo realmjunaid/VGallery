@@ -1,5 +1,11 @@
 package com.vgallery.app.ui.browser
 
+import com.vgallery.app.ui.theme.SurfaceVariant
+import com.vgallery.app.ui.theme.SurfaceCard
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.ui.graphics.RectangleShape
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -85,38 +91,36 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Block
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.BookmarkBorder
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Computer
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.OpenInBrowser
-import androidx.compose.material.icons.filled.Print
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.Print
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.WebAsset
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.outlined.WebAsset
+import androidx.compose.material.icons.outlined.VolumeOff
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material3.AlertDialog
@@ -126,7 +130,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.vgallery.app.ui.theme.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -135,7 +139,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -185,10 +189,14 @@ import com.vgallery.app.ui.theme.glassDock
 import com.vgallery.app.ui.theme.glassPanel
 import kotlin.math.roundToInt
 
-private val ChromeBar = Color(0xE6141418)
-private val OmniboxFill = Color.White.copy(alpha = 0.08f)
-private val OmniboxStroke = Color.White.copy(alpha = 0.14f)
-private val ChromeBlue = Color(0xFF8AB4F8)
+private val ChromeBar: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.surface
+private val OmniboxFill: Color
+    @Composable @ReadOnlyComposable get() = TextPrimary.copy(alpha = 0.06f)
+private val OmniboxStroke: Color
+    @Composable @ReadOnlyComposable get() = TextPrimary.copy(alpha = 0.12f)
+private val ChromeBlue: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 
 /** Chrome-style long-press target for links / images / selected text / paste / the current page. */
 internal data class LinkContextMenu(
@@ -585,8 +593,8 @@ fun BrowserScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(40.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(Color(0xFF303134)),
+                            .clip(RectangleShape)
+                            .background(SurfaceElevated),
                     ) {
                         Row(
                             modifier = Modifier
@@ -596,7 +604,7 @@ fun BrowserScreen(
                         ) {
                             if (!showNtp && !addressFocused) {
                                 Icon(
-                                    imageVector = if (isSecure) Icons.Filled.Lock else Icons.Filled.Info,
+                                    imageVector = if (isSecure) Icons.Outlined.Lock else Icons.Outlined.Info,
                                     contentDescription = null,
                                     tint = TextSecondary,
                                     modifier = Modifier.size(14.dp),
@@ -695,7 +703,7 @@ fun BrowserScreen(
                             modifier = Modifier.size(40.dp),
                         ) {
                             Icon(
-                                Icons.Filled.Download,
+                                Icons.Outlined.Download,
                                 contentDescription = "Grab media",
                                 tint = TextPrimary,
                                 modifier = Modifier.size(22.dp),
@@ -707,7 +715,7 @@ fun BrowserScreen(
                                     .align(Alignment.TopEnd)
                                     .padding(top = 4.dp, end = 2.dp)
                                     .size(16.dp)
-                                    .background(Color(0xFFE53935), CircleShape),
+                                    .background(Color(0xFFE53935), RectangleShape),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
@@ -735,7 +743,7 @@ fun BrowserScreen(
                         Box(
                             modifier = Modifier
                                 .size(22.dp)
-                                .border(1.6.dp, TextPrimary, RoundedCornerShape(4.dp)),
+                                .border(1.6.dp, TextPrimary, RectangleShape),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -757,7 +765,7 @@ fun BrowserScreen(
                     }
                     Box {
                         IconButton(onClick = { menuExpanded = true }) {
-                            Icon(Icons.Filled.MoreVert, contentDescription = "More options", tint = TextPrimary)
+                            Icon(Icons.Outlined.MoreVert, contentDescription = "More options", tint = TextPrimary)
                         }
                         ChromeOverflowMenu(
                             expanded = menuExpanded,
@@ -914,12 +922,12 @@ fun BrowserScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF303134))
+                            .clip(RectangleShape)
+                            .background(SurfaceElevated)
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Filled.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
                         BasicTextField(
                             value = uiState.findQuery,
                             onValueChange = viewModel::setFindQuery,
@@ -939,16 +947,16 @@ fun BrowserScreen(
                             },
                         )
                         IconButton(onClick = { webView?.findNext(false) }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Previous", tint = TextSecondary)
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Previous", tint = TextSecondary)
                         }
                         IconButton(onClick = { webView?.findNext(true) }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowForward, "Next", tint = TextSecondary)
+                            Icon(Icons.AutoMirrored.Outlined.ArrowForward, "Next", tint = TextSecondary)
                         }
                         IconButton(onClick = {
                             viewModel.setFindInPage(false)
                             webView?.clearMatches()
                         }) {
-                            Icon(Icons.Filled.Close, "Close find", tint = TextSecondary)
+                            Icon(Icons.Outlined.Close, "Close find", tint = TextSecondary)
                         }
                     }
                 }
@@ -1587,7 +1595,7 @@ private fun SavedPagesSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RectangleShape)
                             .background(OmniboxFill)
                             .clickable { onOpen(page) }
                             .padding(12.dp),
@@ -1601,7 +1609,7 @@ private fun SavedPagesSheet(
                             }
                         }
                         IconButton(onClick = { onRemove(page.id) }) {
-                            Icon(Icons.Filled.Close, "Remove", tint = TextSecondary)
+                            Icon(Icons.Outlined.Close, "Remove", tint = TextSecondary)
                         }
                     }
                 }
@@ -1646,14 +1654,14 @@ private fun PopupSitesSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RectangleShape)
                             .background(OmniboxFill)
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(host, color = TextPrimary, modifier = Modifier.weight(1f))
                         IconButton(onClick = { onRemove(host) }) {
-                            Icon(Icons.Filled.Close, "Remove", tint = TextSecondary)
+                            Icon(Icons.Outlined.Close, "Remove", tint = TextSecondary)
                         }
                     }
                 }
@@ -1695,9 +1703,9 @@ private fun BrowserPopupOverlay(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RectangleShape)
                 .background(Black)
-                .border(0.5.dp, OmniboxStroke, RoundedCornerShape(10.dp)),
+                .border(0.5.dp, OmniboxStroke, RectangleShape),
         ) {
             Row(
                 modifier = Modifier
@@ -1706,13 +1714,13 @@ private fun BrowserPopupOverlay(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ChromeNavIcon(
-                    icon = Icons.AutoMirrored.Filled.ArrowBack,
+                    icon = Icons.AutoMirrored.Outlined.ArrowBack,
                     label = "Back",
                     enabled = session.canGoBack,
                     onClick = onBack,
                 )
                 ChromeNavIcon(
-                    icon = Icons.AutoMirrored.Filled.ArrowForward,
+                    icon = Icons.AutoMirrored.Outlined.ArrowForward,
                     label = "Forward",
                     enabled = session.canGoForward,
                     onClick = onForward,
@@ -1732,7 +1740,7 @@ private fun BrowserPopupOverlay(
                     modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
-                        Icons.AutoMirrored.Filled.OpenInNew,
+                        Icons.AutoMirrored.Outlined.OpenInNew,
                         contentDescription = "Open in new tab",
                         tint = TextPrimary,
                         modifier = Modifier.size(18.dp),
@@ -1743,7 +1751,7 @@ private fun BrowserPopupOverlay(
                     modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
-                        Icons.Filled.Close,
+                        Icons.Outlined.Close,
                         contentDescription = "Close popup",
                         tint = TextPrimary,
                         modifier = Modifier.size(20.dp),
@@ -1893,7 +1901,7 @@ private fun BookmarksSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RectangleShape)
                             .background(OmniboxFill)
                             .clickable { onOpen(bookmark.url) }
                             .padding(12.dp),
@@ -1904,7 +1912,7 @@ private fun BookmarksSheet(
                             Text(bookmark.url, color = TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         IconButton(onClick = { onRemove(bookmark.id) }) {
-                            Icon(Icons.Filled.Close, "Remove", tint = TextSecondary)
+                            Icon(Icons.Outlined.Close, "Remove", tint = TextSecondary)
                         }
                     }
                 }
@@ -1956,12 +1964,12 @@ private fun HistorySheet(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
                 .height(40.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xFF303134))
+                .clip(RectangleShape)
+                .background(SurfaceElevated)
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Filled.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
+            Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             BasicTextField(
                 value = query,
@@ -1984,7 +1992,7 @@ private fun HistorySheet(
                     onClick = { query = "" },
                     modifier = Modifier.size(28.dp),
                 ) {
-                    Icon(Icons.Filled.Close, "Clear search", tint = TextMuted, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Outlined.Close, "Clear search", tint = TextMuted, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -2008,14 +2016,14 @@ private fun HistorySheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RectangleShape)
                                 .background(OmniboxFill)
                                 .clickable { onOpen(entry.url) }
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                Icons.Filled.History,
+                                Icons.Outlined.History,
                                 contentDescription = null,
                                 tint = TextMuted,
                                 modifier = Modifier.size(20.dp),
@@ -2031,7 +2039,7 @@ private fun HistorySheet(
                                 )
                             }
                             IconButton(onClick = { onRemove(entry.id) }) {
-                                Icon(Icons.Filled.Close, "Remove", tint = TextSecondary)
+                                Icon(Icons.Outlined.Close, "Remove", tint = TextSecondary)
                             }
                         }
                     }
@@ -2179,7 +2187,7 @@ private fun OmniboxSuggestions(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF292A2D))
+            .background(SurfaceCard)
             .padding(vertical = 4.dp),
     ) {
         historyMatches.forEach { entry ->
@@ -2191,7 +2199,7 @@ private fun OmniboxSuggestions(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    imageVector = Icons.Filled.History,
+                    imageVector = Icons.Outlined.History,
                     contentDescription = null,
                     tint = TextMuted,
                     modifier = Modifier.size(18.dp),
@@ -2225,7 +2233,7 @@ private fun OmniboxSuggestions(
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
+                Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(12.dp))
                 Text(
                     text = suggestion,
@@ -2263,7 +2271,7 @@ private fun TabSwitcher(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF202124))
+            .background(Black)
             .statusBarsPadding(),
     ) {
         Row(
@@ -2275,19 +2283,19 @@ private fun TabSwitcher(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RectangleShape)
                     .background(ChromeBlue)
                     .clickable(onClick = onNewTab),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Filled.Add, contentDescription = "New tab", tint = Color(0xFF202124))
+                Icon(Icons.Outlined.Add, contentDescription = "New tab", tint = MaterialTheme.colorScheme.onPrimary)
             }
             Spacer(Modifier.width(10.dp))
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF3C4043))
-                    .border(1.4.dp, TextPrimary, RoundedCornerShape(10.dp))
+                    .clip(RectangleShape)
+                    .background(SurfaceElevated)
+                    .border(1.4.dp, TextPrimary, RectangleShape)
                     .clickable(onClick = onDismiss)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
@@ -2302,16 +2310,16 @@ private fun TabSwitcher(
             Spacer(Modifier.weight(1f))
             Box {
                 IconButton(onClick = { switcherMenu = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = TextPrimary)
+                    Icon(Icons.Outlined.MoreVert, contentDescription = "More", tint = TextPrimary)
                 }
                 DropdownMenu(
                     expanded = switcherMenu,
                     onDismissRequest = { switcherMenu = false },
-                    modifier = Modifier.background(Color(0xFF292A2D)),
+                    modifier = Modifier.background(SurfaceCard),
                 ) {
                     DropdownMenuItem(
                         text = { Text("New tab", color = TextPrimary) },
-                        leadingIcon = { Icon(Icons.Filled.Add, null, tint = TextPrimary) },
+                        leadingIcon = { Icon(Icons.Outlined.Add, null, tint = TextPrimary) },
                         onClick = {
                             switcherMenu = false
                             onNewTab()
@@ -2319,7 +2327,7 @@ private fun TabSwitcher(
                     )
                     DropdownMenuItem(
                         text = { Text("Close all tabs", color = TextPrimary) },
-                        leadingIcon = { Icon(Icons.Filled.Close, null, tint = TextPrimary) },
+                        leadingIcon = { Icon(Icons.Outlined.Close, null, tint = TextPrimary) },
                         onClick = {
                             switcherMenu = false
                             onCloseAll()
@@ -2327,7 +2335,7 @@ private fun TabSwitcher(
                     )
                     DropdownMenuItem(
                         text = { Text("Delete browsing data", color = TextPrimary) },
-                        leadingIcon = { Icon(Icons.Filled.DeleteOutline, null, tint = TextPrimary) },
+                        leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = TextPrimary) },
                         onClick = {
                             switcherMenu = false
                             onClearData()
@@ -2341,12 +2349,12 @@ private fun TabSwitcher(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
                 .height(40.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xFF303134))
+                .clip(RectangleShape)
+                .background(SurfaceElevated)
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Filled.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
+            Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             BasicTextField(
                 value = tabQuery,
@@ -2378,12 +2386,12 @@ private fun TabSwitcher(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFF292A2D))
+                        .clip(RectangleShape)
+                        .background(SurfaceCard)
                         .border(
                             width = if (selected) 2.dp else Dp.Hairline,
-                            color = if (selected) ChromeBlue else Color.White.copy(alpha = 0.08f),
-                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) ChromeBlue else TextPrimary.copy(alpha = 0.08f),
+                            shape = RectangleShape,
                         )
                         .clickable { onSelect(tab.id) },
                 ) {
@@ -2396,7 +2404,7 @@ private fun TabSwitcher(
                         Box(
                             modifier = Modifier
                                 .size(16.dp)
-                                .clip(CircleShape)
+                                .clip(RectangleShape)
                                 .background(ChromeBlue.copy(alpha = 0.25f)),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2430,7 +2438,7 @@ private fun TabSwitcher(
                             modifier = Modifier.size(28.dp),
                         ) {
                             Icon(
-                                Icons.Filled.Close,
+                                Icons.Outlined.Close,
                                 contentDescription = "Close tab",
                                 tint = TextPrimary,
                                 modifier = Modifier.size(16.dp),
@@ -2441,7 +2449,7 @@ private fun TabSwitcher(
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(1f)
-                            .background(if (isNtp) Color(0xFF202124) else Color(0xFF1A1B1E)),
+                            .background(if (isNtp) Black else SurfaceVariant),
                     ) {
                         val previewBitmap = remember(tab.previewPath) {
                             tab.previewPath
@@ -2472,8 +2480,8 @@ private fun TabSwitcher(
                                         modifier = Modifier
                                             .width(120.dp)
                                             .height(22.dp)
-                                            .clip(RoundedCornerShape(11.dp))
-                                            .background(Color(0xFF303134)),
+                                            .clip(RectangleShape)
+                                            .background(SurfaceElevated),
                                     )
                                 }
                             }
@@ -2586,14 +2594,14 @@ private fun ChromeNewTabPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF202124))
+            .background(Black)
             .padding(horizontal = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Spacer(Modifier.height(72.dp))
         Text(
             text = "Google",
-            color = Color.White,
+            color = TextPrimary,
             fontSize = 42.sp,
             fontWeight = FontWeight.Normal,
             letterSpacing = (-0.5).sp,
@@ -2603,13 +2611,13 @@ private fun ChromeNewTabPage(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
-                .clip(RoundedCornerShape(26.dp))
-                .background(Color(0xFF303134))
+                .clip(RectangleShape)
+                .background(SurfaceElevated)
                 .clickable(onClick = onFocusOmnibox)
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Filled.Search, null, tint = TextMuted, modifier = Modifier.size(20.dp))
+            Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(10.dp))
             BasicTextField(
                 value = ntpQuery,
@@ -2638,8 +2646,8 @@ private fun ChromeNewTabPage(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF292A2D))
+                .clip(RectangleShape)
+                .background(SurfaceCard)
                 .padding(vertical = 16.dp, horizontal = 8.dp),
         ) {
             val cells = buildList {
@@ -2723,13 +2731,13 @@ private fun NtpShortcut(
         Box(
             modifier = Modifier
                 .size(52.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF3C4043)),
+                .clip(RectangleShape)
+                .background(SurfaceElevated),
             contentAlignment = Alignment.Center,
         ) {
             when {
                 isAdd -> {
-                    Icon(Icons.Filled.Add, null, tint = TextPrimary, modifier = Modifier.size(24.dp))
+                    Icon(Icons.Outlined.Add, null, tint = TextPrimary, modifier = Modifier.size(24.dp))
                 }
                 favicon != null -> {
                     var failed by remember(favicon) { mutableStateOf(false) }
@@ -2750,7 +2758,7 @@ private fun NtpShortcut(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .size(28.dp)
-                                .clip(RoundedCornerShape(6.dp)),
+                                .clip(RectangleShape),
                             onError = { failed = true },
                         )
                     }
@@ -2838,7 +2846,7 @@ private fun ChromeOverflowMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
         modifier = Modifier
-            .background(Color(0xFF292A2D))
+            .background(SurfaceCard)
             .width(280.dp),
     ) {
         // Chrome quick-action row: Back · Forward · Star · Download · Reload
@@ -2850,47 +2858,47 @@ private fun ChromeOverflowMenu(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ChromeMenuRoundIcon(
-                icon = Icons.AutoMirrored.Filled.ArrowBack,
+                icon = Icons.AutoMirrored.Outlined.ArrowBack,
                 enabled = canGoBack,
                 onClick = onBack,
             )
             ChromeMenuRoundIcon(
-                icon = Icons.AutoMirrored.Filled.ArrowForward,
+                icon = Icons.AutoMirrored.Outlined.ArrowForward,
                 enabled = canGoForward,
                 onClick = onForward,
             )
             ChromeMenuRoundIcon(
-                icon = Icons.Filled.BookmarkBorder,
+                icon = Icons.Outlined.BookmarkBorder,
                 enabled = true,
                 onClick = onBookmark,
             )
             ChromeMenuRoundIcon(
-                icon = Icons.Filled.Download,
+                icon = Icons.Outlined.Download,
                 enabled = true,
                 onClick = onQuickDownload,
             )
             ChromeMenuRoundIcon(
-                icon = Icons.Filled.Refresh,
+                icon = Icons.Outlined.Refresh,
                 enabled = true,
                 onClick = onReload,
             )
         }
-        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+        HorizontalDivider(color = TextPrimary.copy(alpha = 0.10f))
         DropdownMenuItem(
             text = { Text("New tab", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.Add, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Add, null, tint = TextPrimary) },
             onClick = onNewTab,
         )
         // No Incognito / AI Mode.
-        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+        HorizontalDivider(color = TextPrimary.copy(alpha = 0.10f))
         DropdownMenuItem(
             text = { Text("History", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.History, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.History, null, tint = TextPrimary) },
             onClick = onHistory,
         )
         DropdownMenuItem(
             text = { Text("Delete browsing data", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.DeleteOutline, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = TextPrimary) },
             onClick = onClearData,
         )
         DropdownMenuItem(
@@ -2899,17 +2907,17 @@ private fun ChromeOverflowMenu(
             },
             leadingIcon = {
                 Icon(
-                    if (desktopSite) Icons.Filled.Computer else Icons.Outlined.Computer,
+                    if (desktopSite) Icons.Outlined.Computer else Icons.Outlined.Computer,
                     null,
                     tint = TextPrimary,
                 )
             },
             onClick = onDesktopToggle,
         )
-        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+        HorizontalDivider(color = TextPrimary.copy(alpha = 0.10f))
         DropdownMenuItem(
             text = { Text("Downloads", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.Download, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Download, null, tint = TextPrimary) },
             onClick = onDownloads,
         )
         DropdownMenuItem(
@@ -2919,28 +2927,28 @@ private fun ChromeOverflowMenu(
         )
         DropdownMenuItem(
             text = { Text("Saved pages", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.Save, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Save, null, tint = TextPrimary) },
             onClick = onSavedPages,
         )
-        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+        HorizontalDivider(color = TextPrimary.copy(alpha = 0.10f))
         DropdownMenuItem(
             text = { Text("Share…", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.Share, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Share, null, tint = TextPrimary) },
             onClick = onShare,
         )
         DropdownMenuItem(
             text = { Text("Find in page", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.Search, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Search, null, tint = TextPrimary) },
             onClick = onFind,
         )
         DropdownMenuItem(
             text = { Text("Print…", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.Print, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Print, null, tint = TextPrimary) },
             onClick = onPrint,
         )
         DropdownMenuItem(
             text = { Text("Save page", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.Save, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Save, null, tint = TextPrimary) },
             onClick = onSavePage,
         )
         DropdownMenuItem(
@@ -2950,7 +2958,7 @@ private fun ChromeOverflowMenu(
         DropdownMenuItem(
             text = { Text(if (muted) "Unmute tab" else "Mute tab", color = TextPrimary) },
             leadingIcon = {
-                Icon(if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp, null, tint = TextPrimary)
+                Icon(if (muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp, null, tint = TextPrimary)
             },
             onClick = onMute,
         )
@@ -2958,7 +2966,7 @@ private fun ChromeOverflowMenu(
             text = {
                 Text(if (adBlockEnabled) "Ad block ✓" else "Ad block", color = TextPrimary)
             },
-            leadingIcon = { Icon(Icons.Filled.Block, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Block, null, tint = TextPrimary) },
             onClick = onAdBlockToggle,
         )
         DropdownMenuItem(
@@ -2977,17 +2985,17 @@ private fun ChromeOverflowMenu(
                     color = TextPrimary,
                 )
             },
-            leadingIcon = { Icon(Icons.Filled.WebAsset, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.WebAsset, null, tint = TextPrimary) },
             onClick = onPopupToggle,
         )
         DropdownMenuItem(
             text = { Text("Popup sites…", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.OpenInBrowser, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.OpenInBrowser, null, tint = TextPrimary) },
             onClick = onPopupSites,
         )
         DropdownMenuItem(
             text = { Text("Open in Chrome", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Filled.OpenInBrowser, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.OpenInBrowser, null, tint = TextPrimary) },
             onClick = onOpenExternal,
         )
     }
@@ -3098,6 +3106,8 @@ private fun BrowserTabHost(
     val onCreateWindowState = rememberUpdatedState(onCreateWindow)
     val onActiveWebViewState = rememberUpdatedState(onActiveWebView)
 
+    val spinnerColor = MaterialTheme.colorScheme.primary.toArgb()
+    val spinnerBackground = SurfaceCard.toArgb()
     AndroidView(
         modifier = modifier.background(Black),
         factory = { ctx ->
@@ -3118,8 +3128,8 @@ private fun BrowserTabHost(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 )
-                setColorSchemeColors(0xFF8AB4F8.toInt())
-                setProgressBackgroundColorSchemeColor(0xFF292A2D.toInt())
+                setColorSchemeColors(spinnerColor)
+                setProgressBackgroundColorSchemeColor(spinnerBackground)
                 setOnRefreshListener {
                     val active = tabWebViews[activeTabIdState.value]
                     if (active != null && browserActiveState.value) active.reload()
@@ -3795,10 +3805,10 @@ private fun MediaGrabSheet(
                                             GrabbedMedia.Kind.VIDEO,
                                             GrabbedMedia.Kind.MEGA_FILE,
                                             GrabbedMedia.Kind.MEGA_FOLDER,
-                                            -> Icons.Filled.Download
-                                            GrabbedMedia.Kind.AUDIO -> Icons.Filled.VolumeUp
+                                            -> Icons.Outlined.Download
+                                            GrabbedMedia.Kind.AUDIO -> Icons.Outlined.VolumeUp
                                             GrabbedMedia.Kind.IMAGE -> Icons.Filled.Star
-                                            else -> Icons.Filled.Save
+                                            else -> Icons.Outlined.Save
                                         },
                                         contentDescription = null,
                                         tint = TextSecondary,

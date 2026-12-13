@@ -1,5 +1,7 @@
 package com.vgallery.app.ui.theme
 
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.platform.LocalDensity
 import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -16,6 +18,8 @@ import com.vgallery.app.data.preferences.AccentChoice
 import com.vgallery.app.data.preferences.ThemeMode
 import com.vgallery.app.data.preferences.ThemeSettings
 
+private const val TEXT_SCALE = 0.92f
+
 /** The whole app in one call: theme choice in, palette and Material colours out. */
 @Composable
 fun VGalleryTheme(
@@ -29,6 +33,8 @@ fun VGalleryTheme(
     }
     val context = LocalContext.current
     val systemAccent = settings.accent.systemAccent(context, dark)
+    // One step smaller than the phone's setting, which the user's own choice still scales.
+    val density = LocalDensity.current
     VGalleryTheme(
         colors = galleryColors(
             dark = dark,
@@ -36,8 +42,12 @@ fun VGalleryTheme(
             accent = settings.accent,
             systemAccent = systemAccent
         ),
-        content = content
-    )
+    ) {
+        CompositionLocalProvider(
+            LocalDensity provides Density(density.density, density.fontScale * TEXT_SCALE),
+            content = content,
+        )
+    }
 }
 
 /** The same theme with a palette that is already decided (used by tests and by the viewer). */
@@ -50,6 +60,7 @@ fun VGalleryTheme(
         MaterialTheme(
             colorScheme = colors.materialColorScheme(),
             typography = Typography,
+            shapes = SquareShapes,
             content = content
         )
     }

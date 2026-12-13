@@ -1,7 +1,8 @@
 package com.vgallery.app.ui.main
 
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,7 +15,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
@@ -35,7 +35,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -118,7 +117,7 @@ fun MainScaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (showBottomBar) {
-                GlassBottomDock(
+                VGalleryBottomBar(
                     selected = destination,
                     onSelect = {
                         showBottomBar = true
@@ -202,21 +201,21 @@ private fun KeptAliveLayer(
 }
 
 @Composable
-private fun GlassBottomDock(
+internal fun VGalleryBottomBar(
     selected: MainDestination,
     onSelect: (MainDestination) -> Unit,
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .glassDock(topRadius = 16.dp, fillAlpha = 0.10f)
+            .glassDock()
             .windowInsetsPadding(WindowInsets.navigationBars)
             .padding(horizontal = 8.dp, vertical = 4.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(40.dp),
+                .height(36.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -224,12 +223,13 @@ private fun GlassBottomDock(
                 val isSelected = selected == spec.dest
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
+                        .size(width = 48.dp, height = 32.dp)
                         .background(
-                            if (isSelected) Violet500.copy(alpha = 0.20f) else Color.Transparent,
+                            if (isSelected) Violet500.copy(alpha = 0.08f) else Color.Transparent,
                         )
-                        .clickable(
+                        .selectable(
+                            selected = isSelected,
+                            role = Role.Tab,
                             indication = null,
                             interactionSource = remember { MutableInteractionSource() },
                         ) { onSelect(spec.dest) },
@@ -239,7 +239,7 @@ private fun GlassBottomDock(
                         imageVector = if (isSelected) spec.filled else spec.outlined,
                         contentDescription = spec.label,
                         tint = if (isSelected) Violet500 else TextMuted,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(19.dp),
                     )
                 }
             }

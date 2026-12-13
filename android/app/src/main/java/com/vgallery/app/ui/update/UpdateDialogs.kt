@@ -1,18 +1,18 @@
 package com.vgallery.app.ui.update
 
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -187,7 +187,7 @@ private fun UpdateDialog(
     AlertDialog(
         onDismissRequest = onDismissRequest,
         containerColor = SurfaceVariant,
-        shape = RoundedCornerShape(20.dp),
+        shape = RectangleShape,
         title = {
             Text(text = title, color = TextPrimary, fontWeight = FontWeight.SemiBold)
         },

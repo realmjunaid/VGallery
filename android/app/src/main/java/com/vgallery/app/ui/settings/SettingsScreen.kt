@@ -1,5 +1,6 @@
 package com.vgallery.app.ui.settings
 
+import androidx.compose.ui.graphics.RectangleShape
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -26,50 +27,47 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Autorenew
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Contrast
-import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Label
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Label
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.FastForward
-import androidx.compose.material.icons.filled.Remove
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Update
-import androidx.compose.material.icons.filled.Upload
-import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.outlined.FastForward
+import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Update
+import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.vgallery.app.ui.theme.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
+import com.vgallery.app.ui.theme.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -272,7 +270,7 @@ fun SettingsScreen(
                 navigationIcon = {
                     IconButton(onClick = { if (page == null) onBack() else page = null }) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = if (page == null) "Back" else "Back to settings",
                             tint = TextPrimary
                         )
@@ -367,7 +365,7 @@ private fun SettingsMenu(
     SettingsCard {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             SettingsRowTitle(
-                icon = Icons.Filled.Contrast,
+                icon = Icons.Outlined.Contrast,
                 title = "Theme",
                 subtitle = "Light, dark, or whatever your phone is set to"
             )
@@ -379,7 +377,7 @@ private fun SettingsMenu(
 
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             SettingsRowTitle(
-                icon = Icons.Filled.Palette,
+                icon = Icons.Outlined.Palette,
                 title = "Accent",
                 subtitle = "Monochrome is VGallery's own look; System uses your wallpaper"
             )
@@ -392,7 +390,7 @@ private fun SettingsMenu(
             HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
 
             SettingsSwitchItem(
-                icon = Icons.Filled.DarkMode,
+                icon = Icons.Outlined.DarkMode,
                 title = "Pure black",
                 subtitle = "AMOLED: the darkest background the screen can draw",
                 checked = appearance.amoledBlack,
@@ -421,7 +419,7 @@ private fun SettingsMenu(
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
 
         SettingsStepperItem(
-            icon = Icons.Filled.FastForward,
+            icon = Icons.Outlined.FastForward,
             title = "Video skip",
             subtitle = "Side-swipe or double-tap left/right skips this many seconds",
             value = "${videoSeekSkipSeconds}s",
@@ -442,7 +440,7 @@ private fun SettingsMenu(
 
     SettingsCard {
         SettingsSwitchItem(
-            icon = Icons.Filled.Folder,
+            icon = Icons.Outlined.Folder,
             title = "Group similar folders",
             subtitle = "Home: folders whose names match open under one heading",
             checked = groupSimilarFolders,
@@ -452,7 +450,7 @@ private fun SettingsMenu(
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
 
         SettingsClickItem(
-            icon = Icons.Filled.Delete,
+            icon = Icons.Outlined.Delete,
             title = "Trash",
             subtitle = "Deleted items, restorable for 30 days",
             onClick = onTrashClick
@@ -465,14 +463,14 @@ private fun SettingsMenu(
 
     SettingsCard {
         SettingsClickItem(
-            icon = Icons.Filled.Upload,
+            icon = Icons.Outlined.Upload,
             title = "Export settings",
             subtitle = "Save theme, browser and library preferences to a JSON file",
             onClick = onExportBackup,
         )
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
         SettingsClickItem(
-            icon = Icons.Filled.Save,
+            icon = Icons.Outlined.Save,
             title = "Import settings",
             subtitle = "Restore from a previously exported backup file",
             onClick = onImportBackup,
@@ -483,7 +481,7 @@ private fun SettingsMenu(
 
     SettingsCard {
         SettingsClickItem(
-            icon = Icons.Filled.Update,
+            icon = Icons.Outlined.Update,
             title = "Check for updates",
             subtitle = updateSummary,
             onClick = onCheckNow
@@ -492,7 +490,7 @@ private fun SettingsMenu(
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
 
         SettingsSwitchItem(
-            icon = Icons.Filled.Autorenew,
+            icon = Icons.Outlined.Autorenew,
             title = "Automatic update check",
             subtitle = "Asks GitHub for a new release when the app opens",
             checked = autoCheckEnabled,
@@ -504,7 +502,7 @@ private fun SettingsMenu(
 
     SettingsCard {
         SettingsClickItem(
-            icon = Icons.Filled.PhotoLibrary,
+            icon = Icons.Outlined.PhotoLibrary,
             title = "About VGallery",
             subtitle = "Version, features and privacy",
             onClick = { onOpen(AboutPage.APP) }
@@ -513,7 +511,7 @@ private fun SettingsMenu(
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
 
         SettingsClickItem(
-            icon = Icons.Filled.Person,
+            icon = Icons.Outlined.Person,
             title = "About Developer",
             subtitle = "Who makes VGallery",
             onClick = { onOpen(AboutPage.DEVELOPER) }
@@ -533,8 +531,9 @@ private fun SettingsRowTitle(icon: ImageVector, title: String, subtitle: String)
         )
         Spacer(modifier = Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
-            Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+            Text(text = title, fontSize = 14.sp, lineHeight = 18.sp, color = TextPrimary)
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(text = subtitle, fontSize = 11.sp, lineHeight = 15.sp, color = TextMuted)
         }
     }
 }
@@ -564,7 +563,7 @@ private fun ThemeModeRow(selected: ThemeMode, onSelect: (ThemeMode) -> Unit) {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RectangleShape)
                     .background(if (active) Violet500 else SurfaceElevated)
                     .clickable { onSelect(mode) }
                     .semantics(mergeDescendants = true) {
@@ -599,12 +598,12 @@ private fun AccentRow(selected: AccentChoice, onSelect: (AccentChoice) -> Unit) 
             Box(
                 modifier = Modifier
                     .size(30.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(palette.accent)
                     .border(
                         width = if (active) 2.dp else 1.dp,
                         color = if (active) TextPrimary else TextDisabled,
-                        shape = CircleShape
+                        shape = RectangleShape
                     )
                     .clickable { onSelect(choice) }
                     .semantics(mergeDescendants = true) {
@@ -636,7 +635,7 @@ private fun AboutAppPage() {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
-                imageVector = Icons.Filled.PhotoLibrary,
+                imageVector = Icons.Outlined.PhotoLibrary,
                 contentDescription = null,
                 tint = Violet400,
                 modifier = Modifier.size(30.dp)
@@ -651,7 +650,7 @@ private fun AboutAppPage() {
                 )
                 Text(
                     text = "Version ${BuildConfig.VERSION_NAME}",
-                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = 11.sp, lineHeight = 15.sp,
                     color = TextMuted
                 )
             }
@@ -662,7 +661,7 @@ private fun AboutAppPage() {
 
     SettingsCard {
         AboutBullet(
-            icon = Icons.Filled.Folder,
+            icon = Icons.Outlined.Folder,
             title = "Folder-wise gallery",
             body = "Every album on the device, newest folders first, with item count and folder size. " +
                 "Photos and Videos tabs keep each kind one tap away, and every folder opens as a grid or a list."
@@ -677,7 +676,7 @@ private fun AboutAppPage() {
         )
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
         AboutBullet(
-            icon = Icons.Filled.PhotoLibrary,
+            icon = Icons.Outlined.PhotoLibrary,
             title = "Trash and move",
             body = "Deleting goes to a Google Photos style Trash first, restorable for 30 days — " +
                 "the Trash lives in Settings. Items can also be moved to another folder without " +
@@ -685,7 +684,7 @@ private fun AboutAppPage() {
         )
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
         AboutBullet(
-            icon = Icons.Filled.Update,
+            icon = Icons.Outlined.Update,
             title = "Updates from inside the app",
             body = "When a new release is out, VGallery says so and can download and install it " +
                 "without a browser. Android asks for one confirmation before installing."
@@ -696,7 +695,7 @@ private fun AboutAppPage() {
 
     SettingsCard {
         AboutBullet(
-            icon = Icons.Filled.WifiOff,
+            icon = Icons.Outlined.WifiOff,
             title = "Online for updates only",
             body = "The only network call VGallery makes is the update check: it asks GitHub for " +
                 "the newest release tag and, if you tap Update now, downloads that APK. No photo, " +
@@ -705,7 +704,7 @@ private fun AboutAppPage() {
         )
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
         AboutBullet(
-            icon = Icons.Filled.Lock,
+            icon = Icons.Outlined.Lock,
             title = "Your photos stay yours",
             body = "The app only reads the media on this device through Android's MediaStore. " +
                 "Albums, Trash and settings are stored locally, and uninstalling removes them."
@@ -723,7 +722,7 @@ private fun AboutDeveloperPage(onOpenLink: (String) -> Unit) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
-                imageVector = Icons.Filled.Person,
+                imageVector = Icons.Outlined.Person,
                 contentDescription = null,
                 tint = Violet400,
                 modifier = Modifier.size(30.dp)
@@ -738,7 +737,7 @@ private fun AboutDeveloperPage(onOpenLink: (String) -> Unit) {
                 )
                 Text(
                     text = "Android developer \u2022 mjunaid.me",
-                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = 11.sp, lineHeight = 15.sp,
                     color = TextMuted
                 )
             }
@@ -772,21 +771,21 @@ private fun AboutDeveloperPage(onOpenLink: (String) -> Unit) {
 
     SettingsCard {
         SettingsClickItem(
-            icon = Icons.Filled.Language,
+            icon = Icons.Outlined.Language,
             title = "mjunaid.me",
             subtitle = "Website \u2014 opens in your browser",
             onClick = { onOpenLink(DEVELOPER_WEBSITE_URL) }
         )
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
         SettingsClickItem(
-            icon = Icons.Filled.Code,
+            icon = Icons.Outlined.Code,
             title = "Source code",
             subtitle = "github.com/$UPDATE_REPO \u2014 opens on GitHub",
             onClick = { onOpenLink(SOURCE_REPO_URL) }
         )
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
         SettingsClickItem(
-            icon = Icons.Filled.Email,
+            icon = Icons.Outlined.Email,
             title = "Contact",
             subtitle = "Bug reports and ideas on the issue tracker",
             onClick = { onOpenLink("$SOURCE_REPO_URL/issues") }
@@ -814,13 +813,13 @@ private fun AboutBullet(icon: ImageVector, title: String, body: String) {
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge,
+                fontSize = 14.sp, lineHeight = 18.sp,
                 color = TextPrimary,
                 fontWeight = FontWeight.Medium
             )
             Text(
                 text = body,
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp, lineHeight = 15.sp,
                 color = TextMuted
             )
         }
@@ -840,7 +839,7 @@ private fun SettingsSectionHeader(title: String) {
 @Composable
 private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     Card(
-        shape = RoundedCornerShape(16.dp),
+        shape = RectangleShape,
         colors = CardDefaults.cardColors(containerColor = SurfaceVariant)
     ) {
         Column(content = content)
@@ -872,12 +871,12 @@ private fun SettingsSwitchItem(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge,
+                fontSize = 14.sp, lineHeight = 18.sp,
                 color = TextPrimary
             )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp, lineHeight = 15.sp,
                 color = TextMuted
             )
         }
@@ -885,14 +884,6 @@ private fun SettingsSwitchItem(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Black,
-                checkedTrackColor = Violet500,
-                checkedBorderColor = Violet500,
-                uncheckedThumbColor = TextSecondary,
-                uncheckedTrackColor = SurfaceElevated,
-                uncheckedBorderColor = TextDisabled
-            )
         )
     }
 }
@@ -926,12 +917,12 @@ private fun SettingsStepperItem(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge,
+                fontSize = 14.sp, lineHeight = 18.sp,
                 color = TextPrimary
             )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp, lineHeight = 15.sp,
                 color = TextMuted
             )
         }
@@ -942,7 +933,7 @@ private fun SettingsStepperItem(
             modifier = Modifier.size(36.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.Remove,
+                imageVector = Icons.Outlined.Remove,
                 contentDescription = decreaseContentDescription,
                 tint = if (canDecrease) TextPrimary else TextDisabled,
                 modifier = Modifier.size(20.dp)
@@ -950,7 +941,7 @@ private fun SettingsStepperItem(
         }
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyLarge,
+            fontSize = 14.sp, lineHeight = 18.sp,
             color = TextPrimary,
             fontWeight = FontWeight.SemiBold,
             textAlign = TextAlign.Center,
@@ -962,7 +953,7 @@ private fun SettingsStepperItem(
             modifier = Modifier.size(36.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.Add,
+                imageVector = Icons.Outlined.Add,
                 contentDescription = increaseContentDescription,
                 tint = if (canIncrease) TextPrimary else TextDisabled,
                 modifier = Modifier.size(20.dp)
@@ -981,7 +972,7 @@ private fun SettingsClickItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RectangleShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -996,17 +987,17 @@ private fun SettingsClickItem(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge,
+                fontSize = 14.sp, lineHeight = 18.sp,
                 color = TextPrimary
             )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp, lineHeight = 15.sp,
                 color = TextMuted
             )
         }
         Icon(
-            imageVector = Icons.Filled.ChevronRight,
+            imageVector = Icons.Outlined.ChevronRight,
             contentDescription = null,
             tint = TextDisabled,
             modifier = Modifier.size(20.dp)
@@ -1029,7 +1020,7 @@ private fun TagFoldersSettingsSection(
 
     SettingsCard {
         SettingsClickItem(
-            icon = Icons.Filled.Add,
+            icon = Icons.Outlined.Add,
             title = "Create tag folder",
             subtitle = "App-only label — does not create a folder on storage",
             onClick = {
@@ -1047,7 +1038,7 @@ private fun TagFoldersSettingsSection(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Label,
+                        imageVector = Icons.Outlined.Label,
                         contentDescription = null,
                         tint = Violet400,
                         modifier = Modifier.size(22.dp),
@@ -1056,7 +1047,7 @@ private fun TagFoldersSettingsSection(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = tag.name,
-                            style = MaterialTheme.typography.bodyLarge,
+                            fontSize = 14.sp, lineHeight = 18.sp,
                             color = TextPrimary,
                         )
                         Text(
@@ -1074,7 +1065,7 @@ private fun TagFoldersSettingsSection(
                                     parts.joinToString(" · ")
                                 }
                             },
-                            style = MaterialTheme.typography.bodySmall,
+                            fontSize = 11.sp, lineHeight = 15.sp,
                             color = TextMuted,
                         )
                     }
@@ -1082,10 +1073,10 @@ private fun TagFoldersSettingsSection(
                         draftName = tag.name
                         renameTarget = tag
                     }) {
-                        Icon(Icons.Filled.Edit, contentDescription = "Rename", tint = TextSecondary)
+                        Icon(Icons.Outlined.Edit, contentDescription = "Rename", tint = TextSecondary)
                     }
                     IconButton(onClick = { deleteTarget = tag }) {
-                        Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete", tint = TextSecondary)
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete", tint = TextSecondary)
                     }
                 }
                 if (index < tags.lastIndex) {

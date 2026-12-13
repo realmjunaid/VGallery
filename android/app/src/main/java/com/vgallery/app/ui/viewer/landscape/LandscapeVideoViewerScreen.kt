@@ -1,5 +1,9 @@
 package com.vgallery.app.ui.viewer.landscape
 
+import androidx.compose.material.icons.outlined.*
+import com.vgallery.app.ui.theme.OutlinedButton
+import com.vgallery.app.ui.theme.IconButton
+import androidx.compose.ui.graphics.RectangleShape
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -16,12 +20,10 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -168,7 +170,7 @@ fun LandscapeVideoViewerScreen(
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(
-                        imageVector = Icons.Filled.ErrorOutline,
+                        imageVector = Icons.Outlined.ErrorOutline,
                         contentDescription = null,
                         tint = ErrorRed,
                         modifier = Modifier.size(48.dp)
@@ -362,12 +364,12 @@ private fun LandscapePagerContent(
             exit = fadeOut(tween(300)),
             modifier = Modifier.align(Alignment.CenterStart).padding(start = 64.dp)
         ) {
-            Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.6f)) {
+            Surface(shape = RectangleShape, color = Color.Black.copy(alpha = 0.6f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                    Icon(imageVector = Icons.Filled.FastRewind, contentDescription = null, tint = Color.White)
+                    Icon(imageVector = Icons.Outlined.FastRewind, contentDescription = null, tint = Color.White)
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         "${uiState.settings.videoSeekSkipSeconds}s",
@@ -391,7 +393,7 @@ private fun LandscapePagerContent(
             exit = fadeOut(tween(300)),
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 64.dp)
         ) {
-            Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.6f)) {
+            Surface(shape = RectangleShape, color = Color.Black.copy(alpha = 0.6f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
@@ -403,7 +405,7 @@ private fun LandscapePagerContent(
                         fontSize = 13.sp,
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Icon(imageVector = Icons.Filled.FastForward, contentDescription = null, tint = Color.White)
+                    Icon(imageVector = Icons.Outlined.FastForward, contentDescription = null, tint = Color.White)
                 }
             }
         }
@@ -429,11 +431,11 @@ private fun LandscapePagerContent(
                     enabled = pagerState.currentPage > 0,
                     modifier = Modifier
                         .size(48.dp)
-                        .clip(CircleShape)
+                        .clip(RectangleShape)
                         .background(Color.Black.copy(alpha = if (pagerState.currentPage > 0) 0.5f else 0.2f))
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.SkipPrevious,
+                        imageVector = Icons.Outlined.SkipPrevious,
                         contentDescription = "Previous Video",
                         tint = if (pagerState.currentPage > 0) Color.White else Color.Gray,
                         modifier = Modifier.size(28.dp)
@@ -445,7 +447,7 @@ private fun LandscapePagerContent(
                     onClick = { viewModel.togglePlayPause() },
                     modifier = Modifier
                         .size(68.dp)
-                        .clip(CircleShape)
+                        .clip(RectangleShape)
                         .background(Violet600.copy(alpha = 0.85f))
                 ) {
                     Icon(
@@ -466,11 +468,11 @@ private fun LandscapePagerContent(
                     enabled = pagerState.currentPage < uiState.videos.size - 1,
                     modifier = Modifier
                         .size(48.dp)
-                        .clip(CircleShape)
+                        .clip(RectangleShape)
                         .background(Color.Black.copy(alpha = if (pagerState.currentPage < uiState.videos.size - 1) 0.5f else 0.2f))
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.SkipNext,
+                        imageVector = Icons.Outlined.SkipNext,
                         contentDescription = "Next Video",
                         tint = if (pagerState.currentPage < uiState.videos.size - 1) Color.White else Color.Gray,
                         modifier = Modifier.size(28.dp)
@@ -503,7 +505,7 @@ private fun LandscapePagerContent(
                 ) {
                     IconButton(onClick = onExit) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = "Back",
                             tint = Color.White
                         )
@@ -525,7 +527,7 @@ private fun LandscapePagerContent(
 
                     // Counter Pill
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                         color = Color.Black.copy(alpha = 0.5f)
                     ) {
                         Text(
@@ -542,7 +544,7 @@ private fun LandscapePagerContent(
                     // Fill / Fit Toggle
                     IconButton(onClick = { isFillScreen = !isFillScreen }) {
                         Icon(
-                            imageVector = if (isFillScreen) Icons.Filled.FitScreen else Icons.Filled.Fullscreen,
+                            imageVector = if (isFillScreen) Icons.Outlined.FitScreen else Icons.Outlined.Fullscreen,
                             contentDescription = if (isFillScreen) "Fit original" else "Fill screen",
                             tint = Color.White
                         )
@@ -633,7 +635,7 @@ private fun LandscapePagerContent(
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Replay10,
+                                    imageVector = Icons.Outlined.Replay10,
                                     contentDescription = "Rewind 10s",
                                     tint = Color.White
                                 )
@@ -644,7 +646,7 @@ private fun LandscapePagerContent(
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Forward10,
+                                    imageVector = Icons.Outlined.Forward10,
                                     contentDescription = "Forward 10s",
                                     tint = Color.White
                                 )
@@ -658,7 +660,7 @@ private fun LandscapePagerContent(
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (uiState.isLooping) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+                                    imageVector = if (uiState.isLooping) Icons.Outlined.RepeatOne else Icons.Outlined.Repeat,
                                     contentDescription = "Loop Toggle",
                                     tint = if (uiState.isLooping) Violet400 else Color.White.copy(alpha = 0.6f)
                                 )
@@ -670,7 +672,7 @@ private fun LandscapePagerContent(
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (uiState.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                                    imageVector = if (uiState.isMuted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
                                     contentDescription = if (uiState.isMuted) "Unmute" else "Mute",
                                     tint = if (uiState.isMuted) ErrorRed else Color.White
                                 )

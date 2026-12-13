@@ -12,11 +12,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.FolderOff
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.outlined.FolderOff
+import com.vgallery.app.ui.theme.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
+import com.vgallery.app.ui.theme.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -60,7 +60,7 @@ fun FolderAccessLost(
             modifier = Modifier.padding(24.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.FolderOff,
+                imageVector = Icons.Outlined.FolderOff,
                 contentDescription = null,
                 tint = TextSecondary,
                 modifier = Modifier.size(56.dp)

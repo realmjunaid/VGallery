@@ -1,5 +1,8 @@
 package com.vgallery.app.ui.gallery
 
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.RectangleShape
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -59,34 +62,32 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ViewList
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ViewList
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Label
 import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import com.vgallery.app.ui.theme.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.vgallery.app.ui.theme.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -94,7 +95,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -187,7 +188,6 @@ import com.vgallery.app.ui.theme.Violet400
 import com.vgallery.app.ui.theme.Violet500
 import com.vgallery.app.ui.theme.DarkViewerTheme
 import com.vgallery.app.ui.theme.ViewerBackdrop
-import com.vgallery.app.ui.theme.glassPanel
 
 /**
  * Auto device gallery (Google Photos style): no manual folder pick.
@@ -350,15 +350,20 @@ fun DeviceGalleryScreen(
             // A selection replaces the app bar instead of being stacked under it: two bars
             // pushed the grid down and left a big empty gap at the top.
             val foldersSelected = selectedFolders.isNotEmpty()
+            val headerLine = TextPrimary.copy(alpha = 0.08f)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    // Glass first so it draws under the status bar; then pad chrome content only.
-                    .glassPanel(
-                        shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
-                        fillAlpha = 0.07f,
-                        strokeAlpha = 0.12f,
-                    )
+                    // Painted before the padding so it runs under the status bar: the page's own
+                    // colour, separated from the grid by a hairline.
+                    .background(Black)
+                    .drawBehind {
+                        drawRect(
+                            color = headerLine,
+                            topLeft = Offset(0f, size.height - 1.dp.toPx()),
+                            size = Size(size.width, 1.dp.toPx()),
+                        )
+                    }
                     .statusBarsPadding(),
             ) {
             if (foldersSelected || selectedPhotoIds.isNotEmpty()) {
@@ -416,7 +421,8 @@ fun DeviceGalleryScreen(
                                     totalBytes = uiState.albums.sumOf { it.sizeBytes }
                                 ),
                                 color = TextMuted,
-                                fontSize = 12.sp
+                                fontWeight = FontWeight.Normal,
+                                fontSize = 11.sp
                             )
                         }
                     }
@@ -427,7 +433,7 @@ fun DeviceGalleryScreen(
                             if (uiState.selectedAlbum != null) viewModel.backToAlbums() else onBack()
                         }) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                                 contentDescription = "Back",
                                 tint = TextPrimary
                             )
@@ -440,7 +446,7 @@ fun DeviceGalleryScreen(
                             showHomeSearch = !showHomeSearch
                             if (!showHomeSearch) homeQuery = ""
                         }) {
-                            Icon(Icons.Filled.Search, contentDescription = "Search", tint = TextSecondary)
+                            Icon(Icons.Outlined.Search, contentDescription = "Search", tint = TextSecondary)
                         }
                     }
                     if (isHome && selectedFolders.isEmpty()) {
@@ -449,9 +455,9 @@ fun DeviceGalleryScreen(
                             IconButton(onClick = { listMode = !listMode }) {
                                 Icon(
                                     imageVector = if (listMode) {
-                                        Icons.Filled.GridView
+                                        Icons.Outlined.GridView
                                     } else {
-                                        Icons.AutoMirrored.Filled.ViewList
+                                        Icons.AutoMirrored.Outlined.ViewList
                                     },
                                     contentDescription = if (listMode) "Show as grid" else "Show as list",
                                     tint = TextSecondary
@@ -460,7 +466,7 @@ fun DeviceGalleryScreen(
                         }
                         IconButton(onClick = onSettingsClick) {
                             Icon(
-                                imageVector = Icons.Filled.Settings,
+                                imageVector = Icons.Outlined.Settings,
                                 contentDescription = "Settings",
                                 tint = TextSecondary
                             )
@@ -524,17 +530,17 @@ fun DeviceGalleryScreen(
                                         )
                                     },
                                     leadingIcon = {
-                                        Icon(Icons.Filled.Search, contentDescription = null, tint = TextMuted)
+                                        Icon(Icons.Outlined.Search, contentDescription = null, tint = TextMuted)
                                     },
                                     trailingIcon = {
                                         if (homeQuery.isNotEmpty()) {
                                             IconButton(onClick = { homeQuery = "" }) {
-                                                Icon(Icons.Filled.Clear, contentDescription = "Clear", tint = TextMuted)
+                                                Icon(Icons.Outlined.Clear, contentDescription = "Clear", tint = TextMuted)
                                             }
                                         }
                                     },
                                     singleLine = true,
-                                    shape = RoundedCornerShape(14.dp)
+                                    shape = RectangleShape
                                 )
                             }
                             if (homeQuery.isBlank()) {
@@ -730,7 +736,7 @@ fun DeviceGalleryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RectangleShape)
                                 .clickable {
                                     if (selectedFolders.isNotEmpty()) {
                                         viewModel.addSelectionToTag(
@@ -752,7 +758,7 @@ fun DeviceGalleryScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                Icons.Filled.Label,
+                                Icons.Outlined.Label,
                                 contentDescription = null,
                                 tint = Violet400,
                                 modifier = Modifier.size(20.dp),
@@ -783,7 +789,7 @@ private fun PermissionPrompt(onGrant: () -> Unit) {
             modifier = Modifier.padding(32.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.PhotoLibrary,
+                imageVector = Icons.Outlined.PhotoLibrary,
                 contentDescription = null,
                 tint = TextDisabled,
                 modifier = Modifier.size(72.dp)
@@ -877,7 +883,7 @@ internal fun EmptyState(message: String) {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
-                imageVector = Icons.Filled.Image,
+                imageVector = Icons.Outlined.Image,
                 contentDescription = null,
                 tint = TextDisabled,
                 modifier = Modifier.size(64.dp)
@@ -896,8 +902,8 @@ private val HomeTab.label: String
 
 private val HomeTab.icon: ImageVector
     get() = when (this) {
-        HomeTab.PHOTOS -> Icons.Filled.PhotoLibrary
-        HomeTab.VIDEOS -> Icons.Filled.Videocam
+        HomeTab.PHOTOS -> Icons.Outlined.PhotoLibrary
+        HomeTab.VIDEOS -> Icons.Outlined.Videocam
     }
 
 /**
@@ -1032,16 +1038,16 @@ private fun TagAlbumCardView(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(SurfaceCard)
+            .clip(RectangleShape)
+            .border(1.dp, TextPrimary.copy(alpha = 0.08f), RectangleShape)
             .clickable(onClick = onClick)
-            .padding(12.dp)
+            .padding(4.dp)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1.4f)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RectangleShape)
                 .background(SurfaceVariant),
             contentAlignment = Alignment.Center,
         ) {
@@ -1056,33 +1062,33 @@ private fun TagAlbumCardView(
                 )
             } else {
                 Icon(
-                    imageVector = Icons.Filled.Label,
+                    imageVector = Icons.Outlined.Label,
                     contentDescription = null,
                     tint = TextDisabled,
                     modifier = Modifier.size(36.dp),
                 )
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(5.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
-                imageVector = Icons.Filled.Label,
+                imageVector = Icons.Outlined.Label,
                 contentDescription = null,
                 tint = Violet400,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(13.dp)
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = card.tag.name,
                 color = TextPrimary,
                 fontWeight = FontWeight.Medium,
-                fontSize = 14.sp,
+                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
         }
-        Text(text = "${card.count} items", color = TextMuted, fontSize = 12.sp)
+        Text(text = "${card.count} items", color = TextMuted, fontSize = 10.sp)
     }
 }
 
@@ -1125,17 +1131,17 @@ private fun AlbumCard(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(SurfaceCard)
-            .then(
-                if (isSelected) Modifier.border(2.dp, Violet500, RoundedCornerShape(14.dp))
-                else Modifier
+            .clip(RectangleShape)
+            .border(
+                width = if (isSelected) 2.dp else 1.dp,
+                color = if (isSelected) Violet500 else TextPrimary.copy(alpha = 0.08f),
+                shape = RectangleShape,
             )
             .combinedClickable(
                 onClick = { onAlbumClick(album) },
                 onLongClick = { onAlbumLongClick(album) }
             )
-            .padding(12.dp)
+            .padding(4.dp)
     ) {
         Box {
             StaticGalleryImage(
@@ -1146,7 +1152,7 @@ private fun AlbumCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1.4f)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RectangleShape)
                     .background(SurfaceVariant)
             )
             // A folder added since the last scan carries a green dot until it is opened.
@@ -1156,38 +1162,38 @@ private fun AlbumCard(
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                         .size(10.dp)
-                        .clip(CircleShape)
+                        .clip(RectangleShape)
                         .background(NewFolderDot)
                 )
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(5.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
-                imageVector = Icons.Filled.Folder,
+                imageVector = Icons.Outlined.Folder,
                 contentDescription = null,
                 tint = Violet400,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(13.dp)
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = album.name,
                 color = TextPrimary,
                 fontWeight = FontWeight.Medium,
-                fontSize = 14.sp,
+                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(text = "${album.count} items", color = TextMuted, fontSize = 12.sp)
+            Text(text = "${album.count} items", color = TextMuted, fontSize = 10.sp)
             if (album.sizeBytes > 0L) {
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = formatBytes(album.sizeBytes),
                     color = TextMuted.copy(alpha = 0.7f),
-                    fontSize = 11.sp
+                    fontSize = 10.sp
                 )
             }
         }
@@ -1284,7 +1290,7 @@ internal fun PhotoGrid(
                             .background(Color.Black.copy(alpha = 0.35f))
                     )
                     Icon(
-                        imageVector = Icons.Filled.CheckCircle,
+                        imageVector = Icons.Outlined.CheckCircle,
                         contentDescription = "Selected",
                         tint = Color.White,
                         modifier = Modifier
@@ -1329,7 +1335,7 @@ internal fun MediaList(
                 Box(
                     modifier = Modifier
                         .size(54.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RectangleShape)
                         .background(SurfaceVariant)
                 ) {
                     StaticGalleryImage(
@@ -1370,7 +1376,7 @@ internal fun MediaList(
                 if (isSelected) {
                     Spacer(modifier = Modifier.width(12.dp))
                     Icon(
-                        imageVector = Icons.Filled.CheckCircle,
+                        imageVector = Icons.Outlined.CheckCircle,
                         contentDescription = "Selected",
                         tint = Violet500,
                         modifier = Modifier.size(22.dp)
@@ -1595,7 +1601,7 @@ private fun FeedVideoItem(
                     .align(Alignment.BottomEnd)
                     .padding(end = 8.dp, bottom = 8.dp)
                     .size(40.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.5f))
             ) {
                 Icon(
@@ -2069,7 +2075,7 @@ private fun DevicePhotoViewer(
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 8.dp, bottom = 8.dp)
                                 .size(40.dp)
-                                .clip(CircleShape)
+                                .clip(RectangleShape)
                                 .background(Color.Black.copy(alpha = 0.5f))
                         ) {
                             Icon(
@@ -2172,7 +2178,7 @@ internal fun ViewerTopBar(
             navigationIcon = {
                 IconButton(onClick = onDismiss) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                         contentDescription = "Close",
                         tint = Color.White
                     )
@@ -2195,21 +2201,21 @@ internal fun ViewerTopBar(
                 current?.let { current ->
                     IconButton(onClick = { onShare(current) }) {
                         Icon(
-                            imageVector = Icons.Filled.Share,
+                            imageVector = Icons.Outlined.Share,
                             contentDescription = "Share",
                             tint = Color.White
                         )
                     }
                     IconButton(onClick = { onInfo(current) }) {
                         Icon(
-                            imageVector = Icons.Filled.Info,
+                            imageVector = Icons.Outlined.Info,
                             contentDescription = "Details",
                             tint = Color.White
                         )
                     }
                     IconButton(onClick = { onDelete(current) }) {
                         Icon(
-                            imageVector = Icons.Filled.Delete,
+                            imageVector = Icons.Outlined.Delete,
                             contentDescription = "Delete",
                             tint = Color.White
                         )
@@ -2344,7 +2350,7 @@ internal fun SelectionBar(
         navigationIcon = {
             IconButton(onClick = onClear) {
                 Icon(
-                    imageVector = Icons.Filled.Clear,
+                    imageVector = Icons.Outlined.Clear,
                     contentDescription = "Clear selection",
                     tint = TextPrimary
                 )
@@ -2356,17 +2362,17 @@ internal fun SelectionBar(
             }
             if (onTag != null) {
                 IconButton(onClick = onTag) {
-                    Icon(Icons.Filled.Label, contentDescription = "Add to tag", tint = TextPrimary)
+                    Icon(Icons.Outlined.Label, contentDescription = "Add to tag", tint = TextPrimary)
                 }
             }
             IconButton(onClick = onShare) {
-                Icon(Icons.Filled.Share, contentDescription = "Share", tint = TextPrimary)
+                Icon(Icons.Outlined.Share, contentDescription = "Share", tint = TextPrimary)
             }
             IconButton(onClick = onInfo) {
-                Icon(Icons.Filled.Info, contentDescription = "Details", tint = TextPrimary)
+                Icon(Icons.Outlined.Info, contentDescription = "Details", tint = TextPrimary)
             }
             IconButton(onClick = onDelete) {
-                Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = TextPrimary)
+                Icon(Icons.Outlined.Delete, contentDescription = "Delete", tint = TextPrimary)
             }
         },
         windowInsets = WindowInsets(0, 0, 0, 0),

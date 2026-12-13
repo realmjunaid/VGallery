@@ -1,5 +1,8 @@
 package com.vgallery.app.ui.viewer
 
+import androidx.compose.material.icons.outlined.*
+import com.vgallery.app.ui.theme.IconButton
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -7,8 +10,6 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -168,7 +169,7 @@ fun ImagePage(
                 .padding(top = 56.dp, start = 16.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = RectangleShape,
                 color = Color.Black.copy(alpha = 0.4f)
             ) {
                 Row(
@@ -176,7 +177,7 @@ fun ImagePage(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Image,
+                        imageVector = Icons.Outlined.Image,
                         contentDescription = null,
                         tint = Violet400,
                         modifier = Modifier.size(14.dp)
@@ -206,11 +207,11 @@ fun ImagePage(
                 onClick = { manualZoomOverride = !shouldZoom },
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
                 Icon(
-                    imageVector = if (shouldZoom) Icons.Filled.FitScreen else Icons.Filled.Fullscreen,
+                    imageVector = if (shouldZoom) Icons.Outlined.FitScreen else Icons.Outlined.Fullscreen,
                     contentDescription = if (shouldZoom) "Fit to Screen" else "Fill Screen",
                     tint = Color.White,
                     modifier = Modifier.size(20.dp)
@@ -249,7 +250,7 @@ fun ImagePage(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(2.dp)
-                                .clip(RoundedCornerShape(1.dp)),
+                                .clip(RectangleShape),
                             color = Violet400,
                             trackColor = Color.White.copy(alpha = 0.15f)
                         )

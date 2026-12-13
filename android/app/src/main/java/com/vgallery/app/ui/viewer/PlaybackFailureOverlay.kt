@@ -1,5 +1,6 @@
 package com.vgallery.app.ui.viewer
 
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -7,11 +8,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Refresh
+import com.vgallery.app.ui.theme.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -41,7 +41,7 @@ fun PlaybackFailureOverlay(
 ) {
     Surface(
         modifier = modifier.padding(horizontal = 32.dp),
-        shape = RoundedCornerShape(16.dp),
+        shape = RectangleShape,
         color = Color.Black.copy(alpha = 0.6f),
     ) {
         Column(
@@ -50,7 +50,7 @@ fun PlaybackFailureOverlay(
             verticalArrangement = Arrangement.Center,
         ) {
             Icon(
-                imageVector = Icons.Filled.ErrorOutline,
+                imageVector = Icons.Outlined.ErrorOutline,
                 contentDescription = null,
                 tint = ErrorRed,
                 modifier = Modifier.size(40.dp),
@@ -68,7 +68,7 @@ fun PlaybackFailureOverlay(
                 modifier = retryModifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Violet600, contentColor = Color.Black),
             ) {
-                Icon(imageVector = Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(imageVector = Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.size(8.dp))
                 Text("Retry")
             }

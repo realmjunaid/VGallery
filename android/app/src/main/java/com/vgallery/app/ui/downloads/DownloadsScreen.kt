@@ -1,5 +1,16 @@
 package com.vgallery.app.ui.downloads
 
+import com.vgallery.app.ui.theme.ErrorRed
+import com.vgallery.app.ui.theme.Violet500
+import com.vgallery.app.ui.theme.TextMuted
+import com.vgallery.app.ui.theme.TextPrimary
+import com.vgallery.app.ui.theme.SurfaceCard
+import com.vgallery.app.ui.theme.SurfaceElevated
+import com.vgallery.app.ui.theme.SurfaceVariant
+import com.vgallery.app.ui.theme.Black
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.ui.graphics.RectangleShape
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -36,28 +47,26 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AudioFile
-import androidx.compose.material.icons.filled.CheckBox
-import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.FolderZip
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AudioFile
+import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Unarchive
-import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -65,11 +74,11 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.vgallery.app.ui.theme.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -103,17 +112,28 @@ import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private val DmBg = Color(0xFF121212)
-private val DmRow = Color(0xFF1E1E1E)
-private val DmFinished = Color(0xFF1A3D3A)
-private val DmTabActive = Color(0xFFFFB300)
-private val DmResumeYes = Color(0xFF69F0AE)
-private val DmAccent = Color(0xFF80CBC4)
-private val DmText = Color(0xFFE8EAED)
-private val DmMuted = Color(0xFF9AA0A6)
-private val DmProgressTrack = Color(0xFF3C4043)
-private val DmProgress = Color(0xFFFFB300)
-private val DmError = Color(0xFFEF9A9A)
+private val DmBg: Color
+    @Composable @ReadOnlyComposable get() = Black
+private val DmRow: Color
+    @Composable @ReadOnlyComposable get() = SurfaceVariant
+private val DmFinished: Color
+    @Composable @ReadOnlyComposable get() = Violet500.copy(alpha = 0.10f)
+private val DmTabActive: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
+private val DmResumeYes: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
+private val DmAccent: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
+private val DmText: Color
+    @Composable @ReadOnlyComposable get() = TextPrimary
+private val DmMuted: Color
+    @Composable @ReadOnlyComposable get() = TextMuted
+private val DmProgressTrack: Color
+    @Composable @ReadOnlyComposable get() = SurfaceElevated
+private val DmProgress: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
+private val DmError: Color
+    @Composable @ReadOnlyComposable get() = ErrorRed
 
 private enum class DownloadsTab { ALL, DOWNLOADING, FINISHED, ERROR }
 
@@ -281,16 +301,16 @@ fun DownloadsScreen(
                 Spacer(Modifier.weight(1f))
                 Box {
                     IconButton(onClick = { settingsOpen = true }, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Filled.MoreVert, "Options", tint = DmMuted, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Outlined.MoreVert, "Options", tint = DmMuted, modifier = Modifier.size(20.dp))
                     }
                     DropdownMenu(
                         expanded = settingsOpen,
                         onDismissRequest = { settingsOpen = false },
-                        modifier = Modifier.background(Color(0xFF2C2C2C)),
+                        modifier = Modifier.background(SurfaceCard),
                     ) {
                         DropdownMenuItem(
                             text = { Text(if (wifiOnly) "Wi‑Fi only ✓" else "Wi‑Fi only", color = DmText) },
-                            leadingIcon = { Icon(Icons.Filled.Wifi, null, tint = DmText) },
+                            leadingIcon = { Icon(Icons.Outlined.Wifi, null, tint = DmText) },
                             onClick = {
                                 viewModel.setWifiOnly(!wifiOnly)
                                 settingsOpen = false
@@ -327,7 +347,7 @@ fun DownloadsScreen(
                     }
                 }
             }
-            HorizontalDivider(color = Color(0xFF2A2A2A), thickness = 1.dp)
+            HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
         }
 
         if (visible.isEmpty() && visibleGalleryJobs.isEmpty()) {
@@ -350,7 +370,7 @@ fun DownloadsScreen(
                         job = job,
                         onDismiss = { viewModel.dismissGalleryJob(job.id) },
                     )
-                    HorizontalDivider(color = Color(0xFF2A2A2A), thickness = 1.dp)
+                    HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
                 }
                 items(visible, key = { it.id }) { item ->
                     DmDownloadRow(
@@ -391,7 +411,7 @@ fun DownloadsScreen(
                         },
                         onProperties = { propertiesItem = item },
                     )
-                    HorizontalDivider(color = Color(0xFF2A2A2A), thickness = 1.dp)
+                    HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
                 }
             }
         }
@@ -456,8 +476,8 @@ fun DownloadsScreen(
                     .fillMaxWidth()
                     .statusBarsPadding()
                     .padding(16.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xEE2C2C2C))
+                    .clip(RectangleShape)
+                    .background(SurfaceCard)
                     .padding(12.dp),
             ) {
                 Text("Gallery album", color = DmAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -655,25 +675,25 @@ private fun AddDownloadFab(
         if (expanded) {
             FabSpeedItem(
                 label = "Import from text file",
-                icon = Icons.Filled.Description,
+                icon = Icons.Outlined.Description,
                 color = Color(0xFF66BB6A),
                 onClick = onImportText,
             )
             FabSpeedItem(
                 label = "From clipboard",
-                icon = Icons.Filled.ContentPaste,
+                icon = Icons.Outlined.ContentPaste,
                 color = Color(0xFFFFA726),
                 onClick = onFromClipboard,
             )
             FabSpeedItem(
                 label = "Gallery album",
-                icon = Icons.Filled.Image,
+                icon = Icons.Outlined.Image,
                 color = Color(0xFFAB47BC),
                 onClick = onGalleryAlbum,
             )
             FabSpeedItem(
                 label = "Add link",
-                icon = Icons.Filled.Link,
+                icon = Icons.Outlined.Link,
                 color = Color(0xFF42A5F5),
                 onClick = onAddLink,
             )
@@ -681,10 +701,10 @@ private fun AddDownloadFab(
         FloatingActionButton(
             onClick = onToggle,
             containerColor = DmAccent,
-            contentColor = Color(0xFF102A27),
+            contentColor = MaterialTheme.colorScheme.onPrimary,
         ) {
             Icon(
-                imageVector = if (expanded) Icons.Filled.Close else Icons.Filled.Add,
+                imageVector = if (expanded) Icons.Outlined.Close else Icons.Outlined.Add,
                 contentDescription = if (expanded) "Close" else "Add download",
             )
         }
@@ -704,17 +724,17 @@ private fun FabSpeedItem(
     ) {
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RectangleShape)
                 .background(color)
                 .clickable(onClick = onClick)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
-            Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(label, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
         }
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(CircleShape)
+                .clip(RectangleShape)
                 .background(color)
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -744,8 +764,8 @@ private fun AddLinkDialog(
     val fieldColors = TextFieldDefaults.colors(
         focusedTextColor = DmText,
         unfocusedTextColor = DmText,
-        focusedContainerColor = Color(0xFF3A3A3A),
-        unfocusedContainerColor = Color(0xFF3A3A3A),
+        focusedContainerColor = SurfaceElevated,
+        unfocusedContainerColor = SurfaceElevated,
         cursorColor = DmAccent,
         focusedIndicatorColor = Color.Transparent,
         unfocusedIndicatorColor = Color.Transparent,
@@ -756,8 +776,8 @@ private fun AddLinkDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF2C2C2C))
+                .clip(RectangleShape)
+                .background(SurfaceCard)
                 .padding(16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -769,7 +789,7 @@ private fun AddLinkDialog(
                     modifier = Modifier.weight(1f),
                 )
                 Icon(
-                    if (galleryMode) Icons.Filled.Image else Icons.Filled.CloudDownload,
+                    if (galleryMode) Icons.Outlined.Image else Icons.Outlined.CloudDownload,
                     null,
                     tint = DmMuted,
                 )
@@ -956,19 +976,19 @@ private fun DmGalleryJobRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF252038))
+            .background(SurfaceCard)
             .padding(horizontal = 10.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
                 .size(40.dp)
-                .clip(CircleShape)
+                .clip(RectangleShape)
                 .background(Color(0xFFAB47BC).copy(alpha = 0.9f)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                Icons.Filled.Image,
+                Icons.Outlined.Image,
                 contentDescription = null,
                 tint = Color.White,
                 modifier = Modifier.size(22.dp),
@@ -1001,7 +1021,7 @@ private fun DmGalleryJobRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp)),
+                    .clip(RectangleShape),
                 color = accent,
                 trackColor = DmProgressTrack,
             )
@@ -1043,7 +1063,7 @@ private fun DmGalleryJobRow(
             job.phase == GalleryJobProgress.Phase.FAILED
         ) {
             IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Filled.Close, contentDescription = "Dismiss", tint = DmMuted)
+                Icon(Icons.Outlined.Close, contentDescription = "Dismiss", tint = DmMuted)
             }
         }
     }
@@ -1113,7 +1133,7 @@ private fun DmDownloadRow(
     ) {
         if (selectionMode) {
             Icon(
-                imageVector = if (selected) Icons.Filled.CheckBox else Icons.Filled.CheckBoxOutlineBlank,
+                imageVector = if (selected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
                 contentDescription = null,
                 tint = if (selected) DmTabActive else DmMuted,
                 modifier = Modifier
@@ -1125,14 +1145,14 @@ private fun DmDownloadRow(
         Box(
             modifier = Modifier
                 .size(40.dp)
-                .clip(CircleShape)
+                .clip(RectangleShape)
                 .background(Color.White.copy(alpha = 0.92f)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = categoryIcon(item),
                 contentDescription = null,
-                tint = Color(0xFF202124),
+                tint = Color.Black,
                 modifier = Modifier.size(22.dp),
             )
         }
@@ -1151,7 +1171,7 @@ private fun DmDownloadRow(
                 if (item.extracted) {
                     Spacer(Modifier.width(4.dp))
                     Icon(
-                        imageVector = Icons.Filled.Unarchive,
+                        imageVector = Icons.Outlined.Unarchive,
                         contentDescription = "Extracted",
                         tint = DmAccent,
                         modifier = Modifier.size(14.dp),
@@ -1174,7 +1194,7 @@ private fun DmDownloadRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp)),
+                        .clip(RectangleShape),
                     color = DmProgress,
                     trackColor = DmProgressTrack,
                 )
@@ -1212,7 +1232,7 @@ private fun DmDownloadRow(
                     Box(
                         modifier = Modifier
                             .size(32.dp)
-                            .border(1.2.dp, DmMuted, CircleShape),
+                            .border(1.2.dp, DmMuted, RectangleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Filled.Pause, "Pause", tint = DmText, modifier = Modifier.size(18.dp))
@@ -1227,7 +1247,7 @@ private fun DmDownloadRow(
                     Box(
                         modifier = Modifier
                             .size(32.dp)
-                            .border(1.2.dp, DmMuted, CircleShape),
+                            .border(1.2.dp, DmMuted, RectangleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Filled.PlayArrow, "Resume", tint = DmText, modifier = Modifier.size(18.dp))
@@ -1237,12 +1257,12 @@ private fun DmDownloadRow(
             else -> {
                 Box {
                     IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(40.dp)) {
-                        Icon(Icons.Filled.MoreVert, "More", tint = DmMuted)
+                        Icon(Icons.Outlined.MoreVert, "More", tint = DmMuted)
                     }
                     DropdownMenu(
                         expanded = menuOpen,
                         onDismissRequest = { menuOpen = false },
-                        modifier = Modifier.background(Color(0xFF2C2C2C)),
+                        modifier = Modifier.background(SurfaceCard),
                     ) {
                         if (finished) {
                             DropdownMenuItem(
@@ -1317,8 +1337,8 @@ private fun PropertiesDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF2C2C2C))
+                .clip(RectangleShape)
+                .background(SurfaceCard)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Row(
@@ -1332,7 +1352,7 @@ private fun PropertiesDialog(
                     fontSize = 18.sp,
                     modifier = Modifier.weight(1f),
                 )
-                Icon(Icons.Filled.CloudDownload, null, tint = DmMuted, modifier = Modifier.size(22.dp))
+                Icon(Icons.Outlined.CloudDownload, null, tint = DmMuted, modifier = Modifier.size(22.dp))
             }
             Spacer(Modifier.height(12.dp))
             Column(
@@ -1462,7 +1482,7 @@ private fun SelectionHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = onClose) {
-            Icon(Icons.Filled.Close, "Cancel", tint = DmText)
+            Icon(Icons.Outlined.Close, "Cancel", tint = DmText)
         }
         Text(
             text = "$count selected",
@@ -1475,17 +1495,17 @@ private fun SelectionHeader(
             Text(if (allSelected) "Clear all" else "Select all", color = DmAccent)
         }
         IconButton(onClick = onDelete) {
-            Icon(Icons.Filled.Delete, "Delete", tint = DmError)
+            Icon(Icons.Outlined.Delete, "Delete", tint = DmError)
         }
     }
 }
 
 private fun categoryIcon(item: DownloadItem): ImageVector = when (item.category) {
-    DownloadCategory.VIDEO -> Icons.Filled.Movie
-    DownloadCategory.IMAGE -> Icons.Filled.Image
-    DownloadCategory.ARCHIVE -> Icons.Filled.FolderZip
-    DownloadCategory.AUDIO -> Icons.Filled.AudioFile
-    DownloadCategory.OTHER -> Icons.Filled.Description
+    DownloadCategory.VIDEO -> Icons.Outlined.Movie
+    DownloadCategory.IMAGE -> Icons.Outlined.Image
+    DownloadCategory.ARCHIVE -> Icons.Outlined.FolderZip
+    DownloadCategory.AUDIO -> Icons.Outlined.AudioFile
+    DownloadCategory.OTHER -> Icons.Outlined.Description
 }
 
 private fun rightMeta(item: DownloadItem): String {

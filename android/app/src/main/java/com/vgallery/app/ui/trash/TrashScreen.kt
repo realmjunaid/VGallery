@@ -1,5 +1,6 @@
 package com.vgallery.app.ui.trash
 
+import androidx.compose.ui.graphics.RectangleShape
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -19,23 +20,21 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import com.vgallery.app.ui.theme.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import com.vgallery.app.ui.theme.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -78,7 +77,7 @@ private fun TrashTile(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RectangleShape)
             .background(SurfaceVariant)
             .clickable(onClick = onClick)
     ) {
@@ -112,11 +111,11 @@ private fun TrashTile(
                 onClick = onRestore,
                 modifier = Modifier
                     .size(32.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.55f))
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Delete,
+                    imageVector = Icons.Outlined.Delete,
                     contentDescription = "Restore",
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
@@ -126,11 +125,11 @@ private fun TrashTile(
                 onClick = onDeleteForever,
                 modifier = Modifier
                     .size(32.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.55f))
             ) {
                 Icon(
-                    imageVector = Icons.Filled.DeleteForever,
+                    imageVector = Icons.Outlined.DeleteForever,
                     contentDescription = "Delete forever",
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
@@ -189,7 +188,7 @@ fun TrashScreen(onBack: () -> Unit) {
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = "Back",
                             tint = TextPrimary
                         )
@@ -199,7 +198,7 @@ fun TrashScreen(onBack: () -> Unit) {
                     if (trashed.isNotEmpty()) {
                         IconButton(onClick = { confirmEmpty = true }) {
                             Icon(
-                                imageVector = Icons.Filled.DeleteForever,
+                                imageVector = Icons.Outlined.DeleteForever,
                                 contentDescription = "Empty trash",
                                 tint = TextPrimary
                             )
@@ -224,7 +223,7 @@ fun TrashScreen(onBack: () -> Unit) {
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = Icons.Filled.Delete,
+                            imageVector = Icons.Outlined.Delete,
                             contentDescription = null,
                             tint = TextDisabled,
                             modifier = Modifier.size(64.dp)
@@ -307,14 +306,14 @@ fun TrashScreen(onBack: () -> Unit) {
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
                         ) {
-                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
                             Text("Restore", modifier = Modifier.padding(start = 6.dp))
                         }
                         Button(
                             onClick = { confirmSingleDelete = item },
                             colors = ButtonDefaults.buttonColors(containerColor = ErrorRed.copy(alpha = 0.7f))
                         ) {
-                            Icon(Icons.Filled.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Outlined.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
                             Text("Delete forever", modifier = Modifier.padding(start = 6.dp))
                         }
                     }

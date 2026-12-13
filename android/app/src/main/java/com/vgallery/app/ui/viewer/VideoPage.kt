@@ -1,5 +1,8 @@
 package com.vgallery.app.ui.viewer
 
+import androidx.compose.material.icons.outlined.*
+import com.vgallery.app.ui.theme.IconButton
+import androidx.compose.ui.graphics.RectangleShape
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
@@ -9,8 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -287,7 +288,7 @@ fun VideoPage(
             Box(
                 modifier = Modifier
                     .size(72.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.4f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -317,7 +318,7 @@ fun VideoPage(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(
-                    imageVector = Icons.Filled.FastRewind,
+                    imageVector = Icons.Outlined.FastRewind,
                     contentDescription = null,
                     tint = Color.White,
                     modifier = Modifier.size(36.dp)
@@ -343,7 +344,7 @@ fun VideoPage(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(
-                    imageVector = Icons.Filled.FastForward,
+                    imageVector = Icons.Outlined.FastForward,
                     contentDescription = null,
                     tint = Color.White,
                     modifier = Modifier.size(36.dp)
@@ -460,11 +461,11 @@ fun VideoPage(
                 onClick = { manualZoomOverride = !shouldZoom },
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
                 Icon(
-                    imageVector = if (shouldZoom) Icons.Filled.FitScreen else Icons.Filled.Fullscreen,
+                    imageVector = if (shouldZoom) Icons.Outlined.FitScreen else Icons.Outlined.Fullscreen,
                     contentDescription = if (shouldZoom) "Fit to Screen" else "Fill Screen",
                     tint = Color.White,
                     modifier = Modifier.size(20.dp)
@@ -486,11 +487,11 @@ fun VideoPage(
                 onClick = onMuteToggle,
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(CircleShape)
+                    .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
                 Icon(
-                    imageVector = if (isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                    imageVector = if (isMuted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
                     contentDescription = if (isMuted) "Unmute" else "Mute",
                     tint = Color.White,
                     modifier = Modifier.size(20.dp)
