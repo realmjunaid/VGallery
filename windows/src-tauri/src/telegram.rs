@@ -5,18 +5,24 @@
 //! file metadata, so Windows and Android signed into the same Telegram account
 //! see exactly the same library.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use grammers_client::{
     client::{LoginToken, PasswordToken, SignInError},
-    message::InputMessage,
+    media::{Media, Uploaded},
+    message::{InputMessage, Message},
     session::{
         storages::SqliteSession,
         types::{PeerAuth, PeerId, PeerRef},
+        updates::UpdatesLike,
+        Session as _,
     },
-    Client, SenderPool,
+    Client, InvocationError, SenderPool,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,7 +33,16 @@ const CHANNEL_ABOUT: &str = "VGallery TeleDrive storage. Do not delete messages 
 const CHANNEL_MARK: &str = "#vgallery-teledrive-v1";
 const INDEX_FILE_NAME: &str = "vgallery-indice.json";
 const INDEX_CAPTION: &str = "#vgallery-teledrive-v1 index";
-const INDEX_SCAN_LIMIT: usize = 200;
+/// History fallback when the pinned index message is not available.
+const INDEX_SCAN_LIMIT: usize = 1000;
+/// Messages above the pinned index searched for a newer, unpinned copy.
+const INDEX_RECENT_SCAN: usize = 50;
+/// Attempts for one Telegram call before the error is reported.
+const RETRY_ATTEMPTS: usize = 4;
+/// A FLOOD_WAIT longer than this is not worth waiting out inside the app.
+const FLOOD_WAIT_CAP_SECS: u64 = 60;
+/// Leftover upload part files older than this are removed on the next upload.
+const UPLOAD_PART_TTL_SECS: u64 = 60 * 60;
 const STREAM_CHUNK: i32 = 1024 * 1024;
 const STREAM_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_THUMB_DIR: &str = "teldrive-thumbs";
@@ -55,6 +70,7 @@ struct StoredConfig {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TgStatus {
     pub api_id: String,
     pub api_hash_set: bool,
@@ -79,18 +95,66 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(telegram_dir(app)?.join("telegram.json"))
 }
 
+/// Atomically replaces `to` with `from` (Windows rename refuses to overwrite).
+fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(from_w.as_ptr()),
+                PCWSTR(to_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to).map_err(|e| e.to_string())
+    }
+}
+
+/// Writes via a temp file and keeps the previous contents as `.bak`, so a
+/// crash mid-write can never leave a truncated index or config behind.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    // Unique temp so two writers never share one file.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    if path.exists() {
+        let bak = path.with_extension("bak");
+        let _ = std::fs::copy(path, &bak);
+    }
+    replace_file(&tmp, path)
+}
+
+/// Reads the config, falling back to the `.bak` copy if the main file is
+/// caught mid-write or corrupted.
 fn load_config(app: &AppHandle) -> StoredConfig {
-    config_path(app)
-        .ok()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let Ok(path) = config_path(app) else {
+        return StoredConfig::default();
+    };
+    for candidate in [path.clone(), path.with_extension("bak")] {
+        if let Ok(text) = std::fs::read_to_string(&candidate) {
+            if let Ok(config) = serde_json::from_str(&text) {
+                return config;
+            }
+        }
+    }
+    StoredConfig::default()
 }
 
 fn save_config(app: &AppHandle, config: &StoredConfig) -> Result<(), String> {
     let path = config_path(app)?;
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    write_atomic(&path, &text)
 }
 
 // ---------------------------------------------------------------------------
@@ -156,14 +220,26 @@ fn unprotect_secret(encoded: &str) -> Result<String, String> {
 // Live client state
 // ---------------------------------------------------------------------------
 
+/// The in-flight QR login token, kept so polls do not rebuild it.
+#[derive(Default)]
+struct QrLogin {
+    token: Vec<u8>,
+    expires: i64,
+}
+
 #[derive(Default)]
 struct TgInner {
     client: Option<Client>,
+    /// Same session the client uses; kept to change the home DC after a QR migration.
+    session: Option<Arc<SqliteSession>>,
     api_id: i32,
     api_hash: String,
     login_token: Option<LoginToken>,
     password_token: Option<PasswordToken>,
     peer: Option<PeerRef>,
+    qr: Option<QrLogin>,
+    /// Set when Telegram sends `updateLoginToken` (the QR code was scanned).
+    login_seen: Option<Arc<AtomicBool>>,
 }
 
 /// Telegram connection shared by every TeleDrive command.
@@ -175,6 +251,19 @@ pub struct TelegramState {
 fn valid_api_hash(hash: &str) -> bool {
     let hash = hash.trim();
     hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// True when an update batch carries `updateLoginToken`: the QR code was
+/// scanned and the next export will complete (or ask for the 2FA password).
+fn updates_contain_login_token(updates: &grammers_client::tl::enums::Updates) -> bool {
+    use grammers_client::tl::enums::{Update, Updates};
+    let contains = |list: &[Update]| list.iter().any(|item| matches!(item, Update::LoginToken));
+    match updates {
+        Updates::UpdateShort(short) => matches!(short.update, Update::LoginToken),
+        Updates::Updates(list) => contains(&list.updates),
+        Updates::Combined(list) => contains(&list.updates),
+        _ => false,
+    }
 }
 
 async fn connect(app: &AppHandle, state: &TelegramState) -> Result<Client, String> {
@@ -193,16 +282,37 @@ async fn connect(app: &AppHandle, state: &TelegramState) -> Result<Client, Strin
         .map_err(|_| "The saved Telegram api_hash could not be read. Enter it again.".to_string())?;
 
     let session_path = telegram_dir(app)?.join("session.sqlite");
-    let session = SqliteSession::open(&session_path)
-        .await
-        .map_err(|e| format!("Could not open the Telegram session: {e}"))?;
-    let pool = SenderPool::new(Arc::new(session), api_id);
+    let session = Arc::new(
+        SqliteSession::open(&session_path)
+            .await
+            .map_err(|e| format!("Could not open the Telegram session: {e}"))?,
+    );
+    let pool = SenderPool::new(session.clone(), api_id);
     let client = Client::new(pool.handle);
+
+    // Nothing else consumes the update stream, and the QR login watches it for
+    // `updateLoginToken`, so keep draining it (otherwise the bounded channel fills).
+    let login_seen = Arc::new(AtomicBool::new(false));
+    {
+        let mut updates = pool.updates;
+        let flag = login_seen.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(update) = updates.recv().await {
+                if let UpdatesLike::Updates(updates) = &update {
+                    if updates_contain_login_token(updates) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+    }
     tauri::async_runtime::spawn(pool.runner.run());
 
     inner.client = Some(client.clone());
+    inner.session = Some(session);
     inner.api_id = api_id;
     inner.api_hash = api_hash;
+    inner.login_seen = Some(login_seen);
     Ok(client)
 }
 
@@ -224,6 +334,111 @@ async fn authorized_client(app: &AppHandle) -> Result<Client, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Retries (Telegram answers FLOOD_WAIT, drops connections, expires file refs)
+// ---------------------------------------------------------------------------
+
+/// Seconds Telegram asked us to wait, when the error is a FLOOD_WAIT.
+fn flood_wait_secs(error: &InvocationError) -> Option<u32> {
+    match error {
+        InvocationError::Rpc(rpc) if rpc.name == "FLOOD_WAIT" => Some(rpc.value.unwrap_or(1)),
+        _ => None,
+    }
+}
+
+/// Errors worth retrying: server-side failures, floods and broken connections.
+fn is_retryable(error: &InvocationError) -> bool {
+    match error {
+        InvocationError::Rpc(rpc) => {
+            rpc.code >= 500
+                || rpc.name == "FLOOD_WAIT"
+                || matches!(
+                    rpc.name.as_str(),
+                    "RPC_CALL_FAIL" | "INTERDC_CALL_ERROR" | "RPC_MCGET_FAIL" | "NO_WORKERS_LEFT"
+                )
+        }
+        InvocationError::Io(_) | InvocationError::Transport(_) | InvocationError::Deserialize(_) => true,
+        _ => false,
+    }
+}
+
+/// The media's file reference went stale; re-fetching the message renews it.
+fn is_file_reference_error(error: &InvocationError) -> bool {
+    error.is("FILE_REFERENCE_*")
+}
+
+/// Sleeps before the next attempt; `false` means the error is final.
+async fn backoff(error: &InvocationError, attempt: usize) -> bool {
+    if attempt >= RETRY_ATTEMPTS {
+        return false;
+    }
+    let delay = if let Some(secs) = flood_wait_secs(error) {
+        Duration::from_secs(u64::from(secs).min(FLOOD_WAIT_CAP_SECS))
+    } else if is_retryable(error) || is_file_reference_error(error) {
+        Duration::from_millis(500 * attempt as u64)
+    } else {
+        return false;
+    };
+    tokio::time::sleep(delay).await;
+    true
+}
+
+/// Runs a raw TL request, retrying transient failures.
+async fn invoke_retry<R: grammers_client::tl::RemoteCall>(
+    client: &Client,
+    request: &R,
+) -> Result<R::Return, String> {
+    let mut attempt = 0;
+    loop {
+        match client.invoke(request).await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                attempt += 1;
+                if !backoff(&error, attempt).await {
+                    return Err(error.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Sends a message, retrying transient failures.
+async fn send_message_retry(
+    client: &Client,
+    peer: PeerRef,
+    message: InputMessage,
+) -> Result<Message, String> {
+    let mut attempt = 0;
+    loop {
+        match client.send_message(peer.clone(), message.clone()).await {
+            Ok(sent) => return Ok(sent),
+            Err(error) => {
+                attempt += 1;
+                if !backoff(&error, attempt).await {
+                    return Err(error.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Uploads a file, retrying transient failures (io errors hide the reason).
+async fn upload_file_retry(client: &Client, path: &Path) -> Result<Uploaded, String> {
+    let mut attempt = 0;
+    loop {
+        match client.upload_file(path).await {
+            Ok(uploaded) => return Ok(uploaded),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= RETRY_ATTEMPTS {
+                    return Err(format!("Upload failed: {error}"));
+                }
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Commands: config + login
 // ---------------------------------------------------------------------------
 
@@ -239,7 +454,11 @@ pub async fn tg_config_save(app: AppHandle, api_id: String, api_hash: String) ->
     }
     let mut config = load_config(&app);
     config.api_id = api_id;
-    config.api_hash = protect_secret(&api_hash)?;
+    let sealed = protect_secret(&api_hash)?;
+    if unprotect_secret(&sealed).ok().as_deref() != Some(api_hash.as_str()) {
+        return Err("Windows could not protect the api_hash. Try again.".to_string());
+    }
+    config.api_hash = sealed;
     // A different key means the old session belongs to another app id.
     let state = app.state::<TelegramState>();
     {
@@ -249,6 +468,7 @@ pub async fn tg_config_save(app: AppHandle, api_id: String, api_hash: String) ->
                 client.disconnect();
             }
             inner.peer = None;
+            inner.qr = None;
         }
         inner.api_hash = api_hash;
     }
@@ -321,7 +541,10 @@ pub async fn tg_login_code(app: AppHandle, code: String) -> Result<TgLoginStep, 
             .ok_or_else(|| "Request a login code first.".to_string())?
     };
     match client.sign_in(&token, code.trim()).await {
-        Ok(_) => Ok(TgLoginStep { step: "done".into(), hint: None }),
+        Ok(_) => {
+            state.inner.lock().await.qr = None;
+            Ok(TgLoginStep { step: "done".into(), hint: None })
+        }
         Err(SignInError::PasswordRequired(token)) => {
             let hint = token.hint().map(|hint| hint.to_string());
             let mut inner = state.inner.lock().await;
@@ -351,7 +574,10 @@ pub async fn tg_login_password(app: AppHandle, password: String) -> Result<TgLog
     // InvalidPassword hands the token back so the user can try again.
     let token = token.ok_or_else(|| "Enter the login code first.".to_string())?;
     match client.check_password(token, password.trim()).await {
-        Ok(_) => Ok(TgLoginStep { step: "done".into(), hint: None }),
+        Ok(_) => {
+            state.inner.lock().await.qr = None;
+            Ok(TgLoginStep { step: "done".into(), hint: None })
+        }
         Err(SignInError::InvalidPassword(token)) => {
             let mut inner = state.inner.lock().await;
             inner.password_token = Some(token);
@@ -372,12 +598,156 @@ pub async fn tg_logout(app: AppHandle) -> Result<(), String> {
     let state = app.state::<TelegramState>();
     let mut inner = state.inner.lock().await;
     inner.peer = None;
+    inner.qr = None;
     let mut config = load_config(&app);
     config.channel_id = None;
     config.channel_hash = None;
     config.channel_title = None;
     save_config(&app, &config)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// QR-code login (alternative to the phone + code flow)
+// ---------------------------------------------------------------------------
+
+/// What the sign-in card needs to draw the QR code and decide what comes next.
+#[derive(Clone, Serialize)]
+pub struct TgQrStep {
+    /// `tg://login?token=...`, encoded as the QR image.
+    pub url: String,
+    /// Unix time (seconds) when Telegram rotates the token.
+    pub expires: i64,
+    /// `pending` | `scanned` | `password` | `done`.
+    pub state: String,
+}
+
+fn qr_step(state: &str) -> TgQrStep {
+    TgQrStep { url: String::new(), expires: 0, state: state.to_string() }
+}
+
+/// Telegram expects the token as unpadded base64url.
+fn qr_url(token: &[u8]) -> String {
+    format!(
+        "tg://login?token={}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token)
+    )
+}
+
+/// One poll of the QR login: exports the token, follows DC migrations and
+/// reports whether the code is still waiting, scanned, needs 2FA or is done.
+async fn qr_poll_once(
+    client: &Client,
+    state: &TelegramState,
+    api_id: i32,
+    api_hash: &str,
+) -> Result<TgQrStep, String> {
+    // A token from a previous export only needs importing on its DC.
+    let mut import: Option<(i32, Vec<u8>)> = None;
+    for _ in 0..4 {
+        let result = if let Some((dc_id, token)) = import.take() {
+            client
+                .invoke_in_dc(dc_id, &grammers_client::tl::functions::auth::ImportLoginToken { token })
+                .await
+        } else {
+            client
+                .invoke(&grammers_client::tl::functions::auth::ExportLoginToken {
+                    api_id,
+                    api_hash: api_hash.to_string(),
+                    except_ids: Vec::new(),
+                })
+                .await
+        };
+        match result {
+            Ok(grammers_client::tl::enums::auth::LoginToken::Success(_)) => {
+                let mut inner = state.inner.lock().await;
+                inner.qr = None;
+                return Ok(qr_step("done"));
+            }
+            Ok(grammers_client::tl::enums::auth::LoginToken::MigrateTo(migrate)) => {
+                // The account lives on another DC: import there and keep polling there.
+                let session = { state.inner.lock().await.session.clone() };
+                if let Some(session) = session {
+                    session
+                        .set_home_dc_id(migrate.dc_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                import = Some((migrate.dc_id, migrate.token));
+            }
+            Ok(grammers_client::tl::enums::auth::LoginToken::Token(token)) => {
+                let scanned = {
+                    let mut inner = state.inner.lock().await;
+                    if let Some(qr) = inner.qr.as_mut() {
+                        qr.token = token.token.clone();
+                        qr.expires = i64::from(token.expires);
+                    }
+                    inner
+                        .login_seen
+                        .as_ref()
+                        .map(|flag| flag.swap(false, Ordering::Relaxed))
+                        .unwrap_or(false)
+                };
+                return Ok(TgQrStep {
+                    url: qr_url(&token.token),
+                    expires: i64::from(token.expires),
+                    state: if scanned { "scanned".into() } else { "pending".into() },
+                });
+            }
+            Err(error) if error.is("SESSION_PASSWORD_NEEDED") => {
+                // 2FA: same password flow as the phone login.
+                let password: grammers_client::tl::types::account::Password = client
+                    .invoke(&grammers_client::tl::functions::account::GetPassword {})
+                    .await
+                    .map_err(|e| format!("Could not read the two-step settings: {e}"))?
+                    .into();
+                state.inner.lock().await.password_token = Some(PasswordToken::new(password));
+                return Ok(qr_step("password"));
+            }
+            Err(error) => return Err(format!("QR sign in failed: {error}")),
+        }
+    }
+    Err("QR sign in did not settle. Try again.".to_string())
+}
+
+async fn qr_begin(app: &AppHandle) -> Result<TgQrStep, String> {
+    let client = client_state(app).await?;
+    if client.is_authorized().await.map_err(|e| e.to_string())? {
+        return Ok(qr_step("done"));
+    }
+    let state = app.state::<TelegramState>();
+    let (api_id, api_hash) = {
+        let mut inner = state.inner.lock().await;
+        inner.qr = Some(QrLogin::default());
+        inner.password_token = None;
+        if let Some(flag) = &inner.login_seen {
+            flag.store(false, Ordering::Relaxed);
+        }
+        (inner.api_id, inner.api_hash.clone())
+    };
+    qr_poll_once(&client, &state, api_id, &api_hash).await
+}
+
+#[tauri::command]
+pub async fn tg_qr_start(app: AppHandle) -> Result<TgQrStep, String> {
+    qr_begin(&app).await
+}
+
+#[tauri::command]
+pub async fn tg_qr_poll(app: AppHandle) -> Result<TgQrStep, String> {
+    let client = client_state(&app).await?;
+    if client.is_authorized().await.map_err(|e| e.to_string())? {
+        return Ok(qr_step("done"));
+    }
+    let state = app.state::<TelegramState>();
+    let (api_id, api_hash, started) = {
+        let inner = state.inner.lock().await;
+        (inner.api_id, inner.api_hash.clone(), inner.qr.is_some())
+    };
+    if !started {
+        return Err("Start the QR login first.".to_string());
+    }
+    qr_poll_once(&client, &state, api_id, &api_hash).await
 }
 
 // ---------------------------------------------------------------------------
@@ -698,7 +1068,7 @@ fn read_local_index(app: &AppHandle) -> DriveIndex {
 fn write_local_index(app: &AppHandle, index: &DriveIndex) -> Result<(), String> {
     let path = index_cache_path(app)?;
     let text = serde_json::to_string(index).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    write_atomic(&path, &text)
 }
 
 fn merge_by<T, K, F>(local: &mut Vec<T>, remote: Vec<T>, key: F, modified: impl Fn(&T) -> i64)
@@ -732,16 +1102,77 @@ fn merge_index(mut local: DriveIndex, remote: DriveIndex) -> DriveIndex {
     local
 }
 
-async fn newest_index_message(client: &Client, peer: PeerRef) -> Result<Option<grammers_client::message::Message>, String> {
-    let mut messages = client.iter_messages(peer).limit(INDEX_SCAN_LIMIT);
+/// Thumbnail message ids from `candidates` that no live entry references.
+/// Two entries can share one thumbnail, so it must not be deleted while used.
+fn unreferenced_thumb_ids(index: &DriveIndex, candidates: impl IntoIterator<Item = i32>) -> Vec<i32> {
+    let in_use: HashSet<i32> = index
+        .entries
+        .iter()
+        .filter(|entry| !entry.deleted)
+        .filter_map(|entry| entry.thumb_msg_id)
+        .collect();
+    let mut out: Vec<i32> = candidates.into_iter().filter(|id| !in_use.contains(id)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn is_index_message(message: &Message) -> bool {
+    matches!(message.media(), Some(Media::Document(document)) if document.name() == Some(INDEX_FILE_NAME))
+}
+
+/// The channel's pinned message id, read from the full channel info.
+async fn pinned_message_id(client: &Client, peer: PeerRef) -> Option<i32> {
+    use grammers_client::tl;
+    let full = client
+        .invoke(&tl::functions::channels::GetFullChannel { channel: peer.into() })
+        .await
+        .ok()?;
+    match full {
+        tl::enums::messages::ChatFull::Full(full) => match full.full_chat {
+            tl::enums::ChatFull::ChannelFull(channel) => channel.pinned_msg_id,
+            _ => None,
+        },
+    }
+}
+
+/// First index document among the newest `limit` messages of the channel.
+async fn index_in_history(
+    client: &Client,
+    peer: PeerRef,
+    limit: usize,
+) -> Result<Option<Message>, String> {
+    let mut messages = client.iter_messages(peer).limit(limit);
     while let Some(message) = messages.next().await.map_err(|e| e.to_string())? {
-        if let Some(grammers_client::media::Media::Document(document)) = message.media() {
-            if document.name() == Some(INDEX_FILE_NAME) {
-                return Ok(Some(message));
-            }
+        if is_index_message(&message) {
+            return Ok(Some(message));
         }
     }
     Ok(None)
+}
+
+async fn newest_index_message(client: &Client, peer: PeerRef) -> Result<Option<Message>, String> {
+    // The index message is pinned after every save, so it is found even when
+    // hundreds of media messages were sent after it.
+    if let Some(pinned_id) = pinned_message_id(client, peer.clone()).await {
+        let pinned = client
+            .get_messages_by_id(peer.clone(), &[pinned_id])
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .flatten()
+            .find(is_index_message);
+        if let Some(pinned) = pinned {
+            // A newer, unpinned index may exist if pinning failed once.
+            if let Some(newer) = index_in_history(client, peer, INDEX_RECENT_SCAN).await? {
+                if newer.id() > pinned_id {
+                    return Ok(Some(newer));
+                }
+            }
+            return Ok(Some(pinned));
+        }
+    }
+    index_in_history(client, peer, INDEX_SCAN_LIMIT).await
 }
 
 /// Loads the index: local cache first, then the newest copy in the channel.
@@ -770,13 +1201,28 @@ pub async fn tg_index_get(app: AppHandle) -> Result<DriveIndex, String> {
     Ok(index)
 }
 
-async fn download_media_bytes(client: &Client, media: &grammers_client::media::Media) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let mut iter = client.iter_download(media);
-    while let Some(chunk) = iter.next().await.map_err(|e| e.to_string())? {
-        bytes.extend_from_slice(&chunk);
+async fn download_media_bytes(client: &Client, media: &Media) -> Result<Vec<u8>, String> {
+    let mut attempt = 0;
+    loop {
+        let result = async {
+            let mut bytes = Vec::new();
+            let mut iter = client.iter_download(media);
+            while let Some(chunk) = iter.next().await? {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok::<Vec<u8>, InvocationError>(bytes)
+        }
+        .await;
+        match result {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                attempt += 1;
+                if !backoff(&error, attempt).await {
+                    return Err(error.to_string());
+                }
+            }
+        }
     }
-    Ok(bytes)
 }
 
 /// Writes the index locally and uploads it to the channel.
@@ -885,6 +1331,37 @@ fn emit_progress(app: &AppHandle, phase: &str, name: &str, done: u64, total: u64
 
 const PART_SIZE: u64 = 1900 * 1024 * 1024;
 
+/// Removes a temp file however the operation ends.
+struct TempPath(PathBuf);
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Deletes upload part files left behind by a crash or a failed upload.
+fn clear_stale_upload_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("upload-part-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .map(|age| age.as_secs() > UPLOAD_PART_TTL_SECS)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn upload_one(
     app: &AppHandle,
     client: &Client,
@@ -910,28 +1387,30 @@ async fn upload_one(
     let mut offset = 0u64;
     for index in 0..part_count {
         let part_size = (size - offset).min(PART_SIZE);
-        let temp = telegram_dir(app)?.join(format!(
+        // The guard deletes the part file however this iteration ends.
+        let temp = TempPath(telegram_dir(app)?.join(format!(
             "upload-part-{}-{}-{}.bin",
             std::process::id(),
             now_ms(),
             index
-        ));
+        )));
         {
-            let mut out = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
+            let mut out = std::fs::File::create(&temp.0).map_err(|e| e.to_string())?;
             std::io::copy(&mut (&mut reader).take(part_size), &mut out)
                 .map_err(|e| e.to_string())?;
         }
-        let uploaded = client.upload_file(&temp).await.map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&temp);
+        let uploaded = upload_file_retry(client, &temp.0).await?;
         let caption = if part_count > 1 {
             format!("{label} (part {}/{})", index + 1, part_count)
         } else {
             label.clone()
         };
-        let message = client
-            .send_message(peer.clone(), InputMessage::new().text(caption).document(uploaded))
-            .await
-            .map_err(|e| e.to_string())?;
+        let message = send_message_retry(
+            client,
+            peer.clone(),
+            InputMessage::new().text(caption).document(uploaded),
+        )
+        .await?;
         parts.push(DrivePart { msg_id: message.id(), size: part_size as i64 });
         offset += part_size;
         emit_progress(app, "upload", &name, offset, size);
@@ -944,13 +1423,13 @@ async fn upload_one(
     let mut thumb_msg_id = None;
     if kind == "image" {
         if let Some(thumb_path) = make_thumb(path) {
-            if let Ok(uploaded_thumb) = client.upload_file(&thumb_path).await {
-                if let Ok(thumb_msg) = client
-                    .send_message(
-                        peer,
-                        InputMessage::new().text("#vgallery-thumb").document(uploaded_thumb),
-                    )
-                    .await
+            if let Ok(uploaded_thumb) = upload_file_retry(client, &thumb_path).await {
+                if let Ok(thumb_msg) = send_message_retry(
+                    client,
+                    peer,
+                    InputMessage::new().text("#vgallery-thumb").document(uploaded_thumb),
+                )
+                .await
                 {
                     thumb_msg_id = Some(thumb_msg.id());
                 }
@@ -1019,6 +1498,9 @@ fn join_folder(folder: &str, sub: &str) -> String {
 pub async fn tg_upload(app: AppHandle, paths: Vec<String>, folder: String) -> Result<DriveIndex, String> {
     let client = authorized_client(&app).await?;
     let (peer, _) = ensure_channel(&app).await?;
+    if let Ok(dir) = telegram_dir(&app) {
+        clear_stale_upload_parts(&dir);
+    }
     let mut index = read_local_index(&app);
     if index.version == 0 {
         index.version = 1;
@@ -1064,7 +1546,8 @@ pub async fn tg_upload(app: AppHandle, paths: Vec<String>, folder: String) -> Re
         }
     }
 
-    let mut replaced_messages = Vec::new();
+    let mut replaced_parts = Vec::new();
+    let mut replaced_thumbs = Vec::new();
     for (path, target) in jobs {
         let entry = upload_one(&app, &client, peer.clone(), &path, &target).await?;
         // The newest upload of a name replaces older copies in the same folder.
@@ -1076,10 +1559,10 @@ pub async fn tg_upload(app: AppHandle, paths: Vec<String>, folder: String) -> Re
             old.deleted = true;
             old.modified_at = now_ms();
             for part in old.part_list() {
-                replaced_messages.push(part.msg_id);
+                replaced_parts.push(part.msg_id);
             }
             if let Some(thumb) = old.thumb_msg_id {
-                replaced_messages.push(thumb);
+                replaced_thumbs.push(thumb);
             }
         }
         index.entries.push(entry);
@@ -1087,8 +1570,11 @@ pub async fn tg_upload(app: AppHandle, paths: Vec<String>, folder: String) -> Re
     // Persist the index first: deleting messages before it is saved would
     // leave entries pointing at parts that no longer exist.
     let saved = save_index_remote(&app, &client, peer.clone(), index).await?;
-    if !replaced_messages.is_empty() {
-        let _ = delete_channel_messages(&client, peer, replaced_messages).await;
+    let mut replaced = replaced_parts;
+    // A thumbnail can be shared with an entry that still lives.
+    replaced.extend(unreferenced_thumb_ids(&saved, replaced_thumbs));
+    if !replaced.is_empty() {
+        let _ = delete_channel_messages(&client, peer, replaced).await;
     }
     Ok(saved)
 }
@@ -1121,14 +1607,30 @@ async fn save_index_remote(
     index.rev += 1;
     index.updated_at = now_ms();
     write_local_index(app, &index)?;
-    let temp = telegram_dir(app)?.join(INDEX_FILE_NAME);
-    std::fs::write(&temp, serde_json::to_string(&index).map_err(|e| e.to_string())?)
+    let temp = TempPath(telegram_dir(app)?.join(INDEX_FILE_NAME));
+    std::fs::write(&temp.0, serde_json::to_string(&index).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let uploaded = client.upload_file(&temp).await.map_err(|e| e.to_string())?;
-    let message = client
-        .send_message(peer, InputMessage::new().text(INDEX_CAPTION).document(uploaded))
-        .await
-        .map_err(|e| e.to_string())?;
+    let uploaded = upload_file_retry(client, &temp.0).await?;
+    let message = send_message_retry(
+        client,
+        peer.clone(),
+        InputMessage::new().text(INDEX_CAPTION).document(uploaded),
+    )
+    .await?;
+    // Pin the newest copy: the index stays findable even when hundreds of
+    // media messages arrive after it (a reinstall would otherwise start empty
+    // and the next save would overwrite the real library).
+    let _ = invoke_retry(
+        client,
+        &grammers_client::tl::functions::messages::UpdatePinnedMessage {
+            silent: true,
+            unpin: false,
+            pm_oneside: false,
+            peer: peer.clone().into(),
+            id: message.id(),
+        },
+    )
+    .await;
     config.index_msg_id = Some(message.id());
     save_config(app, &config)?;
     stale.sort_unstable();
@@ -1137,7 +1639,6 @@ async fn save_index_remote(
     if !stale.is_empty() {
         let _ = delete_channel_messages(client, peer, stale).await;
     }
-    let _ = std::fs::remove_file(temp);
     Ok(index)
 }
 
@@ -1178,28 +1679,53 @@ pub async fn tg_download(app: AppHandle, id: String) -> Result<String, String> {
     }
     let temp = path.with_extension(format!("{}.part", now_ms()));
     {
-        use std::io::Write;
+        use std::io::{Seek, SeekFrom, Write};
         let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
         let mut done = 0u64;
         for part in entry.part_list() {
-            let message = client
-                .get_messages_by_id(peer.clone(), &[part.msg_id])
-                .await
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .flatten()
-                .next()
-                .ok_or_else(|| "A part of this file was deleted in Telegram.".to_string())?;
-            let media = message.media().ok_or_else(|| "That message has no file.".to_string())?;
-            let mut iter = client.iter_download(&media);
-            while let Some(chunk) = iter.next().await.map_err(|e| e.to_string())? {
-                file.write_all(&chunk).map_err(|e| e.to_string())?;
-                done += chunk.len() as u64;
-                emit_progress(&app, "download", &entry.name, done, entry.size as u64);
+            let part_start = done;
+            let mut attempt = 0;
+            loop {
+                // A failed attempt leaves partial bytes: rewind to the part start.
+                file.set_len(part_start).map_err(|e| e.to_string())?;
+                file.seek(SeekFrom::Start(part_start)).map_err(|e| e.to_string())?;
+                done = part_start;
+                let result = async {
+                    // Re-fetched on every attempt so a stale file reference is renewed.
+                    let message = client
+                        .get_messages_by_id(peer.clone(), &[part.msg_id])
+                        .await?
+                        .into_iter()
+                        .flatten()
+                        .next()
+                        .ok_or_else(|| {
+                            InvocationError::Dropped("a part of this file was deleted in Telegram")
+                        })?;
+                    let media = message
+                        .media()
+                        .ok_or_else(|| InvocationError::Dropped("that message has no file"))?;
+                    let mut iter = client.iter_download(&media);
+                    while let Some(chunk) = iter.next().await? {
+                        file.write_all(&chunk).map_err(InvocationError::Io)?;
+                        done += chunk.len() as u64;
+                        emit_progress(&app, "download", &entry.name, done, entry.size as u64);
+                    }
+                    Ok::<(), InvocationError>(())
+                }
+                .await;
+                match result {
+                    Ok(()) => break,
+                    Err(error) => {
+                        attempt += 1;
+                        if !backoff(&error, attempt).await {
+                            return Err(error.to_string());
+                        }
+                    }
+                }
             }
         }
     }
-    std::fs::rename(&temp, &path).map_err(|e| e.to_string())?;
+    replace_file(&temp, &path)?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -1241,6 +1767,7 @@ pub async fn tg_delete(app: AppHandle, ids: Vec<String>) -> Result<DriveIndex, S
     let (peer, _) = ensure_channel(&app).await?;
     let mut index = read_local_index(&app);
     let mut messages = Vec::new();
+    let mut thumbs = Vec::new();
     for entry in index.entries.iter_mut().filter(|e| ids.contains(&e.id) && !e.deleted) {
         entry.deleted = true;
         entry.modified_at = now_ms();
@@ -1248,15 +1775,16 @@ pub async fn tg_delete(app: AppHandle, ids: Vec<String>) -> Result<DriveIndex, S
             messages.push(part.msg_id);
         }
         if let Some(thumb) = entry.thumb_msg_id {
-            messages.push(thumb);
+            thumbs.push(thumb);
         }
     }
-    if messages.is_empty() {
+    if messages.is_empty() && thumbs.is_empty() {
         return Ok(index);
     }
     // Save the tombstones before deleting, so a failed save never leaves
     // entries pointing at removed messages.
     let saved = save_index_remote(&app, &client, peer.clone(), index).await?;
+    messages.extend(unreferenced_thumb_ids(&saved, thumbs));
     delete_channel_messages(&client, peer, messages).await?;
     Ok(saved)
 }
@@ -1308,38 +1836,55 @@ async fn stream_message_range(
     start: u64,
     want: u64,
 ) -> Result<Vec<u8>, String> {
-    let message = client
-        .get_messages_by_id(peer, &[msg_id])
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .flatten()
-        .next()
-        .ok_or_else(|| "That message was deleted in Telegram.".to_string())?;
-    let media = message.media().ok_or_else(|| "That message has no file.".to_string())?;
     if want == 0 {
         return Ok(Vec::new());
     }
-
     let chunk = STREAM_CHUNK as u64;
     let skip = start / chunk;
-    let mut offset_in_chunk = (start % chunk) as usize;
-    let mut iter = client
-        .iter_download(&media)
-        .chunk_size(STREAM_CHUNK)
-        .skip_chunks(skip as i32);
-    let mut bytes = Vec::with_capacity(want as usize);
-    while (bytes.len() as u64) < want {
-        let Some(data) = iter.next().await.map_err(|e| e.to_string())? else {
-            break;
-        };
-        let slice = &data[offset_in_chunk.min(data.len())..];
-        let remaining = want - bytes.len() as u64;
-        let take = slice.len().min(remaining as usize);
-        bytes.extend_from_slice(&slice[..take]);
-        offset_in_chunk = 0;
+    let offset_in_chunk = (start % chunk) as usize;
+    let mut attempt = 0;
+    loop {
+        let result = async {
+            // Re-fetched on every attempt: an expired file reference is renewed.
+            let message = client
+                .get_messages_by_id(peer.clone(), &[msg_id])
+                .await?
+                .into_iter()
+                .flatten()
+                .next()
+                .ok_or_else(|| InvocationError::Dropped("that message was deleted in Telegram"))?;
+            let media = message
+                .media()
+                .ok_or_else(|| InvocationError::Dropped("that message has no file"))?;
+            let mut iter = client
+                .iter_download(&media)
+                .chunk_size(STREAM_CHUNK)
+                .skip_chunks(skip as i32);
+            let mut bytes = Vec::with_capacity(want as usize);
+            let mut offset = offset_in_chunk;
+            while (bytes.len() as u64) < want {
+                let Some(data) = iter.next().await? else {
+                    break;
+                };
+                let slice = &data[offset.min(data.len())..];
+                let remaining = want - bytes.len() as u64;
+                let take = slice.len().min(remaining as usize);
+                bytes.extend_from_slice(&slice[..take]);
+                offset = 0;
+            }
+            Ok::<Vec<u8>, InvocationError>(bytes)
+        }
+        .await;
+        match result {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                attempt += 1;
+                if !backoff(&error, attempt).await {
+                    return Err(error.to_string());
+                }
+            }
+        }
     }
-    Ok(bytes)
 }
 
 /// Reads up to `want` bytes at `start` across every part of a file, so a file
@@ -1517,6 +2062,107 @@ mod tests {
         let merged = merge_index(local, remote);
         assert_eq!(merged.entries.len(), 1);
         assert_eq!(merged.entries[0].name, "new.jpg");
+    }
+
+    #[test]
+    fn qr_url_is_unpadded_base64url() {
+        assert_eq!(qr_url(&[0xfb, 0xff]), "tg://login?token=-_8");
+        assert_eq!(qr_url(&[]), "tg://login?token=");
+    }
+
+    #[test]
+    fn login_token_update_is_recognised() {
+        use grammers_client::tl;
+        let scanned = tl::enums::Updates::UpdateShort(tl::types::UpdateShort {
+            update: tl::enums::Update::LoginToken,
+            date: 0,
+        });
+        assert!(updates_contain_login_token(&scanned));
+
+        let other = tl::enums::Updates::UpdateShort(tl::types::UpdateShort {
+            update: tl::enums::Update::DialogFilters,
+            date: 0,
+        });
+        assert!(!updates_contain_login_token(&other));
+
+        let combined = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![tl::enums::Update::DialogFilters, tl::enums::Update::LoginToken],
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 0,
+            seq: 0,
+        });
+        assert!(updates_contain_login_token(&combined));
+    }
+
+    #[test]
+    fn flood_wait_is_read_from_the_rpc_error() {
+        use grammers_client::sender::RpcError;
+        let flood = InvocationError::Rpc(RpcError {
+            code: 420,
+            name: "FLOOD_WAIT".into(),
+            value: Some(7),
+            caused_by: None,
+        });
+        assert_eq!(flood_wait_secs(&flood), Some(7));
+        assert!(is_retryable(&flood));
+
+        let server = InvocationError::Rpc(RpcError {
+            code: 500,
+            name: "INTERNAL".into(),
+            value: None,
+            caused_by: None,
+        });
+        assert_eq!(flood_wait_secs(&server), None);
+        assert!(is_retryable(&server));
+
+        let invalid = InvocationError::Rpc(RpcError {
+            code: 400,
+            name: "CHAT_INVALID".into(),
+            value: None,
+            caused_by: None,
+        });
+        assert!(!is_retryable(&invalid));
+    }
+
+    #[test]
+    fn expired_file_reference_is_recognised() {
+        use grammers_client::sender::RpcError;
+        let error = InvocationError::Rpc(RpcError {
+            code: 400,
+            name: "FILE_REFERENCE_EXPIRED".into(),
+            value: None,
+            caused_by: None,
+        });
+        assert!(is_file_reference_error(&error));
+        assert!(!is_file_reference_error(&InvocationError::Dropped("x")));
+    }
+
+    #[test]
+    fn thumbnails_still_in_use_are_kept() {
+        let thumb_entry = |id: &str, thumb: i32, deleted: bool| DriveEntry {
+            id: id.into(),
+            folder: "/".into(),
+            name: format!("{id}.jpg"),
+            mime: "image/jpeg".into(),
+            kind: "image".into(),
+            size: 1,
+            msg_id: 1,
+            parts: Vec::new(),
+            thumb_msg_id: Some(thumb),
+            width: 0,
+            height: 0,
+            created_at: 0,
+            modified_at: 0,
+            deleted,
+        };
+        let index = DriveIndex {
+            version: 1,
+            entries: vec![thumb_entry("live", 5, false), thumb_entry("gone", 6, true)],
+            ..Default::default()
+        };
+        // 5 is still used by a live entry; 6 is only used by a tombstone.
+        assert_eq!(unreferenced_thumb_ids(&index, vec![5, 6, 6, 7]), vec![6, 7]);
     }
 }
 

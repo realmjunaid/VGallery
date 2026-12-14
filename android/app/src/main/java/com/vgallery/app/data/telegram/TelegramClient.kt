@@ -59,7 +59,12 @@ class TelegramClient @Inject constructor(
         data object WaitPhoneNumber : AuthState
         data class WaitCode(val phoneNumber: String?, val hint: String?) : AuthState
         data class WaitPassword(val hint: String?) : AuthState
-        data class WaitOtherDevice(val message: String) : AuthState
+
+        /**
+         * QR login: [link] is Telegram's `tg://login?token=...` (re-sent by TDLib whenever it
+         * expires), shown as a QR to scan from an already signed-in Telegram app.
+         */
+        data class WaitOtherDevice(val link: String) : AuthState
         data object Ready : AuthState
         data object LoggingOut : AuthState
         data object Closed : AuthState
@@ -89,6 +94,10 @@ class TelegramClient @Inject constructor(
     @Volatile
     private var client: Client? = null
 
+    /** Completed when TDLib reports AuthorizationStateClosed (restart waits on it). */
+    @Volatile
+    private var closedSignal: CompletableDeferred<Unit>? = null
+
     private var apiId: Int = 0
     private var apiHash: String = ""
     private var databaseKey: ByteArray = ByteArray(0)
@@ -106,7 +115,14 @@ class TelegramClient @Inject constructor(
 
         apiId = id
         apiHash = hash
-        databaseKey = databaseEncryptionKey()
+        databaseKey = runCatching { databaseEncryptionKey() }.getOrElse { error ->
+            // Never start with a throwaway key: the encrypted database would be unreadable
+            // on the next launch.
+            _authState.value = AuthState.Failed(
+                error.message ?: "This device could not protect the Telegram session key."
+            )
+            return@withLock false
+        }
         parametersRequested = false
         _authState.value = AuthState.Starting
         runCatching { Client.execute(TdApi.SetLogVerbosityLevel(1)) }
@@ -127,20 +143,30 @@ class TelegramClient @Inject constructor(
         true
     }
 
-    /** Closes the current client and starts again (after the api credentials changed). */
+    /**
+     * Closes the current client and starts again (after the api credentials changed). The old
+     * client is awaited until TDLib reports Closed, so the new one never opens the same
+     * database directory while the old one still holds it.
+     */
     suspend fun restart(wipeDatabase: Boolean = false) {
         startMutex.withLock {
-            // Everything the old client still reports is stale from here on.
-            sessionGeneration.incrementAndGet()
             val old = client
-            client = null
-            parametersRequested = false
-            _authState.value = AuthState.Idle
-            _accountName.value = null
-            _connected.value = false
-            pending.values.forEach { it.cancel() }
-            pending.clear()
-            runCatching { old?.send(TdApi.Close(), null, null) }
+            if (old != null) {
+                // Everything the old client still reports is stale from here on.
+                sessionGeneration.incrementAndGet()
+                val closed = CompletableDeferred<Unit>()
+                closedSignal = closed
+                client = null
+                parametersRequested = false
+                _authState.value = AuthState.Idle
+                _accountName.value = null
+                _connected.value = false
+                pending.values.forEach { it.cancel() }
+                pending.clear()
+                runCatching { old.send(TdApi.Close(), null, null) }
+                withTimeoutOrNull(CLOSE_TIMEOUT_MS) { closed.await() }
+                closedSignal = null
+            }
             if (wipeDatabase) {
                 runCatching { File(context.filesDir, TDLIB_DIR).deleteRecursively() }
             }
@@ -197,6 +223,14 @@ class TelegramClient @Inject constructor(
         )
     }
 
+    /**
+     * Asks Telegram for a QR login link. TDLib answers with
+     * [AuthState.WaitOtherDevice] and pushes a fresh link whenever the token expires.
+     */
+    suspend fun requestQrCodeLogin() {
+        send(TdApi.RequestQrCodeAuthentication(longArrayOf()))
+    }
+
     suspend fun submitCode(code: String) {
         send(TdApi.CheckAuthenticationCode(code.trim()))
     }
@@ -205,8 +239,9 @@ class TelegramClient @Inject constructor(
         send(TdApi.CheckAuthenticationPassword(password))
     }
 
+    /** Signs out; a TDLib failure is thrown so the caller can show it. */
     suspend fun logout() {
-        runCatching { send(TdApi.LogOut()) }
+        send(TdApi.LogOut())
         _accountName.value = null
     }
 
@@ -218,12 +253,14 @@ class TelegramClient @Inject constructor(
     /** The storage channel with exactly [title], or null. */
     suspend fun findChannel(title: String): TdApi.Chat? {
         val ids = LinkedHashSet<Long>()
+        // Local search first, then the server's (also on an empty local result, or a
+        // fresh install whose chat list is not built yet would never find the channel).
         runCatching { send(TdApi.SearchChats(title, null, 50)) }
             .getOrNull()?.let { ids.addAll(it.chatIds.toList()) }
-        if (ids.isEmpty()) {
-            runCatching { send(TdApi.SearchChatsOnServer(title, null, 50)) }
-                .getOrNull()?.let { ids.addAll(it.chatIds.toList()) }
-        }
+        runCatching { send(TdApi.SearchChatsOnServer(title, null, 50)) }
+            .getOrNull()?.let { ids.addAll(it.chatIds.toList()) }
+        runCatching { send(TdApi.GetChats(TdApi.ChatListMain(), 200)) }
+            .getOrNull()?.let { ids.addAll(it.chatIds.toList()) }
         for (id in ids) {
             val chat = runCatching { send(TdApi.GetChat(id)) }.getOrNull() ?: continue
             if (chat.title == title && chat.type is TdApi.ChatTypeSupergroup) return chat
@@ -238,17 +275,33 @@ class TelegramClient @Inject constructor(
         send(TdApi.PinChatMessage(chatId, messageId, true, false))
     }
 
+    /** The chat's pinned message, or null (TDLib answers with an empty message when none). */
+    suspend fun pinnedMessage(chatId: Long): TdApi.Message? =
+        runCatching { send(TdApi.GetChatPinnedMessage(chatId)) }
+            .getOrNull()
+            ?.takeIf { it.id != 0L }
+
     suspend fun deleteMessages(chatId: Long, messageIds: LongArray) {
         if (messageIds.isNotEmpty()) send(TdApi.DeleteMessages(chatId, messageIds, true))
     }
 
-    /** The newest `vgallery-indice.json` message: the pinned one, else the last 100 messages. */
+    /**
+     * The newest `vgallery-indice.json` message: the pinned one, else the newest one in the
+     * channel's history. The index is saved often, so it is not always within the first page:
+     * [INDEX_PAGE_SIZE] messages per page are walked back for [INDEX_MAX_PAGES].
+     */
     suspend fun newestIndexMessage(chatId: Long, indexFileName: String): TdApi.Message? {
-        val pinned = runCatching { send(TdApi.GetChatPinnedMessage(chatId)) }.getOrNull()
-        if (pinned != null && pinned.id != 0L && pinned.documentFileName() == indexFileName) return pinned
-        val history = runCatching { send(TdApi.GetChatHistory(chatId, 0, 0, 100, false)) }
-            .getOrNull() ?: return null
-        return history.messages.firstOrNull { it.documentFileName() == indexFileName }
+        pinnedMessage(chatId)?.takeIf { it.documentFileName() == indexFileName }?.let { return it }
+        var fromId = 0L
+        repeat(INDEX_MAX_PAGES) {
+            val history = runCatching { send(TdApi.GetChatHistory(chatId, fromId, 0, INDEX_PAGE_SIZE, false)) }
+                .getOrNull() ?: return null
+            history.messages.firstOrNull { it.documentFileName() == indexFileName }?.let { return it }
+            val oldest = history.messages.lastOrNull()?.id ?: return null
+            if (oldest == fromId || history.messages.size < INDEX_PAGE_SIZE) return null
+            fromId = oldest
+        }
+        return null
     }
 
     /**
@@ -266,30 +319,64 @@ class TelegramClient @Inject constructor(
                 ?: runCatching { send(TdApi.GetFile(file.id)) }.getOrNull()?.also { files[file.id] = it }
             val local = current?.local
             if (local != null) {
+                // Only a completed download is a whole file: a stalled one with some bytes
+                // would hand the caller a truncated document.
                 if (local.isDownloadingCompleted && local.path.isNotEmpty()) return File(local.path)
-                if (!local.isDownloadingActive && local.downloadedSize > 0 && local.path.isNotEmpty()) {
-                    return File(local.path)
+                if (!local.isDownloadingActive && local.downloadedSize < current.expectedSize) {
+                    _lastError.value =
+                        "Telegram stopped downloading ${file.id} at ${local.downloadedSize} of " +
+                            "${current.expectedSize} bytes."
+                    return null
                 }
             }
             delay(200)
         }
+        _lastError.value = "Telegram did not finish downloading file ${file.id} in time."
         return null
     }
 
     /**
-     * Downloads just the [offset, offset + length) stretch of [file] and returns the local path.
-     * TDLib's downloadFile offset/limit is what makes a multi-part file seekable.
+     * The [offset, offset + length) stretch of [file] as bytes, read with TDLib's downloadFile
+     * offset/limit (the same way a multi-part file is seeked): the range is downloaded on
+     * demand, then read back from TDLib's local cache with ReadFilePart.
      */
-    suspend fun downloadRange(file: TdApi.File, offset: Long, length: Long): File? {
+    suspend fun readFileRange(file: TdApi.File, offset: Long, length: Long): ByteArray {
         files[file.id] = file
-        if (length <= 0) return null
+        if (length <= 0) return ByteArray(0)
         val aligned = (offset / RANGE_ALIGNMENT) * RANGE_ALIGNMENT
         val extra = offset - aligned
         val limit = ((extra + length + RANGE_ALIGNMENT - 1) / RANGE_ALIGNMENT) * RANGE_ALIGNMENT
-        runCatching { send(TdApi.DownloadFile(file.id, DOWNLOAD_PRIORITY, aligned, limit, true)) }
-        val current = files[file.id]
-            ?: runCatching { send(TdApi.GetFile(file.id)) }.getOrNull()?.also { files[file.id] = it }
-        return current?.local?.path?.takeIf { it.isNotEmpty() }?.let(::File)
+        // synchronous: TDLib answers only once that range is in its local cache.
+        send(TdApi.DownloadFile(file.id, DOWNLOAD_PRIORITY, aligned, limit, true))
+        awaitRange(file.id, offset, length)
+        val data = send(TdApi.ReadFilePart(file.id, offset, length)).data
+        return if (data.size > length) data.copyOf(length.toInt()) else data
+    }
+
+    /**
+     * Waits until TDLib can serve [offset, offset + length): either the prefix already covers
+     * the range's end (checked with GetFileDownloadedPrefixSize) or the whole file is local.
+     */
+    private suspend fun awaitRange(fileId: Int, offset: Long, length: Long) {
+        val wanted = offset + length
+        val deadline = System.currentTimeMillis() + DOWNLOAD_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val local = files[fileId]?.local
+            if (local != null) {
+                if (local.isDownloadingCompleted && local.path.isNotEmpty()) return
+                // downloadedPrefixSize counts readable bytes from downloadOffset (a ranged
+                // download starts at the aligned offset), so this is the range's availability.
+                val readableEnd = local.downloadOffset + local.downloadedPrefixSize
+                if (local.downloadOffset <= offset && readableEnd >= wanted) return
+            }
+            // Same check through TDLib: prefix size from the given offset, in bytes.
+            val prefix = runCatching {
+                send(TdApi.GetFileDownloadedPrefixSize(fileId, offset)).size
+            }.getOrDefault(0L)
+            if (prefix >= length) return
+            delay(RANGE_POLL_MS)
+        }
+        throw TdException(0, "Telegram did not deliver bytes $offset..${wanted - 1} in time.")
     }
 
     /** Sends a local file as a document and returns the server-confirmed message. */
@@ -358,6 +445,12 @@ class TelegramClient @Inject constructor(
     }
 
     private fun onAuthorizationState(generation: Long, state: TdApi.AuthorizationState) {
+        if (state is TdApi.AuthorizationStateClosed) {
+            // The restart waiting for this client to let go of the database dir hears it
+            // before the generation check below ignores the rest of the stale update.
+            closedSignal?.complete(Unit)
+            closedSignal = null
+        }
         // A closed/restarted client can still deliver a last Closing/Closed: ignore it, or it
         // would tear down the session that replaced it.
         if (generation != sessionGeneration.get()) return
@@ -479,8 +572,15 @@ class TelegramClient @Inject constructor(
             ?.takeIf { it.size >= 32 }
             ?.let { return it }
         val fresh = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        cipher.encrypt(Base64.encodeToString(fresh, Base64.NO_WRAP))
-            ?.let { preferences.updateTelegramDatabaseKeyEncrypted(it) }
+        // A key that cannot be persisted is worse than no session: the next launch would
+        // generate another one and the encrypted TDLib database would be unreadable.
+        val encrypted = cipher.encrypt(Base64.encodeToString(fresh, Base64.NO_WRAP))
+            ?: throw IllegalStateException(
+                "This device could not protect the Telegram session key (Keystore unavailable)."
+            )
+        if (!preferences.updateTelegramDatabaseKeyEncrypted(encrypted)) {
+            throw IllegalStateException("The Telegram session key could not be saved.")
+        }
         return fresh
     }
 
@@ -502,6 +602,10 @@ class TelegramClient @Inject constructor(
         const val DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000L
         const val SEND_TIMEOUT_MS = 15 * 60 * 1000L
         const val RANGE_ALIGNMENT = 4096L
+        const val RANGE_POLL_MS = 100L
+        const val CLOSE_TIMEOUT_MS = 10_000L
+        const val INDEX_PAGE_SIZE = 100
+        const val INDEX_MAX_PAGES = 30
     }
 }
 

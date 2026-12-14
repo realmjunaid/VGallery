@@ -17,6 +17,7 @@ work = "2.10.0"
 webkit = "1.14.0"
 swiperefreshlayout = "1.1.0"
 tdlib = "0.1.6"
+zxing = "3.5.4"
 
 # Testing
 junit = "4.13.2"
@@ -69,6 +70,9 @@ androidx-datastore-preferences = { group = "androidx.datastore", name = "datasto
 
 # Telegram (TeleDrive): prebuilt TDLib AAR with the native libs for every ABI.
 tdlib-core = { group = "io.github.tdlib-android", name = "core", version.ref = "tdlib" }
+
+# QR rendering (the Telegram login link → Bitmap; no Android dependency in `core`).
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
 
 # Splash
 androidx-core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "coreSplashscreen" }

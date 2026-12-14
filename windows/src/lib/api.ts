@@ -359,6 +359,13 @@ export interface TgLoginStep {
   hint: string | null;
 }
 
+/** QR login poll result: the code to show and where the login stands. */
+export interface TgQrStep {
+  url: string;
+  expires: number;
+  state: "pending" | "scanned" | "password" | "done";
+}
+
 export interface DriveEntry {
   id: string;
   folder: string;
@@ -418,6 +425,10 @@ export const telegramLoginCode = (code: string): Promise<TgLoginStep> =>
   invoke<TgLoginStep>("tg_login_code", { code });
 export const telegramLoginPassword = (password: string): Promise<TgLoginStep> =>
   invoke<TgLoginStep>("tg_login_password", { password });
+/** Starts a QR login: returns the `tg://login?token=...` code to show. */
+export const telegramQrStart = (): Promise<TgQrStep> => invoke<TgQrStep>("tg_qr_start");
+/** Polls the QR login (every ~2.5 s): refreshes the token and reports scans. */
+export const telegramQrPoll = (): Promise<TgQrStep> => invoke<TgQrStep>("tg_qr_poll");
 export const telegramLogout = (): Promise<void> => invoke<void>("tg_logout");
 export const telegramChannelEnsure = (): Promise<string> => invoke<string>("tg_channel_ensure");
 

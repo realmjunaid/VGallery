@@ -1440,6 +1440,8 @@ pub fn run() {
             telegram::tg_login_start,
             telegram::tg_login_code,
             telegram::tg_login_password,
+            telegram::tg_qr_start,
+            telegram::tg_qr_poll,
             telegram::tg_logout,
             telegram::tg_channel_ensure,
             telegram::tg_channels_list,

@@ -41,7 +41,7 @@ val missingReleaseSigning: List<String> = buildList {
 }
 
 /** Single place for the version: also names the APK file (vgallery_vX.Y.Z.apk). */
-val APP_VERSION_NAME = "1.3.0"
+val APP_VERSION_NAME = "1.3.1"
 
 android {
     namespace = "com.vgallery.app"
@@ -62,7 +62,7 @@ android {
         targetSdk = 36
         // VGallery starts fresh: new package identity, first version.
         // Bump APP_VERSION_NAME (and code) here; the APK file is named from it below.
-        versionCode = 38
+        versionCode = 39
         versionName = APP_VERSION_NAME
     }
 
@@ -80,6 +80,18 @@ android {
         }
     }
 
+    // TDLib ships libtdjni.so for four ABIs (~20 MB each, the bulk of the APK): arm64-v8a is
+    // every modern phone, armeabi-v7a covers older ones. x86/x86_64 are emulator-only, so each
+    // device now gets just its own native libs instead of all four.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -94,8 +106,19 @@ android {
         buildConfig = true
     }
 
+    // Native libs stay compressed in the APK (the default): they are extracted on install,
+    // so the FileProvider and ExoPlayer keep reading plain files exactly as before.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // Plain JVM tests call into Android's org.json (a stub that throws otherwise); the real
+        // behaviour is covered by testsupport/JvmJson.kt, which shadows it in the test source set.
+        unitTests.isReturnDefaultValues = true
         unitTests.all { test ->
             // Robolectric downloads its android-all jars from the test JVM. Forward the
             // trust store / proxy settings the Gradle JVM was started with (e.g. via
@@ -135,12 +158,18 @@ android {
 }
 
 // APK file name: vgallery_v1.0.2.apk style (from APP_VERSION_NAME above).
-// Release builds get a -release suffix so both variants can coexist.
+// Release builds get a -release suffix so both variants can coexist, and each ABI split keeps
+// its own name: vgallery_v1.3.0-arm64-v8a-release.apk, vgallery_v1.3.0-armeabi-v7a-release.apk.
+// Every split is signed with the same release signingConfig, so each can update in place.
 androidComponents {
     onVariants { variant ->
         variant.outputs.forEach { output ->
             val suffix = if (variant.buildType == "release") "-release" else ""
-            (output as VariantOutputImpl).outputFileName.set("vgallery_v$APP_VERSION_NAME$suffix.apk")
+            val abi = (output as VariantOutputImpl).filters
+                .find { it.filterType.toString() == "ABI" }
+                ?.identifier
+            val abiPart = abi?.let { "-$it" } ?: ""
+            (output as VariantOutputImpl).outputFileName.set("vgallery_v$APP_VERSION_NAME$abiPart$suffix.apk")
         }
     }
 }
@@ -206,6 +235,8 @@ dependencies {
 
     // Telegram / TeleDrive: prebuilt TDLib (Java bindings + native libs, no NDK needed).
     implementation(libs.tdlib.core)
+    // QR code rendering for the Telegram QR login link.
+    implementation(libs.zxing.core)
 
     // Splash
     implementation(libs.androidx.core.splashscreen)

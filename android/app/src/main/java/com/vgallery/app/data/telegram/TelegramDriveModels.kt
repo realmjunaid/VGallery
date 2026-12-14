@@ -70,6 +70,13 @@ data class DriveEntry(
      * Empty for entries written before parts existed: then the entry is one part of [size].
      */
     val parts: List<DrivePart> = emptyList(),
+    /**
+     * Windows also stores the pixel size and any JSON keys this app does not model. Both are
+     * kept verbatim so a merge here never rewrites (and loses) them on the other device.
+     */
+    val width: Int = 0,
+    val height: Int = 0,
+    val extras: Map<String, String> = emptyMap(),
 ) {
     /** The parts to use, treating an older entry with no parts as a single one. */
     fun effectiveParts(): List<DrivePart> {
@@ -96,9 +103,18 @@ data class DriveEntry(
         put("modifiedAt", modifiedAt)
         put("deleted", deleted)
         put("parts", JSONArray(parts.map { it.toJson() }))
+        if (width > 0) put("width", width)
+        if (height > 0) put("height", height)
+        // Written back exactly as read (string, number, object…), so nothing is lost.
+        extras.forEach { (key, value) -> put(key, decodeJsonValue(value)) }
     }
 
     companion object {
+        private val KNOWN_KEYS = setOf(
+            "id", "folder", "name", "mime", "kind", "size", "msgId", "thumbMsgId",
+            "createdAt", "modifiedAt", "deleted", "parts", "width", "height",
+        )
+
         fun fromJson(obj: JSONObject) = DriveEntry(
             id = obj.optString("id"),
             folder = obj.optString("folder"),
@@ -112,9 +128,38 @@ data class DriveEntry(
             modifiedAt = obj.optLong("modifiedAt", 0L),
             deleted = obj.optBoolean("deleted", false),
             parts = obj.optJSONArray("parts").objects { DrivePart.fromJson(it) },
+            width = obj.optInt("width", 0),
+            height = obj.optInt("height", 0),
+            extras = obj.keys().asSequence()
+                .filter { it !in KNOWN_KEYS }
+                .associateWith { encodeJsonValue(obj.get(it)) },
         )
     }
 }
+
+/** A JSON value as text, keeping strings quoted (`"x"`) and everything else as JSON. */
+private fun encodeJsonValue(value: Any?): String = when (value) {
+    null -> "null"
+    is String -> buildString {
+        append('"')
+        for (c in value) {
+            when (c) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (c < ' ') append("\\u%04x".format(c.code)) else append(c)
+            }
+        }
+        append('"')
+    }
+    else -> value.toString()
+}
+
+/** Parses back [encodeJsonValue]'s text (wrapped so any JSON value type is accepted). */
+private fun decodeJsonValue(encoded: String): Any? =
+    JSONObject("{\"v\":$encoded}").get("v")
 
 /** One message of a (possibly split) file: its message id and its byte size. */
 data class DrivePart(val msgId: Long, val size: Long) {
@@ -229,8 +274,9 @@ data class DriveFolder(
 const val TOMBSTONE_TTL_MS: Long = 30L * 24 * 60 * 60 * 1000
 
 /**
- * Keeps the newest version of every entry, tag and folder (Windows' merge), then drops
- * tombstones older than 30 days. `rev`/`updatedAt` advance to the larger of the two.
+ * Keeps the newest version of every entry, tag and folder (Windows' merge: the remote wins
+ * only when it is strictly newer, so a tie keeps the local copy), then drops tombstones older
+ * than 30 days. `rev`/`updatedAt` advance to the larger of the two.
  */
 fun mergeIndex(
     local: DriveIndex,
@@ -248,12 +294,13 @@ fun mergeIndex(
         return merged.values.toList()
     }
 
+    // A tag or folder record is a label/tree node: losing it loses what it groups, so it
+    // outlives the tombstone window while a media entry (which is also deleted in Telegram)
+    // does not need to.
     val entries = mergeBy(local.entries, remote.entries, { it.id }, { it.modifiedAt })
         .filter { !it.deleted || it.modifiedAt >= cutoff }
     val tags = mergeBy(local.tags, remote.tags, { it.id }, { it.modifiedAt })
-        .filter { !it.deleted || it.modifiedAt >= cutoff }
     val folders = mergeBy(local.folders, remote.folders, { it.path }, { it.modifiedAt })
-        .filter { !it.deleted || it.modifiedAt >= cutoff }
     return DriveIndex(
         version = maxOf(local.version, remote.version).coerceAtLeast(1),
         rev = maxOf(local.rev, remote.rev),
@@ -264,14 +311,14 @@ fun mergeIndex(
     )
 }
 
-/** Drops tombstones past their 30-day life (they are only kept to out-vote other devices). */
+/**
+ * Drops media tombstones past their 30-day life (they are only kept to out-vote other
+ * devices). Deleted tags and folders are kept, like in [mergeIndex]: a restored library must
+ * still know every tag and folder.
+ */
 fun DriveIndex.pruneTombstones(nowMs: Long = System.currentTimeMillis()): DriveIndex {
     val cutoff = nowMs - TOMBSTONE_TTL_MS
-    return copy(
-        entries = entries.filter { !it.deleted || it.modifiedAt >= cutoff },
-        tags = tags.filter { !it.deleted || it.modifiedAt >= cutoff },
-        folders = folders.filter { !it.deleted || it.modifiedAt >= cutoff },
-    )
+    return copy(entries = entries.filter { !it.deleted || it.modifiedAt >= cutoff })
 }
 
 // ── Folder paths ─────────────────────────────────────────────────────────────────────────────

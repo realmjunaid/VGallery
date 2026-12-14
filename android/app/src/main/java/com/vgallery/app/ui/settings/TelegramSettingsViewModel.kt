@@ -33,6 +33,7 @@ class TelegramSettingsViewModel @Inject constructor(
     val accountName: StateFlow<String?> = client.accountName
     val channelTitle: StateFlow<String?> = repository.channelTitle
     val cacheSize: StateFlow<Long> = repository.cacheSize
+    val indexWarning: StateFlow<String?> = repository.indexWarning
 
     val apiId: StateFlow<String> = preferences.telegramApiId
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
@@ -88,6 +89,17 @@ class TelegramSettingsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Asks TDLib for a QR login link. Once it answers, [authState] is
+     * [TelegramClient.AuthState.WaitOtherDevice] and the link refreshes by itself.
+     */
+    fun requestQrLogin() {
+        viewModelScope.launch {
+            runCatching { client.requestQrCodeLogin() }
+                .onFailure { _actionError.value = it.message ?: "Could not start QR login." }
+        }
+    }
+
     fun submitCode(code: String) {
         if (code.isBlank()) return
         viewModelScope.launch {
@@ -105,7 +117,10 @@ class TelegramSettingsViewModel @Inject constructor(
     }
 
     fun signOut() {
-        viewModelScope.launch { client.logout() }
+        viewModelScope.launch {
+            runCatching { client.logout() }
+                .onFailure { _actionError.value = it.message ?: "Could not sign out of Telegram." }
+        }
     }
 
     /** Deletes downloaded TeleDrive media and thumbnails; the index and Telegram files stay. */

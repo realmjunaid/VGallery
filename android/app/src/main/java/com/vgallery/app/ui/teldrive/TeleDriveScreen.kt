@@ -5,6 +5,7 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -44,6 +46,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -59,9 +62,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,6 +83,7 @@ import com.vgallery.app.data.telegram.folderParts
 import com.vgallery.app.data.telegram.formatDriveSize
 import com.vgallery.app.data.telegram.parentFolder
 import com.vgallery.app.ui.external.ViewMediaActivity
+import com.vgallery.app.ui.settings.telegramQrBitmap
 import com.vgallery.app.ui.theme.Black
 import com.vgallery.app.ui.theme.Button
 import com.vgallery.app.ui.theme.ErrorRed
@@ -119,6 +126,7 @@ fun TeleDriveScreen(
     val index by viewModel.index.collectAsStateWithLifecycle()
     val progress by viewModel.progress.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
+    val indexWarning by viewModel.indexWarning.collectAsStateWithLifecycle()
     val cacheSize by viewModel.cacheSize.collectAsStateWithLifecycle()
     val cacheGeneration by viewModel.cacheGeneration.collectAsStateWithLifecycle()
 
@@ -155,6 +163,13 @@ fun TeleDriveScreen(
                 }.onFailure {
                     Toast.makeText(context, "Could not open the file", Toast.LENGTH_SHORT).show()
                 }
+                is TeleDriveEvent.StreamVideo ->
+                    context.startActivity(
+                        Intent(context, TeleDriveVideoActivity::class.java).apply {
+                            putExtra(TeleDriveVideoActivity.EXTRA_ENTRY_ID, event.entryId)
+                            putExtra(TeleDriveVideoActivity.EXTRA_MIME, event.mime)
+                        }
+                    )
                 is TeleDriveEvent.Message ->
                     Toast.makeText(context, event.text, Toast.LENGTH_SHORT).show()
             }
@@ -206,6 +221,9 @@ fun TeleDriveScreen(
                     state = auth,
                     onOpenSettings = onOpenSettings,
                     onRetry = viewModel::retry,
+                    onRequestQr = viewModel::requestQrLogin,
+                    onPassword = viewModel::submitPassword,
+                    onPhone = viewModel::sendPhone,
                 )
             } else {
                 AccountBar(
@@ -272,6 +290,9 @@ fun TeleDriveScreen(
             }
             error?.let { message ->
                 ErrorBanner(message = message, onDismiss = viewModel::clearError)
+            }
+            indexWarning?.let { message ->
+                ErrorBanner(message = message, onDismiss = viewModel::clearIndexWarning)
             }
         }
     }
@@ -355,7 +376,15 @@ private fun ConnectCard(
     state: TelegramClient.AuthState,
     onOpenSettings: () -> Unit,
     onRetry: () -> Unit,
+    onRequestQr: () -> Unit,
+    onPassword: (String) -> Unit,
+    onPhone: (String) -> Unit,
 ) {
+    // Phone stays the default way in; QR is opt-in while signing in.
+    var mode by rememberSaveable { mutableStateOf(TeleDriveLoginMode.PHONE) }
+    var qrRequested by rememberSaveable { mutableStateOf(false) }
+    var phone by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
     val title: String
     val body: String
     val canRetry = state is TelegramClient.AuthState.Failed || state is TelegramClient.AuthState.Closed
@@ -371,7 +400,11 @@ private fun ConnectCard(
         }
         is TelegramClient.AuthState.WaitPhoneNumber -> {
             title = "Sign in to Telegram"
-            body = "Enter your phone number in Settings; the code arrives in your Telegram app."
+            body = if (mode == TeleDriveLoginMode.QR) {
+                "Scan the code with Telegram on a phone that is already signed in."
+            } else {
+                "Enter your phone number in Settings; the code arrives in your Telegram app."
+            }
         }
         is TelegramClient.AuthState.WaitCode -> {
             title = "Enter the login code"
@@ -383,8 +416,8 @@ private fun ConnectCard(
             body = state.hint?.let { "Your password hint: $it" } ?: "Enter your Telegram password."
         }
         is TelegramClient.AuthState.WaitOtherDevice -> {
-            title = "Confirm on another device"
-            body = state.message
+            title = "Scan to sign in"
+            body = "The code refreshes by itself until you scan it with Telegram."
         }
         is TelegramClient.AuthState.Ready -> {
             title = "Connected"
@@ -413,6 +446,87 @@ private fun ConnectCard(
         Text(title, color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
         Text(body, color = TextMuted, fontSize = 12.sp, lineHeight = 17.sp)
+
+        val signingIn = state is TelegramClient.AuthState.WaitPhoneNumber ||
+            state is TelegramClient.AuthState.WaitOtherDevice
+        if (signingIn) {
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TeleDriveLoginMode.entries.forEach { option ->
+                    val active = option == mode
+                    Box(
+                        modifier = Modifier
+                            .width(96.dp)
+                            .background(if (active) Violet500 else SurfaceElevated)
+                            .clickable { mode = option }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (option == TeleDriveLoginMode.PHONE) "Phone" else "QR code",
+                            color = if (active) OnAccent else TextSecondary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+        }
+
+        when {
+            state is TelegramClient.AuthState.WaitPhoneNumber && mode == TeleDriveLoginMode.QR -> {
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { qrRequested = true; onRequestQr() }, enabled = !qrRequested) {
+                    Text(if (qrRequested) "Waiting for Telegram…" else "Show QR code")
+                }
+            }
+            state is TelegramClient.AuthState.WaitOtherDevice && mode == TeleDriveLoginMode.QR -> {
+                Spacer(Modifier.height(12.dp))
+                // Keyed on the link: TDLib re-sends it when the token expires.
+                val qr = remember(state.link) { telegramQrBitmap(state.link, sizePx = 512) }
+                if (qr != null) {
+                    Image(
+                        bitmap = qr.asImageBitmap(),
+                        contentDescription = "Telegram login QR code",
+                        modifier = Modifier.size(200.dp),
+                    )
+                }
+            }
+            state is TelegramClient.AuthState.WaitOtherDevice -> {
+                // Switching back to Phone: sending a number moves TDLib to the code step.
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = { Text("Phone number") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { onPhone(phone) }, enabled = phone.isNotBlank()) {
+                    Text("Send code")
+                }
+            }
+            state is TelegramClient.AuthState.WaitPassword -> {
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Two-step password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { onPassword(password); password = "" },
+                    enabled = password.isNotEmpty(),
+                ) {
+                    Text("Confirm")
+                }
+            }
+        }
+
         Spacer(Modifier.height(16.dp))
         Button(onClick = onOpenSettings) { Text("Open Telegram settings") }
         if (canRetry) {
@@ -421,6 +535,9 @@ private fun ConnectCard(
         }
     }
 }
+
+/** How to sign in from the TeleDrive card: phone → code (default) or a scanned QR. */
+private enum class TeleDriveLoginMode { PHONE, QR }
 
 @Composable
 private fun AccountBar(name: String?, channel: String?, onSignOut: () -> Unit) {

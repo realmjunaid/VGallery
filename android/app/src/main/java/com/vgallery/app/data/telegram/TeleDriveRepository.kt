@@ -61,6 +61,7 @@ class TeleDriveRepository @Inject constructor(
     @ApplicationScope private val scope: CoroutineScope,
 ) {
     private val indexMutex = Mutex()
+    private val uploadMutex = Mutex()
     private val indexFile = File(context.filesDir, "telegram/index.json")
     private val uploadDir = File(context.cacheDir, "teldrive-upload")
     private val mediaDir = File(context.cacheDir, "teldrive-media")
@@ -81,6 +82,14 @@ class TeleDriveRepository @Inject constructor(
 
     private val _progress = MutableStateFlow<TeleDriveProgress?>(null)
     val progress: StateFlow<TeleDriveProgress?> = _progress.asStateFlow()
+
+    /** A non-fatal problem worth showing (the index saved but could not be pinned). */
+    private val _indexWarning = MutableStateFlow<String?>(null)
+    val indexWarning: StateFlow<String?> = _indexWarning.asStateFlow()
+
+    fun clearIndexWarning() {
+        _indexWarning.value = null
+    }
 
     private val _cacheSize = MutableStateFlow(0L)
     val cacheSize: StateFlow<Long> = _cacheSize.asStateFlow()
@@ -162,10 +171,14 @@ class TeleDriveRepository @Inject constructor(
         if (message != null && (force || message.id != indexMessageId)) {
             val remote = downloadIndex(message)
             if (remote != null) {
+                // A fresh install only has an empty local index; merging the channel's copy
+                // back in restores every folder, file and tag.
                 val merged = mergeIndex(_index.value, remote)
                 withContext(Dispatchers.IO) { writeLocalIndex(merged) }
                 _index.value = merged
                 indexMessageId = message.id
+                // Older installs uploaded without pinning: pin the copy we found (best effort).
+                if (!message.isPinned) runCatching { client.pinMessage(chat, message.id) }
             }
         }
         _index.value
@@ -179,14 +192,19 @@ class TeleDriveRepository @Inject constructor(
         }
     }.conflate()
 
-    /** Merges the channel's copy, bumps the revision, uploads and pins the index. */
+    /**
+     * Merges the channel's copy, bumps the revision, uploads and pins the index. Pinning is
+     * what makes [loadIndex] find it instantly on a fresh install, so it is retried and also
+     * checked afterwards; the upload itself is what must not be lost.
+     */
     suspend fun saveIndex(index: DriveIndex): DriveIndex = indexMutex.withLock {
         val chat = ensureChannel()
         var next = index
+        // Merge whatever another device uploaded since our last sync, so nobody's change is
+        // clobbered. It runs on every save: a stale indexMessageId (another device saved in
+        // between) must not make us upload an older library.
         val newest = client.newestIndexMessage(chat, INDEX_FILE_NAME)
-        if (newest != null && newest.id != indexMessageId) {
-            downloadIndex(newest)?.let { next = mergeIndex(next, it) }
-        }
+        downloadIndex(newest)?.let { remote -> next = mergeIndex(next, remote) }
         next = next.pruneTombstones().copy(
             version = next.version.coerceAtLeast(1),
             rev = next.rev + 1,
@@ -205,7 +223,7 @@ class TeleDriveRepository @Inject constructor(
         } finally {
             withContext(Dispatchers.IO) { temp.delete() }
         }
-        runCatching { client.pinMessage(chat, message.id) }
+        pinIndex(chat, message.id)
         val previous = indexMessageId
         indexMessageId = message.id
         if (previous != null && previous != message.id) {
@@ -214,7 +232,24 @@ class TeleDriveRepository @Inject constructor(
         next
     }
 
-    private suspend fun downloadIndex(message: TdApi.Message): DriveIndex? {
+    /**
+     * Pins the index message and verifies it (GetChatPinnedMessage), retrying a few times.
+     * An unverified pin is reported in [indexWarning]: the index itself is safe, but a fresh
+     * install would have to scan the whole channel history to find it.
+     */
+    private suspend fun pinIndex(chatId: Long, messageId: Long) {
+        repeat(PIN_ATTEMPTS) { attempt ->
+            val sent = runCatching { client.pinMessage(chatId, messageId) }.isSuccess
+            if (sent && client.pinnedMessage(chatId)?.id == messageId) return
+            if (attempt < PIN_ATTEMPTS - 1) delay(PIN_RETRY_MS)
+        }
+        _indexWarning.value =
+            "The index was saved, but Telegram did not confirm pinning it. " +
+                "A new install may not find the library until it is pinned again."
+    }
+
+    private suspend fun downloadIndex(message: TdApi.Message?): DriveIndex? {
+        if (message == null) return null
         val file = (message.content as? TdApi.MessageDocument)?.document?.document ?: return null
         val local = client.download(file) ?: return null
         return withContext(Dispatchers.IO) { DriveIndex.parse(local.readText()) }
@@ -273,7 +308,11 @@ class TeleDriveRepository @Inject constructor(
 
     private data class UploadJob(val uri: Uri, val name: String, val folder: String)
 
-    private suspend fun uploadJobs(jobs: List<UploadJob>): DriveIndex {
+    /**
+     * Uploads one batch at a time: [_progress] and the index it edits are single values, so two
+     * concurrent batches would overwrite each other's progress and upload order.
+     */
+    private suspend fun uploadJobs(jobs: List<UploadJob>): DriveIndex = uploadMutex.withLock {
         if (jobs.isEmpty()) return _index.value
         val chat = ensureChannel()
         var index = loadIndex()
@@ -345,7 +384,7 @@ class TeleDriveRepository @Inject constructor(
             offset += length
         }
         val (kind, mime) = kindAndMime(name)
-        val thumbId = runCatching { uploadThumbnail(chatId, source, kind) }.getOrNull()
+        val thumb = runCatching { uploadThumbnail(chatId, source, kind) }.getOrNull()
         val now = System.currentTimeMillis()
         return DriveEntry(
             id = "m${parts.first().msgId}",
@@ -355,13 +394,18 @@ class TeleDriveRepository @Inject constructor(
             kind = kind,
             size = total,
             msgId = parts.first().msgId,
-            thumbMsgId = thumbId,
+            thumbMsgId = thumb?.messageId,
             createdAt = now,
             modifiedAt = now,
             deleted = false,
             parts = parts,
+            width = thumb?.width ?: 0,
+            height = thumb?.height ?: 0,
         )
     }
+
+    /** An uploaded thumbnail: its message id and the source image's pixel size. */
+    private data class UploadedThumb(val messageId: Long, val width: Int, val height: Int)
 
     /** The newest upload of a name replaces older copies in the same folder. */
     private fun DriveIndex.withUploaded(entry: DriveEntry): DriveIndex {
@@ -376,7 +420,7 @@ class TeleDriveRepository @Inject constructor(
         return copy(entries = kept + entry, version = version.coerceAtLeast(1), updatedAt = now)
     }
 
-    private suspend fun uploadThumbnail(chatId: Long, source: File, kind: String): Long? =
+    private suspend fun uploadThumbnail(chatId: Long, source: File, kind: String): UploadedThumb? =
         withContext(Dispatchers.IO) {
             val bitmap = when (kind) {
                 "image" -> decodeSampled(source, THUMB_MAX_SIDE)
@@ -390,7 +434,13 @@ class TeleDriveRepository @Inject constructor(
                     bitmap.compress(Bitmap.CompressFormat.JPEG, THUMB_QUALITY, it)
                 }
                 if (!ok) return@withContext null
-                client.sendDocument(chatId, file, "#vgallery-thumb").id
+                // Windows stores width/height per entry; keeping them here too means a merge
+                // from this device never drops them.
+                UploadedThumb(
+                    messageId = client.sendDocument(chatId, file, "#vgallery-thumb").id,
+                    width = bitmap.width,
+                    height = bitmap.height,
+                )
             } finally {
                 bitmap.recycle()
                 file.delete()
@@ -412,20 +462,37 @@ class TeleDriveRepository @Inject constructor(
         val alreadyCached = if (target.exists()) target.length() else 0L
 
         val temp = File(target.parentFile, target.name + ".part")
-        _progress.value = TeleDriveProgress("Downloading", entry.name, 0, expected)
+        // Resume a previous attempt: the bytes in .part are the file's first ones, in order.
+        // Only trusted when the expected size is known and the partial is not larger.
+        val resumeAt = withContext(Dispatchers.IO) {
+            when {
+                !temp.exists() -> 0L
+                expected <= 0 || temp.length() > expected -> { temp.delete(); 0L }
+                temp.length() == expected -> temp.length()
+                else -> temp.length()
+            }
+        }
+        _progress.value = TeleDriveProgress("Downloading", entry.name, resumeAt, expected)
         try {
-            withContext(Dispatchers.IO) {
+            if (resumeAt < expected || expected <= 0) withContext(Dispatchers.IO) {
                 target.parentFile?.mkdirs()
-                FileOutputStream(temp).use { out ->
-                    var written = 0L
+                FileOutputStream(temp, resumeAt > 0).use { out ->
+                    var partStart = 0L
+                    var written = resumeAt
                     for (part in entry.effectiveParts()) {
+                        val partSize = part.size
+                        if (resumeAt >= partStart + partSize && partSize > 0) {
+                            partStart += partSize
+                            continue
+                        }
                         val message = client.getMessage(chat, part.msgId)
                         val document = (message.content as? TdApi.MessageDocument)?.document
                             ?: throw IllegalStateException("Part ${part.msgId} has no file in Telegram.")
                         val local = client.download(document.document)
                             ?: throw IllegalStateException("Telegram could not download ${entry.name}.")
-                        local.inputStream().use { it.copyTo(out) }
-                        written += local.length()
+                        val skip = (resumeAt - partStart).coerceIn(0L, local.length())
+                        written += copySkipping(local, out, skip)
+                        partStart += if (partSize > 0) partSize else local.length()
                         _progress.value = TeleDriveProgress(
                             "Downloading", entry.name, written, maxOf(expected, written),
                         )
@@ -440,15 +507,38 @@ class TeleDriveRepository @Inject constructor(
             }
             _cacheSize.update { it + (target.length() - alreadyCached).coerceAtLeast(0L) }
         } finally {
+            // On failure the .part stays: the next attempt continues where this one stopped.
             _progress.value = null
-            withContext(Dispatchers.IO) { temp.delete() }
         }
         return target
     }
 
+    /** Copies [source] into [out], discarding its first [skip] bytes; returns the copied count. */
+    private fun copySkipping(source: File, out: FileOutputStream, skip: Long): Long {
+        var copied = 0L
+        source.inputStream().use { input ->
+            var toSkip = skip
+            val discard = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (toSkip > 0) {
+                val read = input.read(discard, 0, minOf(discard.size.toLong(), toSkip).toInt())
+                if (read <= 0) return copied
+                toSkip -= read
+            }
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                out.write(buffer, 0, read)
+                copied += read
+            }
+        }
+        return copied
+    }
+
     /**
      * Reads [length] bytes at global [start] straight from Telegram, one part at a time
-     * (TDLib's downloadFile offset/limit is per part's file id).
+     * (TDLib's downloadFile offset/limit is per part's file id), so a video can seek without
+     * downloading all of it first.
      */
     suspend fun readRange(entryId: String, start: Long, length: Long): ByteArray {
         val entry = requireEntry(entryId)
@@ -458,20 +548,13 @@ class TeleDriveRepository @Inject constructor(
             val message = client.getMessage(chat, slice.part.msgId)
             val document = (message.content as? TdApi.MessageDocument)?.document
                 ?: continue
-            val local = client.downloadRange(document.document, slice.partOffset, slice.length)
-                ?: continue
-            withContext(Dispatchers.IO) {
-                RandomAccessFile(local, "r").use { raf ->
-                    raf.seek(slice.partOffset)
-                    val buffer = ByteArray(slice.length.coerceAtMost(RANGE_BUFFER).toInt())
-                    var remaining = slice.length
-                    while (remaining > 0) {
-                        val read = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                        if (read <= 0) break
-                        out.write(buffer, 0, read)
-                        remaining -= read
-                    }
-                }
+            var done = 0L
+            while (done < slice.length) {
+                val chunk = minOf(slice.length - done, RANGE_BUFFER)
+                val bytes = client.readFileRange(document.document, slice.partOffset + done, chunk)
+                if (bytes.isEmpty()) break
+                out.write(bytes)
+                done += bytes.size
             }
         }
         return out.toByteArray()
@@ -579,16 +662,24 @@ class TeleDriveRepository @Inject constructor(
                 }
             },
         )
-        if (messageIds.isEmpty()) return index
+        // Save first (the tombstone is what other devices merge), then drop the messages:
+        // deleting before the index is safe would leave entries pointing at missing parts.
+        val saved = saveIndex(index)
         runCatching { client.deleteMessages(chat, messageIds.toLongArray()) }
-        return saveIndex(index)
+        return saved
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────────────────
 
-    private fun requireEntry(entryId: String): DriveEntry =
+    fun requireEntry(entryId: String): DriveEntry =
         _index.value.entries.firstOrNull { it.id == entryId && !it.deleted }
             ?: throw IllegalStateException("That file is no longer in TeleDrive.")
+
+    /** The size of an entry (all parts added up), for a streaming player's content length. */
+    fun entrySize(entryId: String): Long {
+        val entry = requireEntry(entryId)
+        return if (entry.size > 0) entry.size else entry.totalPartSize()
+    }
 
     private fun readLocalIndex(): DriveIndex =
         runCatching { DriveIndex.parse(indexFile.readText()) }.getOrNull() ?: DriveIndex()
@@ -716,5 +807,7 @@ class TeleDriveRepository @Inject constructor(
         private const val THUMB_MAX_SIDE = 320
         private const val THUMB_QUALITY = 80
         private const val RANGE_BUFFER = 1L shl 20
+        private const val PIN_RETRY_MS = 1_500L
+        private const val PIN_ATTEMPTS = 3
     }
 }

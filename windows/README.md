@@ -4,7 +4,7 @@
 [VGallery](../README.md), written in **Rust + Tauri** instead of Kotlin. Same idea, same
 black-and-violet look, much smaller footprint than a JVM app.
 
-> Status: **1.3.0.** Gallery, Browser hub, Downloads manager, TeleDrive, tag folders, backup,
+> Status: **1.3.1.** Gallery, Browser hub, Downloads manager, TeleDrive, tag folders, backup,
 > Trash and Settings. Native OS integration stays intentionally small.
 
 ## Why Rust + Tauri?

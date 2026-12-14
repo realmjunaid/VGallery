@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -77,12 +78,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -1219,6 +1222,7 @@ private fun TelegramSettingsSection(
     val channel by viewModel.channelTitle.collectAsStateWithLifecycle()
     val cacheSize by viewModel.cacheSize.collectAsStateWithLifecycle()
     val actionError by viewModel.actionError.collectAsStateWithLifecycle()
+    val indexWarning by viewModel.indexWarning.collectAsStateWithLifecycle()
 
     var apiIdDraft by remember(apiId) { mutableStateOf(apiId) }
     var apiHashDraft by remember { mutableStateOf("") }
@@ -1226,6 +1230,9 @@ private fun TelegramSettingsSection(
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmClearCache by remember { mutableStateOf(false) }
+    // Phone stays the default; QR is opt-in and only shown while signing in.
+    var mode by rememberSaveable { mutableStateOf(TelegramLoginMode.PHONE) }
+    var qrRequested by rememberSaveable { mutableStateOf(false) }
 
     SettingsCard {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -1294,16 +1301,87 @@ private fun TelegramSettingsSection(
 
         when (val state = auth) {
             is TelegramClient.AuthState.WaitPhoneNumber -> Column(Modifier.padding(16.dp)) {
-                TelegramField(
-                    value = phone,
-                    onValueChange = { phone = it },
-                    label = "Phone number",
-                    placeholder = "+1234567890",
-                    keyboardType = KeyboardType.Phone,
-                )
-                Spacer(Modifier.height(8.dp))
-                Button(onClick = { viewModel.sendPhone(phone) }, enabled = phone.isNotBlank()) {
-                    Text("Send code")
+                TelegramLoginModeToggle(mode = mode, onSelect = { mode = it })
+                Spacer(Modifier.height(12.dp))
+                if (mode == TelegramLoginMode.QR) {
+                    Text(
+                        text = "Scan this code with Telegram on a phone that is already signed in " +
+                            "(Settings › Devices › Link Desktop Device).",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            qrRequested = true
+                            viewModel.requestQrLogin()
+                        },
+                        enabled = qrRequested.not(),
+                    ) {
+                        Text(if (qrRequested) "Waiting for Telegram…" else "Show QR code")
+                    }
+                } else {
+                    TelegramField(
+                        value = phone,
+                        onValueChange = { phone = it },
+                        label = "Phone number",
+                        placeholder = "+1234567890",
+                        keyboardType = KeyboardType.Phone,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = { viewModel.sendPhone(phone) }, enabled = phone.isNotBlank()) {
+                        Text("Send code")
+                    }
+                }
+            }
+
+            is TelegramClient.AuthState.WaitOtherDevice -> Column(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                TelegramLoginModeToggle(mode = mode, onSelect = { mode = it })
+                Spacer(Modifier.height(12.dp))
+                if (mode == TelegramLoginMode.QR) {
+                    Text(
+                        text = "Scan with Telegram to sign in",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    // TDLib pushes a fresh link whenever the token expires: the bitmap is
+                    // keyed on the link, so it simply re-renders.
+                    val qr = remember(state.link) { telegramQrBitmap(state.link) }
+                    if (qr != null) {
+                        Image(
+                            bitmap = qr.asImageBitmap(),
+                            contentDescription = "Telegram login QR code",
+                            modifier = Modifier.size(220.dp),
+                        )
+                    } else {
+                        Text("Could not draw the QR code.", color = ErrorRed, fontSize = 11.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "This code refreshes by itself.",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                } else {
+                    // Switching back from QR: sending a phone number moves TDLib on to the
+                    // code step.
+                    TelegramField(
+                        value = phone,
+                        onValueChange = { phone = it },
+                        label = "Phone number",
+                        placeholder = "+1234567890",
+                        keyboardType = KeyboardType.Phone,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = { viewModel.sendPhone(phone) }, enabled = phone.isNotBlank()) {
+                        Text("Send code")
+                    }
                 }
             }
 
@@ -1420,6 +1498,15 @@ private fun TelegramSettingsSection(
             )
         }
 
+        indexWarning?.let { message ->
+            Text(
+                text = message,
+                color = ErrorRed,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+        }
+
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
 
         Row(
@@ -1478,6 +1565,34 @@ private fun TelegramSettingsSection(
                 }
             },
         )
+    }
+}
+
+/** How to sign in to Telegram: the phone → code flow (default) or a QR scanned by another device. */
+private enum class TelegramLoginMode { PHONE, QR }
+
+/** Two square-corner segments; the active one is the accent, like the TeleDrive tabs. */
+@Composable
+private fun TelegramLoginModeToggle(mode: TelegramLoginMode, onSelect: (TelegramLoginMode) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TelegramLoginMode.entries.forEach { option ->
+            val active = option == mode
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .background(if (active) Violet500 else SurfaceElevated)
+                    .clickable { onSelect(option) }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (option == TelegramLoginMode.PHONE) "Phone" else "QR code",
+                    color = if (active) OnAccent else TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
     }
 }
 

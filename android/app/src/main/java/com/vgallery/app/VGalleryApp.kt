@@ -11,6 +11,9 @@ import coil3.memory.MemoryCache
 import coil3.video.VideoFrameDecoder
 import coil3.request.crossfade
 import com.vgallery.app.data.gallery.scheduleTrashMaintenance
+import com.vgallery.app.data.telegram.TeleDriveThumbFetcher
+import com.vgallery.app.data.telegram.TeleDriveThumbKeyer
+import com.vgallery.app.data.telegram.TeleDriveThumbUriKeyer
 import com.vgallery.app.di.ApplicationScope
 import com.vgallery.app.util.thumbnail.GridImageThumbFetcher
 import com.vgallery.app.util.thumbnail.GridImageThumbKeyer
@@ -28,6 +31,9 @@ class VGalleryApp : Application(), SingletonImageLoader.Factory {
 
     @Inject
     lateinit var videoThumbnailFetcherFactory: VideoThumbnailFetcher.Factory
+
+    @Inject
+    lateinit var teleDriveThumbFetcherFactory: TeleDriveThumbFetcher.Factory
 
     @Inject
     @field:ApplicationScope
@@ -58,6 +64,10 @@ class VGalleryApp : Application(), SingletonImageLoader.Factory {
                 // Folder/grid stills: MediaStore thumbnails (or subsampled decode) — not full 10MB files.
                 add(GridImageThumbKeyer())
                 add(GridImageThumbFetcher.Factory())
+                // TeleDrive tiles: teldrive-thumb://<entryId> reads the cached Telegram thumbnail.
+                add(TeleDriveThumbKeyer())
+                add(TeleDriveThumbUriKeyer())
+                add(teleDriveThumbFetcherFactory)
             }
             .memoryCache {
                 MemoryCache.Builder()

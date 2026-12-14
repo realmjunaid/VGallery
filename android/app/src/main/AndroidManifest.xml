@@ -68,6 +68,14 @@
             </intent-filter>
         </activity>
 
+        <!-- TeleDrive video playback: streams a Telegram video through the app's own
+             Media3 DataSource, so it is not exported and needs no intent filter. -->
+        <activity
+            android:name=".ui.teldrive.TeleDriveVideoActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:theme="@style/Theme.VGallery" />
+
         <!-- Hands the verified update APK to Android's installer: read-only, from the app's own
              cache, and only for as long as that installer holds the granted URI permission. -->
         <provider

@@ -9,6 +9,7 @@
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import qrcode from "qrcode-generator";
 import {
   assetUrl,
   inTauri,
@@ -27,6 +28,8 @@ import {
   telegramLoginPassword,
   telegramLoginStart,
   telegramLogout,
+  telegramQrPoll,
+  telegramQrStart,
   telegramStatus,
   telegramStreamUrl,
   telegramThumb,
@@ -35,6 +38,7 @@ import {
   type DriveIndex,
   type MediaItem,
   type TgProgress,
+  type TgQrStep,
   type TgStatus,
 } from "../lib/api";
 import { askDialog, h, openSheet, toast } from "../lib/dom";
@@ -42,7 +46,7 @@ import { icon } from "../lib/icons";
 import { openFeed } from "./feed";
 
 type SubTab = "photos" | "videos";
-type LoginStage = "key" | "phone" | "code" | "password";
+type LoginStage = "key" | "qr" | "phone" | "code" | "password";
 
 let subTab: SubTab = "photos";
 let currentFolder = "/";
@@ -50,6 +54,17 @@ let tagFilter: string | null = null;
 let cachedStatus: TgStatus | null = null;
 let cachedIndex: DriveIndex | null = null;
 let cachedCacheBytes: number | null = null;
+
+/** How often the QR login is polled while the code is on screen. */
+const QR_POLL_MS = 2500;
+
+/** The Telegram login QR as a data-URL image (small cells, quiet margin). */
+function qrDataUrl(url: string): string {
+  const qr = qrcode(0, "M");
+  qr.addData(url);
+  qr.make();
+  return qr.createDataURL(6, 2);
+}
 
 function hostFolder(path: string): string {
   return path.trim().replace(/\/+$/, "") || "/";
@@ -104,10 +119,12 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
 
   let disposed = false;
   let pollTimer = 0;
+  let qrTimer = 0;
   let bootSeq = 0;
   let stage: LoginStage = "key";
   let keyCardRequested = false;
   let passwordHint: string | null = null;
+  let qrStep: TgQrStep | null = null;
   let progress: TgProgress | null = null;
   const unlisteners: UnlistenFn[] = [];
   const observers: IntersectionObserver[] = [];
@@ -281,13 +298,148 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
     );
   }
 
+  // --- QR login ------------------------------------------------------------
+
+  function stopQr(): void {
+    window.clearTimeout(qrTimer);
+    qrTimer = 0;
+  }
+
+  function applyQrStep(step: TgQrStep): void {
+    if (step.state === "done") {
+      stopQr();
+      qrStep = null;
+      stage = "phone";
+      passwordHint = null;
+      void boot(true);
+      return;
+    }
+    if (step.state === "password") {
+      stopQr();
+      qrStep = null;
+      stage = "password";
+      render();
+      return;
+    }
+    // The user switched to the phone form while this poll was in flight.
+    if (stage !== "qr") return;
+    qrStep = step;
+    render();
+    scheduleQrPoll();
+  }
+
+  function scheduleQrPoll(): void {
+    stopQr();
+    qrTimer = window.setTimeout(() => {
+      if (!alive() || stage !== "qr") return;
+      telegramQrPoll()
+        .then(applyQrStep)
+        .catch((error) => {
+          stopQr();
+          toast(String(error), "error");
+        });
+    }, QR_POLL_MS);
+  }
+
+  function startQr(): void {
+    stopQr();
+    qrStep = null;
+    stage = "qr";
+    render();
+    telegramQrStart()
+      .then(applyQrStep)
+      .catch((error) => {
+        stopQr();
+        toast(String(error), "error");
+      });
+  }
+
+  function renderQrPanel(): HTMLElement {
+    const url = qrStep?.url ?? "";
+    return h(
+      "div",
+      { class: "td-qr" },
+      url
+        ? h("img", {
+            class: "td-qr-img",
+            src: qrDataUrl(url),
+            alt: "Telegram login QR code",
+            width: 220,
+            height: 220,
+          })
+        : h("div", { class: "td-qr-wait" }, "Waiting for Telegram…"),
+      h(
+        "p",
+        { class: "td-note" },
+        "Scan with your phone (Telegram > Settings > Devices > Link Desktop Device).",
+      ),
+      qrStep?.state === "scanned"
+        ? h("p", { class: "td-note td-qr-ok" }, "Scanned. Confirm the login on your phone.")
+        : null,
+    );
+  }
+
   function renderLoginCard(): HTMLElement {
     const card = h("div", { class: "card td-card" });
-    if (stage === "key") stage = "phone";
+    if (stage === "key") stage = "qr";
     // A saved key shows nothing about itself: offer to replace it.
     const hashSaved = cachedStatus?.apiHashSet === true;
+    const changeKey = hashSaved
+      ? h(
+          "button",
+          {
+            class: "btn btn-ghost",
+            type: "button",
+            title: "Replace the saved api_id and api_hash",
+            onclick: () => {
+              keyCardRequested = true;
+              stopQr();
+              render();
+            },
+          },
+          "Change API key",
+        )
+      : null;
+    const modeToggle =
+      stage === "qr" || stage === "phone"
+        ? h(
+            "div",
+            { class: "td-subtabs" },
+            h(
+              "button",
+              {
+                class: `td-subtab ${stage === "qr" ? "active" : ""}`.trim(),
+                type: "button",
+                onclick: () => {
+                  if (stage !== "qr") startQr();
+                },
+              },
+              "QR",
+            ),
+            h(
+              "button",
+              {
+                class: `td-subtab ${stage === "phone" ? "active" : ""}`.trim(),
+                type: "button",
+                onclick: () => {
+                  stopQr();
+                  stage = "phone";
+                  render();
+                },
+              },
+              "Phone",
+            ),
+          )
+        : null;
 
-    if (stage === "phone") {
+    if (stage === "qr") {
+      card.append(
+        h("h2", {}, "Sign in"),
+        ...(modeToggle ? [modeToggle] : []),
+        renderQrPanel(),
+        h("div", { class: "td-row" }, changeKey),
+      );
+    } else if (stage === "phone") {
       const phone = h("input", {
         class: "search-input",
         type: "tel",
@@ -296,6 +448,7 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
       }) as HTMLInputElement;
       card.append(
         h("h2", {}, "Sign in"),
+        ...(modeToggle ? [modeToggle] : []),
         h("p", { class: "td-note" }, "The code arrives in your Telegram app."),
         h("label", { class: "field-label" }, "Phone number"),
         phone,
@@ -309,30 +462,18 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
               type: "button",
               onclick: () => {
                 telegramLoginStart(phone.value)
-                  .then(() => {
-                    stage = "code";
-                    render();
+                  .then((step) => {
+                    // "done" means the saved session is already signed in.
+                    stage = step.step === "done" ? "phone" : "code";
+                    if (step.step === "done") void boot(true);
+                    else render();
                   })
                   .catch((error) => toast(String(error), "error"));
               },
             },
             "Send code",
           ),
-          hashSaved
-            ? h(
-                "button",
-                {
-                  class: "btn btn-ghost",
-                  type: "button",
-                  title: "Replace the saved api_id and api_hash",
-                  onclick: () => {
-                    keyCardRequested = true;
-                    render();
-                  },
-                },
-                "Change API key",
-              )
-            : null,
+          changeKey,
         ),
       );
     } else if (stage === "code") {
@@ -1213,6 +1354,8 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
       if (token !== bootSeq) return;
       if (!alive()) return;
       render();
+      // The QR code has nothing to click: start it as soon as the card shows.
+      if (!status.authorized && stage === "qr" && !qrStep && !qrTimer) startQr();
     } catch (error) {
       if (token !== bootSeq) return;
       if (!alive()) return;
@@ -1260,12 +1403,13 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
       .catch(() => undefined);
   }, 12000);
 
-  void boot();
+  void boot(true);
 
   return () => {
     disposed = true;
     bootSeq += 1;
     window.clearInterval(pollTimer);
+    stopQr();
     for (const off of unlisteners) off();
     unlisteners.length = 0;
     for (const observer of observers.splice(0)) observer.disconnect();

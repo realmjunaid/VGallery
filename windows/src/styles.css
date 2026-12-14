@@ -4467,6 +4467,43 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
   margin-top: 6px;
 }
 
+.td-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 0 4px;
+}
+
+.td-qr-img {
+  display: block;
+  width: 220px;
+  height: 220px;
+  image-rendering: pixelated;
+  background: #fff;
+}
+
+.td-qr-wait {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 220px;
+  height: 220px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.td-qr .td-note {
+  max-width: 320px;
+  text-align: center;
+}
+
+.td-qr-ok {
+  color: var(--accent);
+}
+
 .td-account {
   display: flex;
   align-items: center;
