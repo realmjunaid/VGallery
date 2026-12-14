@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Contrast
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Delete
@@ -87,6 +89,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -104,9 +109,14 @@ import com.vgallery.app.data.preferences.AccentChoice
 import com.vgallery.app.data.preferences.ThemeMode
 import com.vgallery.app.data.preferences.ThemeSettings
 import com.vgallery.app.data.update.UPDATE_REPO
+import com.vgallery.app.data.telegram.TelegramClient
+import com.vgallery.app.data.telegram.formatDriveSize
+import com.vgallery.app.ui.teldrive.TeleDriveScreen
 import com.vgallery.app.ui.update.UpdateViewModel
 import com.vgallery.app.ui.update.updateStateSummary
 import com.vgallery.app.ui.theme.Black
+import com.vgallery.app.ui.theme.Button
+import com.vgallery.app.ui.theme.ErrorRed
 import com.vgallery.app.ui.theme.LocalGalleryColors
 import com.vgallery.app.ui.theme.OnAccent
 import com.vgallery.app.ui.theme.SurfaceElevated
@@ -247,9 +257,20 @@ fun SettingsScreen(
     onImportBackup: () -> Unit = {},
 ) {
     var page by remember { mutableStateOf<AboutPage?>(null) }
+    var teleDriveOpen by remember { mutableStateOf(false) }
 
     // Back inside an About page returns to Settings instead of leaving it.
     BackHandler(enabled = page != null) { page = null }
+    BackHandler(enabled = teleDriveOpen) { teleDriveOpen = false }
+
+    // TeleDrive is a full screen of its own, opened from the Telegram section.
+    if (teleDriveOpen) {
+        TeleDriveScreen(
+            onBack = { teleDriveOpen = false },
+            onOpenSettings = { teleDriveOpen = false },
+        )
+        return
+    }
 
     Scaffold(
         containerColor = Black,
@@ -308,6 +329,7 @@ fun SettingsScreen(
                     onVideoSeekSkipSecondsChange = onVideoSeekSkipSecondsChange,
                     onExportBackup = onExportBackup,
                     onImportBackup = onImportBackup,
+                    onOpenTeleDrive = { teleDriveOpen = true },
                 )
                 AboutPage.APP -> AboutAppPage()
                 AboutPage.DEVELOPER -> AboutDeveloperPage(onOpenLink = onOpenLink)
@@ -359,6 +381,7 @@ private fun SettingsMenu(
     onVideoSeekSkipSecondsChange: (Int) -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
+    onOpenTeleDrive: () -> Unit,
 ) {
     SettingsSectionHeader("Appearance")
 
@@ -476,6 +499,10 @@ private fun SettingsMenu(
             onClick = onImportBackup,
         )
     }
+
+    SettingsSectionHeader("Telegram")
+
+    TelegramSettingsSection(onOpenTeleDrive = onOpenTeleDrive)
 
     SettingsSectionHeader("Updates")
 
@@ -1173,5 +1200,312 @@ private fun TagNameDialog(
                 Text("Cancel", color = TextSecondary)
             }
         },
+    )
+}
+
+/**
+ * Telegram / TeleDrive: the api credentials, the phone → code → password login, the account
+ * status and sign-out. api_hash is encrypted by the Keystore-backed cipher before it is stored.
+ */
+@Composable
+private fun TelegramSettingsSection(
+    onOpenTeleDrive: () -> Unit,
+    viewModel: TelegramSettingsViewModel = hiltViewModel(),
+) {
+    val apiId by viewModel.apiId.collectAsStateWithLifecycle()
+    val hasApiHash by viewModel.hasApiHash.collectAsStateWithLifecycle()
+    val auth by viewModel.authState.collectAsStateWithLifecycle()
+    val account by viewModel.accountName.collectAsStateWithLifecycle()
+    val channel by viewModel.channelTitle.collectAsStateWithLifecycle()
+    val cacheSize by viewModel.cacheSize.collectAsStateWithLifecycle()
+    val actionError by viewModel.actionError.collectAsStateWithLifecycle()
+
+    var apiIdDraft by remember(apiId) { mutableStateOf(apiId) }
+    var apiHashDraft by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var confirmClearCache by remember { mutableStateOf(false) }
+
+    SettingsCard {
+        Column(modifier = Modifier.padding(16.dp)) {
+            SettingsRowTitle(
+                icon = Icons.Outlined.Cloud,
+                title = "TeleDrive account",
+                subtitle = when (val state = auth) {
+                    is TelegramClient.AuthState.Ready -> account ?: "Signed in"
+                    is TelegramClient.AuthState.WaitCode -> "Enter the login code Telegram sent you"
+                    is TelegramClient.AuthState.WaitPassword -> "Two-step verification password"
+                    is TelegramClient.AuthState.WaitPhoneNumber -> "Signed out — sign in with your phone number"
+                    is TelegramClient.AuthState.Failed -> state.message
+                    is TelegramClient.AuthState.LoggingOut -> "Signing out…"
+                    is TelegramClient.AuthState.Closed -> "Signed out"
+                    is TelegramClient.AuthState.Starting,
+                    is TelegramClient.AuthState.WaitTdlibParameters -> "Connecting…"
+                    else -> "Not connected"
+                },
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedTextField(
+                value = apiIdDraft,
+                onValueChange = { apiIdDraft = it.filter { c -> c.isDigit() } },
+                label = { Text("api_id") },
+                placeholder = { Text("1234567", color = TextMuted) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = apiHashDraft,
+                onValueChange = { apiHashDraft = it.trim() },
+                label = { Text("api_hash") },
+                placeholder = {
+                    Text(
+                        text = if (hasApiHash) "Saved — enter a new one to replace it" else "32-character hex code",
+                        color = TextMuted,
+                    )
+                },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    viewModel.saveCredentials(apiIdDraft, apiHashDraft)
+                    apiHashDraft = ""
+                }
+            ) {
+                Text("Save")
+            }
+            Text(
+                text = "Create an app at my.telegram.org to get these. api_hash is stored " +
+                    "encrypted by this device's Keystore.",
+                color = TextMuted,
+                fontSize = 10.sp,
+                lineHeight = 14.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
+
+        HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+
+        when (val state = auth) {
+            is TelegramClient.AuthState.WaitPhoneNumber -> Column(Modifier.padding(16.dp)) {
+                TelegramField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = "Phone number",
+                    placeholder = "+1234567890",
+                    keyboardType = KeyboardType.Phone,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { viewModel.sendPhone(phone) }, enabled = phone.isNotBlank()) {
+                    Text("Send code")
+                }
+            }
+
+            is TelegramClient.AuthState.WaitCode -> Column(Modifier.padding(16.dp)) {
+                Text(
+                    text = listOfNotNull(
+                        state.phoneNumber?.let { "Code sent to $it" },
+                        state.hint,
+                    ).joinToString(" · "),
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                TelegramField(
+                    value = code,
+                    onValueChange = { code = it },
+                    label = "Login code",
+                    keyboardType = KeyboardType.Number,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        viewModel.submitCode(code)
+                        code = ""
+                    },
+                    enabled = code.isNotBlank(),
+                ) {
+                    Text("Sign in")
+                }
+            }
+
+            is TelegramClient.AuthState.WaitPassword -> Column(Modifier.padding(16.dp)) {
+                state.hint?.let {
+                    Text("Hint: $it", color = TextMuted, fontSize = 11.sp)
+                    Spacer(Modifier.height(8.dp))
+                }
+                TelegramField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = "Two-step password",
+                    password = true,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        viewModel.submitPassword(password)
+                        password = ""
+                    },
+                    enabled = password.isNotEmpty(),
+                ) {
+                    Text("Confirm")
+                }
+            }
+
+            is TelegramClient.AuthState.Ready -> Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(account ?: "Telegram", color = TextPrimary, fontSize = 14.sp)
+                    Text(channel ?: "VGallery Drive", color = TextMuted, fontSize = 11.sp)
+                }
+                TextButton(onClick = viewModel::signOut) {
+                    Text("Sign out", color = TextSecondary)
+                }
+            }
+
+            is TelegramClient.AuthState.Failed -> Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = state.message,
+                    color = ErrorRed,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = viewModel::retry) {
+                    Text("Retry", color = Violet400)
+                }
+            }
+
+            else -> Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = when (state) {
+                        is TelegramClient.AuthState.Idle -> "Add api_id and api_hash to connect."
+                        is TelegramClient.AuthState.Starting,
+                        is TelegramClient.AuthState.WaitTdlibParameters -> "Connecting to Telegram…"
+                        is TelegramClient.AuthState.LoggingOut -> "Signing out…"
+                        is TelegramClient.AuthState.Closed -> "Signed out."
+                        else -> ""
+                    },
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                if (state is TelegramClient.AuthState.Closed) {
+                    TextButton(onClick = viewModel::retry) {
+                        Text("Connect", color = Violet400)
+                    }
+                }
+            }
+        }
+
+        actionError?.let { message ->
+            Text(
+                text = message,
+                color = ErrorRed,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+        }
+
+        HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("TeleDrive cache", color = TextPrimary, fontSize = 14.sp)
+                Text(
+                    text = "${formatDriveSize(cacheSize)} of downloaded media and thumbnails",
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                )
+            }
+            TextButton(onClick = { confirmClearCache = true }, enabled = cacheSize > 0) {
+                Text(
+                    text = "Clear",
+                    color = if (cacheSize > 0) Violet400 else TextDisabled,
+                )
+            }
+        }
+
+        HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+
+        SettingsClickItem(
+            icon = Icons.Outlined.Cloud,
+            title = "Open TeleDrive",
+            subtitle = "Browse the library stored in your Telegram channel",
+            onClick = onOpenTeleDrive,
+        )
+    }
+
+    if (confirmClearCache) {
+        AlertDialog(
+            onDismissRequest = { confirmClearCache = false },
+            containerColor = SurfaceVariant,
+            title = { Text("Clear TeleDrive cache?", color = TextPrimary) },
+            text = {
+                Text(
+                    "Downloaded photos, videos and thumbnails are removed from this device. " +
+                        "The TeleDrive index and the files in Telegram are not touched.",
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.clearCache()
+                    confirmClearCache = false
+                }) {
+                    Text("Clear", color = ErrorRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearCache = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun TelegramField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    placeholder: String? = null,
+    password: Boolean = false,
+    keyboardType: KeyboardType = KeyboardType.Text,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        placeholder = if (placeholder != null) {
+            { Text(placeholder, color = TextMuted) }
+        } else {
+            null
+        },
+        singleLine = true,
+        visualTransformation = if (password) {
+            PasswordVisualTransformation()
+        } else {
+            VisualTransformation.None
+        },
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        modifier = Modifier.fillMaxWidth(),
     )
 }

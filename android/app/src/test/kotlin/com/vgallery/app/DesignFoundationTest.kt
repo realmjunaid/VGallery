@@ -30,11 +30,11 @@ class DesignFoundationTest {
         var picked: MainDestination? = null
         compose.setContent {
             VGalleryTheme(colors = galleryColors(dark = false)) {
-                VGalleryBottomBar(selected = MainDestination.VIDEO, onSelect = { picked = it })
+                VGalleryBottomBar(selected = MainDestination.LOCAL, onSelect = { picked = it })
             }
         }
 
-        compose.onNodeWithContentDescription("Video").assertIsSelected()
+        compose.onNodeWithContentDescription("Local").assertIsSelected()
         compose.onNodeWithContentDescription("Browser").performClick()
         assertEquals(MainDestination.BROWSER, picked)
     }

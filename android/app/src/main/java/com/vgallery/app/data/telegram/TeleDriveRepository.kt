@@ -1,0 +1,720 @@
+package com.vgallery.app.data.telegram
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import com.vgallery.app.di.ApplicationScope
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.drinkless.tdlib.TdApi
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** What an upload or download is doing right now (shown as a thin bar in the UI). */
+data class TeleDriveProgress(
+    val phase: String,
+    val name: String,
+    val done: Long,
+    val total: Long,
+)
+
+/**
+ * TeleDrive: the Telegram-backed library.
+ *
+ * One broadcast channel ("VGallery Drive") holds the media as documents and a pinned JSON
+ * index; the index is the source of truth for folders, tags and file metadata, so Windows and
+ * Android signed into the same account see the same library. Both sides merge the index by
+ * `modifiedAt` per id, so a change made on either appears on the other within one poll.
+ *
+ * Files larger than Telegram's 2 GB per-file limit are sent as several parts (1.9 GB each) and
+ * stitched back together on download: [DriveEntry.parts] maps global offsets to messages.
+ */
+@Singleton
+class TeleDriveRepository @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val client: TelegramClient,
+    @ApplicationScope private val scope: CoroutineScope,
+) {
+    private val indexMutex = Mutex()
+    private val indexFile = File(context.filesDir, "telegram/index.json")
+    private val uploadDir = File(context.cacheDir, "teldrive-upload")
+    private val mediaDir = File(context.cacheDir, "teldrive-media")
+    private val thumbDir = File(context.cacheDir, "teldrive-thumbs")
+    private val thumbLocks = ConcurrentHashMap<String, Mutex>()
+
+    @Volatile
+    private var chatId: Long? = null
+
+    @Volatile
+    private var indexMessageId: Long? = null
+
+    private val _index = MutableStateFlow(readLocalIndex())
+    val index: StateFlow<DriveIndex> = _index.asStateFlow()
+
+    private val _channelTitle = MutableStateFlow<String?>(null)
+    val channelTitle: StateFlow<String?> = _channelTitle.asStateFlow()
+
+    private val _progress = MutableStateFlow<TeleDriveProgress?>(null)
+    val progress: StateFlow<TeleDriveProgress?> = _progress.asStateFlow()
+
+    private val _cacheSize = MutableStateFlow(0L)
+    val cacheSize: StateFlow<Long> = _cacheSize.asStateFlow()
+
+    /** Bumped when the cache is cleared, so every thumbnail reloads on the next render. */
+    private val _cacheGeneration = MutableStateFlow(0)
+    val cacheGeneration: StateFlow<Int> = _cacheGeneration.asStateFlow()
+
+    init {
+        scope.launch { refreshCacheSize() }
+        // A new login (or a sign-out) belongs to a different session: forget the channel.
+        scope.launch {
+            client.authState.collect { state ->
+                when (state) {
+                    is TelegramClient.AuthState.WaitPhoneNumber,
+                    is TelegramClient.AuthState.LoggingOut,
+                    is TelegramClient.AuthState.Closed,
+                    -> {
+                        chatId = null
+                        indexMessageId = null
+                        _channelTitle.value = null
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    // ── The storage channel ────────────────────────────────────────────────────────────────
+
+    /** Finds "VGallery Drive", creating it on first use, and returns its chat id. */
+    suspend fun ensureChannel(): Long {
+        if (client.authState.value !is TelegramClient.AuthState.Ready) {
+            throw IllegalStateException("Connect your Telegram account first.")
+        }
+        chatId?.let { return it }
+        val chat = client.findChannel(CHANNEL_TITLE) ?: client.createChannel(CHANNEL_TITLE, CHANNEL_ABOUT)
+        chatId = chat.id
+        _channelTitle.value = chat.title
+        return chat.id
+    }
+
+    // ── Cache ─────────────────────────────────────────────────────────────────────────────
+
+    /** Re-measures the downloaded media and thumbnail folders. */
+    suspend fun refreshCacheSize() {
+        _cacheSize.value = withContext(Dispatchers.IO) {
+            directorySize(mediaDir) + directorySize(thumbDir)
+        }
+    }
+
+    /**
+     * Deletes the downloaded media and thumbnails only. The TeleDrive index (in filesDir) and
+     * everything stored in Telegram stay; thumbnails simply download again when next shown.
+     */
+    suspend fun clearCache() {
+        withContext(Dispatchers.IO) {
+            mediaDir.deleteRecursively()
+            thumbDir.deleteRecursively()
+            mediaDir.mkdirs()
+            thumbDir.mkdirs()
+        }
+        _cacheSize.value = 0L
+        _cacheGeneration.value += 1
+    }
+
+    private fun directorySize(dir: File): Long =
+        if (!dir.exists()) 0L else dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    // ── The shared index ───────────────────────────────────────────────────────────────────
+
+    /**
+     * Reads the index: the local cache merged with the newest copy in the channel.
+     * [force] re-downloads even if the pinned index message has not changed.
+     */
+    suspend fun loadIndex(force: Boolean = false): DriveIndex = indexMutex.withLock {
+        val chat = ensureChannel()
+        val message = client.newestIndexMessage(chat, INDEX_FILE_NAME)
+        if (message != null && (force || message.id != indexMessageId)) {
+            val remote = downloadIndex(message)
+            if (remote != null) {
+                val merged = mergeIndex(_index.value, remote)
+                withContext(Dispatchers.IO) { writeLocalIndex(merged) }
+                _index.value = merged
+                indexMessageId = message.id
+            }
+        }
+        _index.value
+    }
+
+    /** Polls the channel index while the screen is visible (near-real-time cross-device sync). */
+    fun pollIndex(intervalMs: Long = POLL_INTERVAL_MS): Flow<DriveIndex> = flow {
+        while (currentCoroutineContext().isActive) {
+            emit(runCatching { loadIndex() }.getOrDefault(_index.value))
+            delay(intervalMs)
+        }
+    }.conflate()
+
+    /** Merges the channel's copy, bumps the revision, uploads and pins the index. */
+    suspend fun saveIndex(index: DriveIndex): DriveIndex = indexMutex.withLock {
+        val chat = ensureChannel()
+        var next = index
+        val newest = client.newestIndexMessage(chat, INDEX_FILE_NAME)
+        if (newest != null && newest.id != indexMessageId) {
+            downloadIndex(newest)?.let { next = mergeIndex(next, it) }
+        }
+        next = next.pruneTombstones().copy(
+            version = next.version.coerceAtLeast(1),
+            rev = next.rev + 1,
+            updatedAt = System.currentTimeMillis(),
+        )
+        val temp = withContext(Dispatchers.IO) {
+            uploadDir.mkdirs()
+            writeLocalIndex(next)
+            File(uploadDir, INDEX_FILE_NAME).apply { writeText(next.toJson()) }
+        }
+        // The local copy is the merged truth even if the upload below fails; the next save
+        // merges it back and tries again.
+        _index.value = next
+        val message = try {
+            client.sendDocument(chat, temp, INDEX_CAPTION)
+        } finally {
+            withContext(Dispatchers.IO) { temp.delete() }
+        }
+        runCatching { client.pinMessage(chat, message.id) }
+        val previous = indexMessageId
+        indexMessageId = message.id
+        if (previous != null && previous != message.id) {
+            runCatching { client.deleteMessages(chat, longArrayOf(previous)) }
+        }
+        next
+    }
+
+    private suspend fun downloadIndex(message: TdApi.Message): DriveIndex? {
+        val file = (message.content as? TdApi.MessageDocument)?.document?.document ?: return null
+        val local = client.download(file) ?: return null
+        return withContext(Dispatchers.IO) { DriveIndex.parse(local.readText()) }
+    }
+
+    // ── Browsing ──────────────────────────────────────────────────────────────────────────
+
+    /** Live entries of one folder, optionally of one kind ("image"/"video") and one tag. */
+    fun entries(folder: String, kind: String? = null, tagId: String? = null): List<DriveEntry> {
+        val current = _index.value
+        val tagIds = tagId?.let { id ->
+            current.tags.firstOrNull { it.id == id && !it.deleted }?.mediaIds?.toSet()
+        }
+        return current.entries
+            .filter { !it.deleted }
+            .filter { kind == null || it.kind == kind }
+            .filter { hostFolder(it.folder) == hostFolder(folder) }
+            .filter { tagIds == null || it.id in tagIds }
+            .sortedByDescending { it.modifiedAt }
+    }
+
+    fun subfolders(folder: String): List<String> = folderChildren(_index.value, folder)
+
+    // ── Uploading ─────────────────────────────────────────────────────────────────────────
+
+    /** Uploads picked documents into [folder]. */
+    suspend fun uploadUris(uris: List<Uri>, folder: String): DriveIndex {
+        val jobs = uris.map { uri ->
+            UploadJob(uri = uri, name = displayName(uri) ?: "file", folder = hostFolder(folder))
+        }
+        return uploadJobs(jobs)
+    }
+
+    /** Walks a picked folder tree and uploads every file, keeping the tree's folders. */
+    suspend fun uploadFolder(treeUri: Uri, folder: String): DriveIndex {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        val rootName = treeDisplayName(treeUri) ?: "Folder"
+        val root = joinFolder(folder, rootName)
+        val flat = mutableListOf<Pair<Uri, String>>()
+        withContext(Dispatchers.IO) {
+            collectTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri), "", flat)
+        }
+        val jobs = flat.map { (uri, relative) ->
+            UploadJob(
+                uri = uri,
+                name = displayName(uri) ?: "file",
+                folder = if (relative.isEmpty()) root else joinFolder(root, relative),
+            )
+        }
+        return uploadJobs(jobs)
+    }
+
+    private data class UploadJob(val uri: Uri, val name: String, val folder: String)
+
+    private suspend fun uploadJobs(jobs: List<UploadJob>): DriveIndex {
+        if (jobs.isEmpty()) return _index.value
+        val chat = ensureChannel()
+        var index = loadIndex()
+        var changed = false
+        var failure: Throwable? = null
+        try {
+            jobs.forEachIndexed { position, job ->
+                _progress.value = TeleDriveProgress(
+                    phase = "Uploading",
+                    name = job.name,
+                    done = position.toLong(),
+                    total = jobs.size.toLong(),
+                )
+                val temp = withContext(Dispatchers.IO) { copyToUploadDir(job.uri, job.name) }
+                    ?: return@forEachIndexed
+                try {
+                    index = index.ensureFolder(job.folder)
+                    val entry = uploadEntry(chat, temp, job.name, hostFolder(job.folder))
+                    index = index.withUploaded(entry)
+                    changed = true
+                } catch (t: Throwable) {
+                    failure = failure ?: t
+                } finally {
+                    withContext(Dispatchers.IO) { temp.delete() }
+                }
+            }
+        } finally {
+            _progress.value = null
+        }
+        if (changed) index = saveIndex(index)
+        failure?.let { throw it }
+        return index
+    }
+
+    /**
+     * Sends one file as one or more documents (1.9 GB parts above Telegram's 2 GB limit),
+     * plus a thumbnail, and returns the index entry. `msgId` is the first part's message id.
+     */
+    private suspend fun uploadEntry(
+        chatId: Long,
+        source: File,
+        name: String,
+        folder: String,
+    ): DriveEntry {
+        val total = source.length()
+        val partCount = if (total <= MAX_PART_BYTES) 1 else ((total + MAX_PART_BYTES - 1) / MAX_PART_BYTES).toInt()
+        val parts = mutableListOf<DrivePart>()
+        var offset = 0L
+        for (number in 1..partCount) {
+            val length = minOf(MAX_PART_BYTES, total - offset)
+            val partFile = if (partCount == 1) source else withContext(Dispatchers.IO) {
+                uploadDir.mkdirs()
+                File(uploadDir, "part-${System.nanoTime()}-$number-${sanitizeFileName(name)}").also {
+                    copyRange(source, offset, length, it)
+                }
+            }
+            try {
+                val folderLabel = folder.trimEnd('/')
+                val caption = if (partCount == 1) {
+                    "#vgallery $folderLabel/$name"
+                } else {
+                    "#vgallery $folderLabel/$name (part $number/$partCount)"
+                }
+                val message = client.sendDocument(chatId, partFile, caption)
+                parts += DrivePart(msgId = message.id, size = length)
+            } finally {
+                if (partCount > 1) withContext(Dispatchers.IO) { partFile.delete() }
+            }
+            offset += length
+        }
+        val (kind, mime) = kindAndMime(name)
+        val thumbId = runCatching { uploadThumbnail(chatId, source, kind) }.getOrNull()
+        val now = System.currentTimeMillis()
+        return DriveEntry(
+            id = "m${parts.first().msgId}",
+            folder = folder,
+            name = name,
+            mime = mime,
+            kind = kind,
+            size = total,
+            msgId = parts.first().msgId,
+            thumbMsgId = thumbId,
+            createdAt = now,
+            modifiedAt = now,
+            deleted = false,
+            parts = parts,
+        )
+    }
+
+    /** The newest upload of a name replaces older copies in the same folder. */
+    private fun DriveIndex.withUploaded(entry: DriveEntry): DriveIndex {
+        val now = entry.modifiedAt
+        val kept = entries.map { old ->
+            if (!old.deleted && old.folder == entry.folder && old.name == entry.name && old.id != entry.id) {
+                old.copy(deleted = true, modifiedAt = now)
+            } else {
+                old
+            }
+        }
+        return copy(entries = kept + entry, version = version.coerceAtLeast(1), updatedAt = now)
+    }
+
+    private suspend fun uploadThumbnail(chatId: Long, source: File, kind: String): Long? =
+        withContext(Dispatchers.IO) {
+            val bitmap = when (kind) {
+                "image" -> decodeSampled(source, THUMB_MAX_SIDE)
+                "video" -> videoFrame(source)
+                else -> null
+            } ?: return@withContext null
+            uploadDir.mkdirs()
+            val file = File(uploadDir, "thumb-${System.nanoTime()}.jpg")
+            try {
+                val ok = FileOutputStream(file).use {
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, THUMB_QUALITY, it)
+                }
+                if (!ok) return@withContext null
+                client.sendDocument(chatId, file, "#vgallery-thumb").id
+            } finally {
+                bitmap.recycle()
+                file.delete()
+            }
+        }
+
+    // ── Downloading and opening ───────────────────────────────────────────────────────────
+
+    /**
+     * Downloads every part (in order) and stitches them into one cache file, so a file larger
+     * than Telegram's limit opens as a single video. Returns the cached file.
+     */
+    suspend fun downloadFile(entryId: String): File {
+        val entry = requireEntry(entryId)
+        val chat = ensureChannel()
+        val expected = if (entry.size > 0) entry.size else entry.totalPartSize()
+        val target = File(mediaDir, "${entry.msgId}-${sanitizeFileName(entry.name)}")
+        if (target.exists() && expected > 0 && target.length() == expected) return target
+        val alreadyCached = if (target.exists()) target.length() else 0L
+
+        val temp = File(target.parentFile, target.name + ".part")
+        _progress.value = TeleDriveProgress("Downloading", entry.name, 0, expected)
+        try {
+            withContext(Dispatchers.IO) {
+                target.parentFile?.mkdirs()
+                FileOutputStream(temp).use { out ->
+                    var written = 0L
+                    for (part in entry.effectiveParts()) {
+                        val message = client.getMessage(chat, part.msgId)
+                        val document = (message.content as? TdApi.MessageDocument)?.document
+                            ?: throw IllegalStateException("Part ${part.msgId} has no file in Telegram.")
+                        val local = client.download(document.document)
+                            ?: throw IllegalStateException("Telegram could not download ${entry.name}.")
+                        local.inputStream().use { it.copyTo(out) }
+                        written += local.length()
+                        _progress.value = TeleDriveProgress(
+                            "Downloading", entry.name, written, maxOf(expected, written),
+                        )
+                    }
+                }
+            }
+            withContext(Dispatchers.IO) {
+                if (!temp.renameTo(target)) {
+                    temp.copyTo(target, overwrite = true)
+                    temp.delete()
+                }
+            }
+            _cacheSize.update { it + (target.length() - alreadyCached).coerceAtLeast(0L) }
+        } finally {
+            _progress.value = null
+            withContext(Dispatchers.IO) { temp.delete() }
+        }
+        return target
+    }
+
+    /**
+     * Reads [length] bytes at global [start] straight from Telegram, one part at a time
+     * (TDLib's downloadFile offset/limit is per part's file id).
+     */
+    suspend fun readRange(entryId: String, start: Long, length: Long): ByteArray {
+        val entry = requireEntry(entryId)
+        val chat = ensureChannel()
+        val out = ByteArrayOutputStream()
+        for (slice in entry.partSlices(start, length)) {
+            val message = client.getMessage(chat, slice.part.msgId)
+            val document = (message.content as? TdApi.MessageDocument)?.document
+                ?: continue
+            val local = client.downloadRange(document.document, slice.partOffset, slice.length)
+                ?: continue
+            withContext(Dispatchers.IO) {
+                RandomAccessFile(local, "r").use { raf ->
+                    raf.seek(slice.partOffset)
+                    val buffer = ByteArray(slice.length.coerceAtMost(RANGE_BUFFER).toInt())
+                    var remaining = slice.length
+                    while (remaining > 0) {
+                        val read = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        remaining -= read
+                    }
+                }
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * The thumbnail of an entry, downloaded automatically: its own thumbnail message, else the
+     * document's Telegram thumbnail, else its embedded minithumbnail preview, else a first frame
+     * of a video that is already downloaded.
+     */
+    suspend fun downloadThumbnail(entryId: String): File? {
+        val entry = _index.value.entries.firstOrNull { it.id == entryId && !it.deleted } ?: return null
+        val target = File(thumbDir, "${entry.msgId}.thumb")
+        if (target.exists() && target.length() > 0) return target
+        val lock = thumbLocks.getOrPut(entry.id) { Mutex() }
+        return lock.withLock {
+            if (target.exists() && target.length() > 0) return@withLock target
+            val chat = ensureChannel()
+            val message = runCatching { client.getMessage(chat, entry.msgId) }.getOrNull()
+            val document = (message?.content as? TdApi.MessageDocument)?.document
+            val telegramThumbnail = document?.thumbnail
+            val thumbnailFile: TdApi.File? = when {
+                entry.thumbMsgId != null -> {
+                    val thumbMessage = runCatching { client.getMessage(chat, entry.thumbMsgId) }.getOrNull()
+                    (thumbMessage?.content as? TdApi.MessageDocument)?.document?.document
+                }
+                telegramThumbnail != null -> telegramThumbnail.file
+                else -> null
+            }
+            if (thumbnailFile != null) {
+                val local = client.download(thumbnailFile) ?: return@withLock null
+                withContext(Dispatchers.IO) {
+                    target.parentFile?.mkdirs()
+                    local.copyTo(target, overwrite = true)
+                }
+                _cacheSize.update { it + target.length() }
+                return@withLock target
+            }
+            // No Telegram thumbnail: the minithumbnail is a tiny blurred JPEG preview.
+            val mini = document?.minithumbnail?.data
+            if (mini != null && mini.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    target.parentFile?.mkdirs()
+                    target.writeBytes(mini)
+                }
+                _cacheSize.update { it + target.length() }
+                return@withLock target
+            }
+            // Last resort for a video already on disk: its first frame.
+            if (entry.kind == "video") return@withLock firstFrame(entry, target)
+            null
+        }
+    }
+
+    /** A folder tile's cover: the thumbnail of the first media inside that folder. */
+    suspend fun downloadFolderCover(folder: String): File? {
+        val base = hostFolder(folder)
+        val prefix = if (base == "/") "/" else "$base/"
+        val inside = _index.value.entries.filter {
+            !it.deleted && hostFolder(it.folder).startsWith(prefix)
+        }
+        val direct = inside.filter { hostFolder(it.folder) == base }
+        val pick = (direct.ifEmpty { inside }).minByOrNull { it.name.lowercase() } ?: return null
+        return downloadThumbnail(pick.id)
+    }
+
+    private suspend fun firstFrame(entry: DriveEntry, target: File): File? =
+        withContext(Dispatchers.IO) {
+            val media = File(mediaDir, "${entry.msgId}-${sanitizeFileName(entry.name)}")
+            if (!media.exists()) return@withContext null
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(media.absolutePath)
+                val frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: return@withContext null
+                target.parentFile?.mkdirs()
+                FileOutputStream(target).use { frame.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+                frame.recycle()
+                _cacheSize.update { it + target.length() }
+                target
+            } catch (_: Exception) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+    // ── Deleting ──────────────────────────────────────────────────────────────────────────
+
+    /** Tombstones entries, then removes every part message and the thumbnail from Telegram. */
+    suspend fun deleteEntries(ids: List<String>): DriveIndex {
+        if (ids.isEmpty()) return _index.value
+        val chat = ensureChannel()
+        var index = loadIndex()
+        val now = System.currentTimeMillis()
+        val messageIds = mutableListOf<Long>()
+        index = index.copy(
+            entries = index.entries.map { entry ->
+                if (entry.id in ids && !entry.deleted) {
+                    entry.effectiveParts().forEach { messageIds += it.msgId }
+                    entry.thumbMsgId?.let { messageIds += it }
+                    entry.copy(deleted = true, modifiedAt = now)
+                } else {
+                    entry
+                }
+            },
+        )
+        if (messageIds.isEmpty()) return index
+        runCatching { client.deleteMessages(chat, messageIds.toLongArray()) }
+        return saveIndex(index)
+    }
+
+    // ── Helpers ────────────────────────────────────────────────────────────────────────────
+
+    private fun requireEntry(entryId: String): DriveEntry =
+        _index.value.entries.firstOrNull { it.id == entryId && !it.deleted }
+            ?: throw IllegalStateException("That file is no longer in TeleDrive.")
+
+    private fun readLocalIndex(): DriveIndex =
+        runCatching { DriveIndex.parse(indexFile.readText()) }.getOrNull() ?: DriveIndex()
+
+    private fun writeLocalIndex(index: DriveIndex) {
+        indexFile.parentFile?.mkdirs()
+        indexFile.writeText(index.toJson())
+    }
+
+    private fun displayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
+
+    private fun treeDisplayName(treeUri: Uri): String? = runCatching {
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(
+            treeUri, DocumentsContract.getTreeDocumentId(treeUri),
+        )
+        context.contentResolver.query(
+            docUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null,
+        )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }.getOrNull()
+
+    private fun collectTree(
+        treeUri: Uri,
+        parentDocId: String,
+        relative: String,
+        out: MutableList<Pair<Uri, String>>,
+    ) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                val mime = cursor.getString(2) ?: ""
+                val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val next = if (relative.isEmpty()) name else "$relative/$name"
+                    collectTree(treeUri, docId, next, out)
+                } else {
+                    out += childUri to relative
+                }
+            }
+        }
+    }
+
+    private fun copyToUploadDir(uri: Uri, name: String): File? = runCatching {
+        uploadDir.mkdirs()
+        val target = File(uploadDir, "${System.nanoTime()}-${sanitizeFileName(name)}")
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: error("Cannot read $uri")
+        stream.use { input -> target.outputStream().use { input.copyTo(it) } }
+        target
+    }.getOrNull()
+
+    /** Copies [length] bytes of [source] starting at [offset] into [target]. */
+    private fun copyRange(source: File, offset: Long, length: Long, target: File) {
+        RandomAccessFile(source, "r").use { input ->
+            input.seek(offset)
+            FileOutputStream(target).use { out ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var remaining = length
+                while (remaining > 0) {
+                    val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    remaining -= read
+                }
+            }
+        }
+    }
+
+    private fun decodeSampled(file: File, maxSide: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+        return BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    }
+
+    private fun videoFrame(file: File): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.scaled(THUMB_MAX_SIDE)
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun Bitmap.scaled(maxSide: Int): Bitmap {
+        val longest = maxOf(width, height)
+        if (longest <= maxSide) return this
+        val scale = maxSide.toFloat() / longest
+        return Bitmap.createScaledBitmap(
+            this,
+            (width * scale).toInt().coerceAtLeast(1),
+            (height * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+    }
+
+    companion object {
+        const val CHANNEL_TITLE = "VGallery Drive"
+        const val CHANNEL_ABOUT =
+            "VGallery TeleDrive storage. Do not delete messages here. #vgallery-teledrive-v1"
+        const val INDEX_FILE_NAME = "vgallery-indice.json"
+        const val INDEX_CAPTION = "#vgallery-teledrive-v1 index"
+        const val POLL_INTERVAL_MS = 12_000L
+
+        /** Telegram refuses files over 2 GB; each part stays under 1.9 GB. */
+        const val MAX_PART_BYTES = 1900L * 1024 * 1024
+
+        private const val THUMB_MAX_SIDE = 320
+        private const val THUMB_QUALITY = 80
+        private const val RANGE_BUFFER = 1L shl 20
+    }
+}

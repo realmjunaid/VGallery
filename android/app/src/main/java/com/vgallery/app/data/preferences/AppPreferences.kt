@@ -89,6 +89,11 @@ class AppPreferences @Inject constructor(
         val POPUP_SITE_HOSTS = stringSetPreferencesKey("popup_site_hosts")
         val TAG_FOLDERS_JSON = stringPreferencesKey("tag_folders_json")
         val BROWSER_SAVED_PAGES = stringPreferencesKey("browser_saved_pages_json")
+        // Telegram / TeleDrive. api_hash and the TDLib database key are stored encrypted
+        // (TelegramSecretCipher, Android Keystore AES-GCM), never as plain text.
+        val TELEGRAM_API_ID = stringPreferencesKey("telegram_api_id")
+        val TELEGRAM_API_HASH = stringPreferencesKey("telegram_api_hash")
+        val TELEGRAM_DATABASE_KEY = stringPreferencesKey("telegram_database_key")
     }
 
     /** The stored preferences; an `IOException` while reading yields empty preferences (defaults). */
@@ -461,6 +466,32 @@ class AppPreferences @Inject constructor(
             val known = prefs[Keys.ANIMATED_WEBPS] ?: emptySet()
             prefs[Keys.ANIMATED_WEBPS] = (known intersect presentWebpUris) + animated
         }
+
+    // ── Telegram / TeleDrive ─────────────────────────────────────────────────────────────
+
+    /** The api_id from my.telegram.org (not a secret). */
+    val telegramApiId: Flow<String> = data.map { prefs ->
+        prefs[Keys.TELEGRAM_API_ID] ?: ""
+    }
+
+    /** The api_hash, encrypted by [com.vgallery.app.data.telegram.TelegramSecretCipher]. */
+    val telegramApiHashEncrypted: Flow<String> = data.map { prefs ->
+        prefs[Keys.TELEGRAM_API_HASH] ?: ""
+    }
+
+    /** The TDLib database encryption key, itself encrypted by the Keystore cipher. */
+    val telegramDatabaseKeyEncrypted: Flow<String> = data.map { prefs ->
+        prefs[Keys.TELEGRAM_DATABASE_KEY] ?: ""
+    }
+
+    suspend fun updateTelegramApiId(value: String): Boolean =
+        safeEdit { it[Keys.TELEGRAM_API_ID] = value.trim() }
+
+    suspend fun updateTelegramApiHashEncrypted(value: String): Boolean =
+        safeEdit { it[Keys.TELEGRAM_API_HASH] = value }
+
+    suspend fun updateTelegramDatabaseKeyEncrypted(value: String): Boolean =
+        safeEdit { it[Keys.TELEGRAM_DATABASE_KEY] = value }
 }
 
 data class RecentFolderInfo(

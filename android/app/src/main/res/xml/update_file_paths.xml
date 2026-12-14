@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The only path this app ever exposes to another app: the updater's own cache folder, which holds
-  the downloaded (and signature-verified) release APK while Android's package installer reads it.
+  Paths this app ever exposes to another app through its FileProvider: the updater's cache
+  folder, which holds the downloaded (and signature-verified) release APK while Android's
+  package installer reads it, and the TeleDrive download cache, handed to VGallery's own
+  ViewMediaActivity (with a one-shot read grant) when a Telegram file is opened.
   Nothing else on the device, and no user media, is reachable through the provider.
 -->
 <paths>
     <cache-path name="updates" path="updates/" />
+    <cache-path name="teldrive" path="teldrive-media/" />
 </paths>

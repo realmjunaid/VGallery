@@ -709,6 +709,15 @@ fn extension_name(extension: &ICoreWebView2BrowserExtension) -> String {
     }
 }
 
+/// Extensions WebView2 loads by itself. They cannot really be removed (the
+/// runtime brings them back), so the app hides them from the list.
+fn is_builtin_extension(id: &str, name: &str) -> bool {
+    const EDGE_PDF_VIEWER: &str = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
+    id == EDGE_PDF_VIEWER
+        || name == "Microsoft Edge PDF Viewer"
+        || name == "Microsoft Clipboard Extension"
+}
+
 fn read_extensions(
     list: Option<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2BrowserExtensionList>,
     folders: &HashMap<String, String>,
@@ -724,13 +733,17 @@ fn read_extensions(
         let mut enabled = BOOL::default();
         unsafe { extension.IsEnabled(&mut enabled) }.map_err(|e| e.to_string())?;
         let id = extension_id(&extension).unwrap_or_default();
+        let name = extension_name(&extension);
+        if is_builtin_extension(&id, &name) {
+            continue;
+        }
         let (icon, options) = match folders.get(&id) {
             Some(folder) => manifest_details(folder, &id),
             None => (None, None),
         };
         items.push(BrowserExtensionInfo {
             id,
-            name: extension_name(&extension),
+            name,
             enabled: enabled.as_bool(),
             icon,
             options,

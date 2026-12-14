@@ -6,6 +6,8 @@ import com.vgallery.app.ui.theme.IconButton
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -30,15 +32,20 @@ import androidx.compose.ui.platform.LocalContext
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.vgallery.app.data.model.MediaItem
 import com.vgallery.app.data.repository.FolderLoadError
 import com.vgallery.app.data.repository.displayMessage
+import com.vgallery.app.ui.common.ContextMenuItem
+import com.vgallery.app.ui.common.ContextMenuSheet
 import com.vgallery.app.ui.common.FolderAccessLost
+import com.vgallery.app.ui.common.PropertiesSheet
+import com.vgallery.app.ui.common.shareUris
 import com.vgallery.app.ui.theme.*
 import com.vgallery.app.util.thumbnail.videoThumbnailRequest
 
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun FolderMediaGridScreen(
     folderUri: Uri,
@@ -46,12 +53,18 @@ fun FolderMediaGridScreen(
     onBack: () -> Unit,
     onMediaClick: (Int, Boolean) -> Unit,
     onOpenOtherFolder: (Uri) -> Unit = {},
+    /** "Sync to TeleDrive" from a long-press menu; disabled with a reason while null. */
+    onSyncToTeleDrive: ((List<Uri>) -> Unit)? = null,
     viewModel: FolderGridViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val gridState = rememberLazyGridState()
     val currentOnOpenOtherFolder by rememberUpdatedState(onOpenOtherFolder)
+    val context = LocalContext.current
+    // The tile whose long-press menu is open, and the item whose details are showing.
+    var menuItem by remember { mutableStateOf<MediaItem?>(null) }
+    var infoItem by remember { mutableStateOf<MediaItem?>(null) }
 
     LaunchedEffect(folderUri) {
         viewModel.loadMedia(folderUri)
@@ -181,12 +194,15 @@ fun FolderMediaGridScreen(
                         modifier = Modifier
                             .aspectRatio(1f)
                             .background(Color.DarkGray)
-                            .clickable {
-                                onMediaClick(
-                                    MediaIndexMapping.gridTapToFullIndex(uiState.mediaItems, isLandscapeMode, index),
-                                    isLandscapeMode
-                                )
-                            }
+                            .combinedClickable(
+                                onClick = {
+                                    onMediaClick(
+                                        MediaIndexMapping.gridTapToFullIndex(uiState.mediaItems, isLandscapeMode, index),
+                                        isLandscapeMode
+                                    )
+                                },
+                                onLongClick = { menuItem = item }
+                            )
                     ) {
                         if (item.isVideo) {
                             // Placeholder under the thumbnail: visible while it loads and if it fails.
@@ -198,7 +214,6 @@ fun FolderMediaGridScreen(
                                     .align(Alignment.Center)
                                     .size(32.dp)
                             )
-                            val context = LocalContext.current
                             val request = remember(item.uri, item.size, item.dateModified, item.supportsThumbnail) {
                                 videoThumbnailRequest(context, item, cacheOnly = false, crossfade = true)
                             }
@@ -256,5 +271,70 @@ fun FolderMediaGridScreen(
                 }
             }
         }
+    }
+
+    // Long-press menu: the same actions the Windows app offers on a file, minus the ones that
+    // belong to the device gallery's MediaStore rows (this grid holds SAF documents).
+    menuItem?.let { item ->
+        ContextMenuSheet(
+            title = item.name,
+            subtitle = listOf(
+                if (item.isVideo) "Video" else "Photo",
+                if (item.size > 0L) formatDocumentBytes(item.size) else null
+            ).filterNotNull().joinToString(" · "),
+            items = listOf(
+                ContextMenuItem(
+                    label = "Sync to TeleDrive",
+                    icon = Icons.Outlined.CloudUpload,
+                    enabled = onSyncToTeleDrive != null,
+                    subtitle = if (onSyncToTeleDrive == null) "Connect Telegram in TeleDrive first" else null,
+                    onClick = { onSyncToTeleDrive?.invoke(listOf(item.uri)) },
+                ),
+                ContextMenuItem(
+                    label = "Share",
+                    icon = Icons.Outlined.Share,
+                    onClick = { shareUris(context, listOf(item.uri), listOf(item.mimeType)) },
+                ),
+                ContextMenuItem(
+                    label = "Properties",
+                    icon = Icons.Outlined.Info,
+                    onClick = { infoItem = item },
+                ),
+            ),
+            onDismissRequest = { menuItem = null },
+        )
+    }
+
+    infoItem?.let { item ->
+        PropertiesSheet(
+            title = item.name,
+            rows = listOf(
+                "Type" to (if (item.isVideo) "Video" else "Photo"),
+                "MIME type" to item.mimeType.ifBlank { "Unknown" },
+                "Size" to if (item.size > 0L) formatDocumentBytes(item.size) else "Unknown",
+                "Modified" to formatDocumentDate(item.dateModified),
+                "Path" to item.uri.toString(),
+            ),
+            onDismissRequest = { infoItem = null },
+        )
+    }
+}
+
+/** "2.4 MB" style sizes for SAF documents, which carry their own byte counts. */
+private fun formatDocumentBytes(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024))
+    else -> String.format(java.util.Locale.US, "%.2f GB", bytes / (1024.0 * 1024 * 1024))
+}
+
+/** "12 May 2025, 14:30" for a SANE epoch-millisecond timestamp; "Unknown" when absent. */
+private fun formatDocumentDate(epochMillis: Long): String {
+    if (epochMillis <= 0L) return "Unknown"
+    return try {
+        java.text.SimpleDateFormat("dd MMM yyyy, HH:mm", java.util.Locale.getDefault())
+            .format(java.util.Date(epochMillis))
+    } catch (_: Exception) {
+        "Unknown"
     }
 }

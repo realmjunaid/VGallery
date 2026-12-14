@@ -1,0 +1,719 @@
+package com.vgallery.app.ui.teldrive
+
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.compose.AsyncImage
+import com.vgallery.app.data.telegram.DriveEntry
+import com.vgallery.app.data.telegram.DriveTag
+import com.vgallery.app.data.telegram.TelegramClient
+import com.vgallery.app.data.telegram.folderChildren
+import com.vgallery.app.data.telegram.folderParts
+import com.vgallery.app.data.telegram.formatDriveSize
+import com.vgallery.app.data.telegram.parentFolder
+import com.vgallery.app.ui.external.ViewMediaActivity
+import com.vgallery.app.ui.theme.Black
+import com.vgallery.app.ui.theme.Button
+import com.vgallery.app.ui.theme.ErrorRed
+import com.vgallery.app.ui.theme.IconButton
+import com.vgallery.app.ui.theme.OnAccent
+import com.vgallery.app.ui.theme.SurfaceElevated
+import com.vgallery.app.ui.theme.SurfaceVariant
+import com.vgallery.app.ui.theme.TextButton
+import com.vgallery.app.ui.theme.TextDisabled
+import com.vgallery.app.ui.theme.TextMuted
+import com.vgallery.app.ui.theme.TextPrimary
+import com.vgallery.app.ui.theme.TextSecondary
+import com.vgallery.app.ui.theme.Violet400
+import com.vgallery.app.ui.theme.Violet500
+import java.io.File
+import kotlin.math.roundToInt
+
+private enum class TeleDriveTab(val label: String, val kind: String) {
+    PHOTOS("Photos", "image"),
+    VIDEOS("Videos", "video"),
+}
+
+/**
+ * TeleDrive: the Telegram-backed library. Signed out it shows a connection card; signed in it
+ * browses the shared index as Photos | Videos, with folder breadcrumbs, tag chips and a grid of
+ * thumbnails. The index is polled from the channel while this is visible, so a change made on
+ * Windows appears here within one interval.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TeleDriveScreen(
+    onBack: () -> Unit,
+    onOpenSettings: () -> Unit = {},
+    viewModel: TeleDriveViewModel = hiltViewModel(),
+) {
+    val context = LocalContext.current
+    val auth by viewModel.authState.collectAsStateWithLifecycle()
+    val account by viewModel.accountName.collectAsStateWithLifecycle()
+    val channel by viewModel.channelTitle.collectAsStateWithLifecycle()
+    val index by viewModel.index.collectAsStateWithLifecycle()
+    val progress by viewModel.progress.collectAsStateWithLifecycle()
+    val error by viewModel.error.collectAsStateWithLifecycle()
+    val cacheSize by viewModel.cacheSize.collectAsStateWithLifecycle()
+    val cacheGeneration by viewModel.cacheGeneration.collectAsStateWithLifecycle()
+
+    var tab by rememberSaveable { mutableStateOf(TeleDriveTab.PHOTOS) }
+    var folder by rememberSaveable { mutableStateOf("/") }
+    var tagId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleteTarget by remember { mutableStateOf<DriveEntry?>(null) }
+    var confirmClearCache by remember { mutableStateOf(false) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) viewModel.uploadUris(uris, folder)
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) viewModel.uploadFolder(uri, folder)
+    }
+
+    LaunchedEffect(Unit) { viewModel.start() }
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is TeleDriveEvent.OpenMedia -> runCatching {
+                    val uri = FileProvider.getUriForFile(
+                        context, "${context.packageName}.fileprovider", event.file,
+                    )
+                    context.startActivity(
+                        Intent(context, ViewMediaActivity::class.java).apply {
+                            action = Intent.ACTION_VIEW
+                            data = uri
+                            type = event.mime
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    )
+                }.onFailure {
+                    Toast.makeText(context, "Could not open the file", Toast.LENGTH_SHORT).show()
+                }
+                is TeleDriveEvent.Message ->
+                    Toast.makeText(context, event.text, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    Scaffold(
+        containerColor = Black,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "TeleDrive",
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = "Back",
+                            tint = TextPrimary,
+                        )
+                    }
+                },
+                actions = {
+                    if (auth is TelegramClient.AuthState.Ready) {
+                        IconButton(onClick = { folderPicker.launch(null) }) {
+                            Icon(Icons.Outlined.CreateNewFolder, contentDescription = "Sync folder", tint = Violet400)
+                        }
+                        IconButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                            Icon(Icons.Outlined.Upload, contentDescription = "Upload files", tint = Violet400)
+                        }
+                        IconButton(onClick = viewModel::refresh) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh", tint = Violet400)
+                        }
+                    }
+                },
+                windowInsets = WindowInsets.statusBars,
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+            )
+        },
+    ) { padding ->
+        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            if (auth !is TelegramClient.AuthState.Ready) {
+                ConnectCard(
+                    state = auth,
+                    onOpenSettings = onOpenSettings,
+                    onRetry = viewModel::retry,
+                )
+            } else {
+                AccountBar(
+                    name = account,
+                    channel = channel,
+                    onSignOut = viewModel::signOut,
+                )
+                CacheRow(
+                    cacheSize = cacheSize,
+                    onClear = { confirmClearCache = true },
+                )
+                TabRow(selected = tab, onSelect = { tab = it; tagId = null })
+                Spacer(Modifier.height(8.dp))
+                Breadcrumbs(folder = folder, onOpen = { folder = it })
+                TagChips(
+                    tags = index.tags.filter { !it.deleted },
+                    selected = tagId,
+                    onSelect = { tagId = it },
+                )
+                Spacer(Modifier.height(4.dp))
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 104.dp),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    val subfolders = folderChildren(index, folder)
+                    val entries = viewModel.entries(folder, tab.kind, tagId)
+                    if (folder != "/") {
+                        item(key = "up") {
+                            FolderTile(name = "Up", icon = Icons.AutoMirrored.Outlined.ArrowBack) {
+                                folder = parentFolder(folder)
+                            }
+                        }
+                    }
+                    items(subfolders, key = { "folder:$it" }) { path ->
+                        FolderTile(
+                            name = folderParts(path).lastOrNull() ?: path,
+                            cover = { viewModel.folderCover(path) },
+                            cacheGeneration = cacheGeneration,
+                        ) { folder = path }
+                    }
+                    items(entries, key = { it.id }) { entry ->
+                        MediaTile(
+                            entry = entry,
+                            cacheGeneration = cacheGeneration,
+                            thumbnail = { viewModel.thumbnail(entry) },
+                            onOpen = { viewModel.open(entry) },
+                            onDelete = { deleteTarget = entry },
+                        )
+                    }
+                    if (subfolders.isEmpty() && entries.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            EmptyLibrary()
+                        }
+                    }
+                    if (progress != null) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            ProgressBar(progress!!)
+                        }
+                    }
+                }
+            }
+            error?.let { message ->
+                ErrorBanner(message = message, onDismiss = viewModel::clearError)
+            }
+        }
+    }
+
+    deleteTarget?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = SurfaceVariant,
+            title = { Text("Delete \"${entry.name}\"?", color = TextPrimary) },
+            text = {
+                Text(
+                    "Removes every part of the file from Telegram too. Other devices lose it on their next sync.",
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.delete(entry)
+                    deleteTarget = null
+                }) {
+                    Text("Delete", color = ErrorRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
+    }
+
+    if (confirmClearCache) {
+        AlertDialog(
+            onDismissRequest = { confirmClearCache = false },
+            containerColor = SurfaceVariant,
+            title = { Text("Clear TeleDrive cache?", color = TextPrimary) },
+            text = {
+                Text(
+                    "Downloaded photos, videos and thumbnails are removed from this device. " +
+                        "The TeleDrive index and the files in Telegram are not touched.",
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.clearCache()
+                    confirmClearCache = false
+                }) {
+                    Text("Clear", color = ErrorRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearCache = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun CacheRow(cacheSize: Long, onClear: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Cache ${formatDriveSize(cacheSize)}", color = TextMuted, fontSize = 11.sp)
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = onClear, enabled = cacheSize > 0) {
+            Text(
+                text = "Clear cache",
+                color = if (cacheSize > 0) Violet400 else TextDisabled,
+                fontSize = 11.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConnectCard(
+    state: TelegramClient.AuthState,
+    onOpenSettings: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    val title: String
+    val body: String
+    val canRetry = state is TelegramClient.AuthState.Failed || state is TelegramClient.AuthState.Closed
+    when (state) {
+        is TelegramClient.AuthState.Idle -> {
+            title = "Connect Telegram"
+            body = "Add the api_id and api_hash from my.telegram.org in Settings, then sign in."
+        }
+        is TelegramClient.AuthState.Starting,
+        is TelegramClient.AuthState.WaitTdlibParameters -> {
+            title = "Connecting…"
+            body = "Telegram is starting."
+        }
+        is TelegramClient.AuthState.WaitPhoneNumber -> {
+            title = "Sign in to Telegram"
+            body = "Enter your phone number in Settings; the code arrives in your Telegram app."
+        }
+        is TelegramClient.AuthState.WaitCode -> {
+            title = "Enter the login code"
+            body = state.phoneNumber?.let { "Telegram sent a code for $it." }
+                ?: "Telegram sent you a login code."
+        }
+        is TelegramClient.AuthState.WaitPassword -> {
+            title = "Two-step verification"
+            body = state.hint?.let { "Your password hint: $it" } ?: "Enter your Telegram password."
+        }
+        is TelegramClient.AuthState.WaitOtherDevice -> {
+            title = "Confirm on another device"
+            body = state.message
+        }
+        is TelegramClient.AuthState.Ready -> {
+            title = "Connected"
+            body = ""
+        }
+        is TelegramClient.AuthState.LoggingOut -> {
+            title = "Signing out…"
+            body = "Telegram is closing this session."
+        }
+        is TelegramClient.AuthState.Closed -> {
+            title = "Signed out"
+            body = "Sign in again from Settings to browse TeleDrive."
+        }
+        is TelegramClient.AuthState.Failed -> {
+            title = "Telegram is unavailable"
+            body = state.message
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(Icons.Outlined.Cloud, contentDescription = null, tint = Violet400, modifier = Modifier.size(40.dp))
+        Spacer(Modifier.height(12.dp))
+        Text(title, color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Text(body, color = TextMuted, fontSize = 12.sp, lineHeight = 17.sp)
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onOpenSettings) { Text("Open Telegram settings") }
+        if (canRetry) {
+            Spacer(Modifier.height(4.dp))
+            TextButton(onClick = onRetry) { Text("Retry", color = Violet400) }
+        }
+    }
+}
+
+@Composable
+private fun AccountBar(name: String?, channel: String?, onSignOut: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .background(Violet500)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(name ?: "Telegram", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = " · ${channel ?: "VGallery Drive"}",
+            color = TextMuted,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = onSignOut) { Text("Sign out", color = TextSecondary, fontSize = 11.sp) }
+    }
+}
+
+@Composable
+private fun TabRow(selected: TeleDriveTab, onSelect: (TeleDriveTab) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        TeleDriveTab.entries.forEach { tab ->
+            val active = tab == selected
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .background(if (active) Violet500 else SurfaceElevated)
+                    .clickable { onSelect(tab) }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = tab.label,
+                    color = if (active) OnAccent else TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Breadcrumbs(folder: String, onOpen: (String) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Crumb("TeleDrive") { onOpen("/") }
+        var path = ""
+        folderParts(folder).forEach { part ->
+            path = "$path/$part"
+            val target = path
+            Text("/", color = TextDisabled, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp))
+            Crumb(part) { onOpen(target) }
+        }
+    }
+}
+
+@Composable
+private fun Crumb(label: String, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = TextSecondary,
+        fontSize = 12.sp,
+        modifier = Modifier.clickable(onClick = onClick).padding(vertical = 6.dp),
+    )
+}
+
+@Composable
+private fun TagChips(tags: List<DriveTag>, selected: String?, onSelect: (String?) -> Unit) {
+    if (tags.isEmpty()) return
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Chip("All", active = selected == null) { onSelect(null) }
+        tags.forEach { tag ->
+            Chip(tag.name, active = selected == tag.id) {
+                onSelect(if (selected == tag.id) null else tag.id)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Chip(label: String, active: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .background(if (active) Violet500 else Color.Transparent)
+            .border(1.dp, if (active) Violet500 else SurfaceElevated)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (active) OnAccent else TextSecondary,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+@Composable
+private fun MediaTile(
+    entry: DriveEntry,
+    cacheGeneration: Int,
+    thumbnail: suspend () -> File?,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    // Keyed on the cache generation too: after Clear cache every tile downloads again.
+    val thumb by produceState<File?>(
+        initialValue = null,
+        entry.id,
+        cacheGeneration,
+    ) { value = thumbnail() }
+    Column(Modifier.fillMaxWidth()) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).background(SurfaceVariant)) {
+            val local = thumb
+            if (local != null) {
+                AsyncImage(
+                    model = Uri.fromFile(local),
+                    contentDescription = entry.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    imageVector = if (entry.kind == "video") Icons.Outlined.Movie else Icons.Outlined.Image,
+                    contentDescription = null,
+                    tint = TextDisabled,
+                    modifier = Modifier.align(Alignment.Center).size(30.dp),
+                )
+            }
+            Box(Modifier.matchParentSize().clickable(onClick = onOpen))
+            if (entry.kind == "video") {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+            }
+            IconButton(onClick = onDelete, modifier = Modifier.align(Alignment.TopEnd).size(32.dp)) {
+                Icon(
+                    Icons.Outlined.MoreVert,
+                    contentDescription = "More",
+                    tint = TextPrimary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        Text(
+            text = entry.name,
+            color = TextPrimary,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Text(formatDriveSize(entry.size), color = TextMuted, fontSize = 10.sp)
+    }
+}
+
+@Composable
+private fun FolderTile(
+    name: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector = Icons.Outlined.Folder,
+    cover: (suspend () -> File?)? = null,
+    cacheGeneration: Int = 0,
+    onClick: () -> Unit,
+) {
+    val coverFile by produceState<File?>(
+        initialValue = null,
+        name,
+        cacheGeneration,
+    ) { value = cover?.invoke() }
+    Column(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(1f).background(SurfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            val local = coverFile
+            if (local != null) {
+                AsyncImage(
+                    model = Uri.fromFile(local),
+                    contentDescription = name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(3.dp)
+                ) {
+                    Icon(Icons.Outlined.Folder, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                }
+            } else {
+                Icon(icon, contentDescription = null, tint = Violet400, modifier = Modifier.size(32.dp))
+            }
+        }
+        Text(
+            text = name,
+            color = TextPrimary,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Text("Folder", color = TextMuted, fontSize = 10.sp)
+    }
+}
+
+@Composable
+private fun EmptyLibrary() {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("Nothing here yet.", color = TextSecondary, fontSize = 13.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Use the upload or folder button to send files to Telegram.",
+            color = TextMuted,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+@Composable
+private fun ProgressBar(progress: com.vgallery.app.data.telegram.TeleDriveProgress) {
+    val fraction = if (progress.total > 0) {
+        (progress.done.toFloat() / progress.total).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Row(Modifier.fillMaxWidth()) {
+            Text(
+                text = "${progress.phase} ${progress.name}",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (progress.total > 0) {
+                Text("${(fraction * 100).roundToInt()}%", color = TextMuted, fontSize = 11.sp)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        LinearProgressIndicator(
+            progress = { fraction },
+            color = Violet500,
+            trackColor = SurfaceElevated,
+            modifier = Modifier.fillMaxWidth().height(3.dp),
+        )
+    }
+}
+
+@Composable
+private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().background(SurfaceVariant).padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(message, color = ErrorRed, fontSize = 11.sp, modifier = Modifier.weight(1f))
+        TextButton(onClick = onDismiss) { Text("Dismiss", color = TextSecondary, fontSize = 11.sp) }
+    }
+}

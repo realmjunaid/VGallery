@@ -9,6 +9,10 @@ import {
   installWindowsUpdate,
   openUrl,
   revealInExplorer,
+  telegramCacheClear,
+  telegramCacheSize,
+  telegramConfigSave,
+  telegramStatus,
   type AppInfo,
   type Library,
   type UpdateProgress,
@@ -1038,6 +1042,68 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     ),
   );
 
+  const telegramSection = section(
+    "Telegram",
+    h(
+      "div",
+      { class: "setting-block" },
+      h(
+        "p",
+        { class: "setting-note" },
+        "TeleDrive keeps your photos and videos in your own Telegram account. Create an app at my.telegram.org and paste its api_id and api_hash here, then connect from the TeleDrive tab.",
+      ),
+      (() => {
+        const apiId = h("input", {
+          class: "search-input",
+          type: "text",
+          placeholder: "api_id",
+          spellcheck: "false",
+        }) as HTMLInputElement;
+        const apiHash = h("input", {
+          class: "search-input",
+          type: "password",
+          placeholder: "api_hash",
+          spellcheck: "false",
+        }) as HTMLInputElement;
+        void telegramStatus()
+          .then((status) => {
+            apiId.value = status.apiId;
+            apiHash.placeholder = status.apiHashSet ? "Saved (enter to replace)" : "api_hash";
+          })
+          .catch(() => undefined);
+        return h(
+          "div",
+          { class: "setting-fields" },
+          h("label", { class: "field-label" }, "api_id"),
+          apiId,
+          h("label", { class: "field-label" }, "api_hash"),
+          apiHash,
+          h(
+            "div",
+            { class: "inline-actions" },
+            h(
+              "button",
+              {
+                class: "btn btn-primary",
+                type: "button",
+                onclick: () => {
+                  telegramConfigSave(apiId.value, apiHash.value)
+                    .then((status) => {
+                      toast("Telegram key saved");
+                      apiHash.value = "";
+                      apiHash.placeholder = status.apiHashSet ? "Saved (enter to replace)" : "api_hash";
+                    })
+                    .catch((error) => toast(String(error), "error"));
+                },
+              },
+              "Save key",
+            ),
+          ),
+        );
+      })(),
+    ),
+  );
+
   const body = h(
     "div",
     { class: "settings-body" },
@@ -1046,6 +1112,7 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     librarySection,
     tagsSection,
     downloadsSection,
+    telegramSection,
     backupSection,
     trashSection,
     updatesSection,

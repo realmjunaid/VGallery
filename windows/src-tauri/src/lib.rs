@@ -20,6 +20,7 @@ mod browser;
 mod download;
 mod gallery_album;
 mod mega;
+mod telegram;
 mod update;
 
 // ---------------------------------------------------------------------------
@@ -1335,12 +1336,35 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_dialog::init());
+        .plugin(tauri_plugin_dialog::init())
+        // TeleDrive streams media straight from Telegram:
+        // http://tgstream.localhost/<msg_id>/<file name>
+        .register_asynchronous_uri_scheme_protocol("tgstream", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let uri = request.uri().clone();
+            let range = request
+                .headers()
+                .get("range")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string());
+            tauri::async_runtime::spawn(async move {
+                let response = match telegram::scheme_response(&app, &uri, range.as_deref()).await {
+                    Ok(response) => response,
+                    Err(error) => tauri::http::Response::builder()
+                        .status(404)
+                        .header("Content-Type", "text/plain")
+                        .body(error.into_bytes())
+                        .unwrap(),
+                };
+                responder.respond(response);
+            });
+        });
 
     builder
         .manage(AppState::default())
         .manage(download::DownloadState::default())
         .manage(browser::PopupState::default())
+        .manage(telegram::TelegramState::default())
         .manage(LaunchState {
             file: Mutex::new(launch_file),
         })
@@ -1411,6 +1435,24 @@ pub fn run() {
             browser::popup_close,
             browser::popup_bounds_get,
             browser::popup_bounds_reset,
+            telegram::tg_config_save,
+            telegram::tg_status,
+            telegram::tg_login_start,
+            telegram::tg_login_code,
+            telegram::tg_login_password,
+            telegram::tg_logout,
+            telegram::tg_channel_ensure,
+            telegram::tg_channels_list,
+            telegram::tg_channel_set,
+            telegram::tg_channel_reset,
+            telegram::tg_index_get,
+            telegram::tg_index_save,
+            telegram::tg_upload,
+            telegram::tg_download,
+            telegram::tg_thumb,
+            telegram::tg_delete,
+            telegram::tg_cache_clear,
+            telegram::tg_cache_size,
         ])
         .run(tauri::generate_context!())
         .expect("VGallery failed to start");

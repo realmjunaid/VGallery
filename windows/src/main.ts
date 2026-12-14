@@ -39,9 +39,10 @@ import { openBrowserUrl, renderBrowser } from "./views/browser";
 import { renderDownloads } from "./views/downloads";
 import { openFeed, type FeedHandle } from "./views/feed";
 import { renderSettings } from "./views/settings";
+import { renderTeleDrive, syncPathsToTeleDrive } from "./views/teldrive";
 import { renderTrash } from "./views/trash";
 
-type Tab = "photos" | "videos" | "browser" | "downloads";
+type Tab = "photos" | "videos" | "teldrive" | "browser" | "downloads";
 type LibraryTab = "photos" | "videos";
 
 type View =
@@ -68,6 +69,7 @@ let feedHandle: FeedHandle | null = null;
 let seenFolders = loadSeen();
 let downloadsCleanup: (() => void) | null = null;
 let browserCleanup: (() => void) | null = null;
+let teldriveCleanup: (() => void) | null = null;
 let viewToken = 0;
 const scrollMemory = new Map<string, number>();
 
@@ -321,6 +323,163 @@ function openFile(path: string): void {
   void openExternal(path).catch((error) => toast(String(error), "error"));
 }
 
+/** Upload a copy of these paths to TeleDrive. Local files are left alone. */
+async function syncPaths(paths: string[], folder = "/"): Promise<void> {
+  if (paths.length === 0) return;
+  toast("Syncing to TeleDrive…");
+  try {
+    await syncPathsToTeleDrive(paths, folder);
+    toast(`${paths.length} item(s) synced`);
+  } catch (error) {
+    toast(String(error), "error");
+  }
+}
+
+interface ContextMenuEntry {
+  label: string;
+  icon: IconName;
+  action: () => void;
+  danger?: boolean;
+}
+
+/** Small right-click menu shared by folder cards, grid tiles and list rows. */
+let closeContextMenu: (() => void) | null = null;
+
+function showContextMenu(event: MouseEvent, entries: ContextMenuEntry[], info?: string): void {
+  closeContextMenu?.();
+
+  const menu = h(
+    "div",
+    { class: "context-menu", role: "menu" },
+    info ? h("div", { class: "context-menu-info" }, info) : null,
+    ...entries.map((entry) =>
+      h(
+        "button",
+        {
+          class: `context-menu-item ${entry.danger ? "danger-text" : ""}`.trim(),
+          type: "button",
+          role: "menuitem",
+          onclick: () => {
+            close();
+            entry.action();
+          },
+        },
+        icon(entry.icon, 15),
+        entry.label,
+      ),
+    ),
+  );
+
+  const onOutside = (e: Event) => {
+    if (!menu.contains(e.target as Node)) close();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  };
+  const close = () => {
+    menu.remove();
+    document.removeEventListener("pointerdown", onOutside, true);
+    document.removeEventListener("keydown", onKey, true);
+    if (closeContextMenu === close) closeContextMenu = null;
+  };
+  closeContextMenu = close;
+
+  // Keep the menu on screen near the pointer.
+  menu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
+  menu.style.top = `${Math.min(event.clientY, window.innerHeight - (entries.length * 34 + 50))}px`;
+
+  document.body.append(menu);
+  menu.querySelector<HTMLButtonElement>(".context-menu-item")?.focus({ preventScroll: true });
+  document.addEventListener("pointerdown", onOutside, true);
+  document.addEventListener("keydown", onKey, true);
+}
+
+/** Right-click menu for one photo/video (selection follows it). */
+function showItemMenu(event: MouseEvent, item: MediaItem): void {
+  selected = new Set([item.id]);
+  updateSelection();
+  const size = formatBytes(item.size);
+  const resolution = item.width > 0 && item.height > 0 ? `${item.width} × ${item.height}` : "";
+  showContextMenu(
+    event,
+    [
+      { label: "Sync to TeleDrive", icon: "telegram", action: () => void syncPaths([item.path], `/${item.folder}`) },
+      { label: "Add to tag", icon: "bookmark", action: () => addSelectionToTag() },
+      { label: "Share", icon: "share", action: () => void shareSelected() },
+      { label: "Properties", icon: "info", action: () => showDetails([item]) },
+      { label: "Delete", icon: "trash", danger: true, action: () => void deleteSelected() },
+    ],
+    [kindLabel(item.kind), size, resolution].filter(Boolean).join(" · "),
+  );
+}
+
+/** Right-click menu for a folder card. */
+function showFolderMenu(event: MouseEvent, folder: FolderEntry): void {
+  const isTag = parseTagKey(folder.path) !== null;
+  const stats = folderStats(folder);
+  const isRoot =
+    !isTag &&
+    (library?.roots.some((root) => root.toLowerCase() === folder.path.toLowerCase()) ?? false);
+  const entries: ContextMenuEntry[] = [];
+  if (!isTag) {
+    entries.push({
+      label: "Sync to TeleDrive",
+      icon: "telegram",
+      action: () => void syncPaths([folder.path], "/"),
+    });
+  }
+  entries.push(
+    { label: "Add to tag", icon: "bookmark", action: () => showFolderTagSheet(folder) },
+    {
+      label: "Share",
+      icon: "share",
+      action: () => {
+        void copyText(folder.path);
+        toast("Folder path copied");
+      },
+    },
+    { label: "Properties", icon: "info", action: () => showFolderDetails(folder) },
+  );
+  if (isRoot) {
+    entries.push({
+      label: "Remove from library",
+      icon: "trash",
+      danger: true,
+      action: () => {
+        void askDialog({
+          title: `Remove ${folder.name} from VGallery?`,
+          body: h("p", {}, "The folder and its files stay on disk; VGallery just stops scanning it."),
+          actions: [
+            { label: "Cancel", value: false },
+            { label: "Remove", value: true, danger: true, primary: true },
+          ],
+        }).then((ok) => {
+          if (!ok) return;
+          void removeRoot(folder.path).then(() => refreshLibrary().then(render));
+        });
+      },
+    });
+  } else if (!isTag) {
+    entries.push({
+      label: "Move contents to Trash",
+      icon: "trash",
+      danger: true,
+      action: () => {
+        const real = folderByPath(folder.path);
+        if (real) void trashMediaItems(real.items);
+      },
+    });
+  }
+  showContextMenu(
+    event,
+    entries,
+    `${stats.count} ${plural(stats.count, "item")} · ${formatBytes(stats.size)}`,
+  );
+}
+
 /** Keep the Windows title bar in step with the in-app palette. */
 function syncWindowTheme(): void {
   const theme = resolveTheme(settings.theme);
@@ -379,6 +538,13 @@ function disposeBrowser(): void {
   cleanup();
 }
 
+function disposeTeleDrive(): void {
+  if (!teldriveCleanup) return;
+  const cleanup = teldriveCleanup;
+  teldriveCleanup = null;
+  cleanup();
+}
+
 /** Photos, Videos, Browser, and Downloads share one home place in the history stack. */
 function switchHomeTab(tab: Tab): void {
   if (state.name === "home" && homeTab === tab) return;
@@ -420,6 +586,7 @@ function render(): void {
   viewToken += 1;
   disposeDownloads();
   disposeBrowser();
+  disposeTeleDrive();
   clear(app);
   switch (state.name) {
     case "home":
@@ -461,13 +628,13 @@ function rescanButton(): HTMLButtonElement {
 }
 
 function bottomDock(): HTMLElement {
-  const item = (name: Tab, label: string, iconName: IconName): HTMLElement =>
+  const item = (name: Tab, label: string, iconName: IconName, active = homeTab === name): HTMLElement =>
     h(
       "button",
       {
-        class: `dock-item ${homeTab === name ? "active" : ""}`.trim(),
+        class: `dock-item ${active ? "active" : ""}`.trim(),
         type: "button",
-        "aria-current": homeTab === name ? "page" : "false",
+        "aria-current": active ? "page" : "false",
         onclick: () => switchHomeTab(name),
       },
       icon(iconName, 22),
@@ -477,8 +644,8 @@ function bottomDock(): HTMLElement {
   return h(
     "nav",
     { class: "bottom-dock", "aria-label": "Primary" },
-    item("photos", "Photos", "photos"),
-    item("videos", "Videos", "videos"),
+    item("photos", "Local", "photos", isLibraryTab(homeTab)),
+    item("teldrive", "TeleDrive", "telegram"),
     item("browser", "Browser", "globe"),
     item("downloads", "Downloads", "download"),
   );
@@ -517,6 +684,19 @@ function mountDownloads(content: HTMLElement): void {
   });
 }
 
+function mountTeleDrive(content: HTMLElement): void {
+  const token = viewToken;
+  void renderTeleDrive(content).then((cleanup) => {
+    if (token !== viewToken) {
+      cleanup();
+      return;
+    }
+    teldriveCleanup = cleanup;
+  }).catch((error) => {
+    toast(String(error), "error");
+  });
+}
+
 function renderHome(): void {
   const libraryHome = isLibraryTab(homeTab);
   const shell = h("div", { class: "app-shell has-dock" });
@@ -530,6 +710,7 @@ function renderHome(): void {
 
   if (!isLibraryTab(homeTab)) {
     if (homeTab === "browser") mountBrowser(content);
+    else if (homeTab === "teldrive") mountTeleDrive(content);
     else mountDownloads(content);
     return;
   }
@@ -570,13 +751,37 @@ function renderLibraryHome(content: HTMLElement, tab: LibraryTab): void {
     filterHome();
   });
 
+  const subTabs = h(
+    "div",
+    { class: "segmented", role: "tablist", "aria-label": "Local media" },
+    ...(
+      [
+        ["photos", "Photos"],
+        ["videos", "Videos"],
+      ] as const
+    ).map(([value, label]) =>
+      h(
+        "button",
+        {
+          class: `segment ${tab === value ? "active" : ""}`.trim(),
+          type: "button",
+          role: "tab",
+          "aria-selected": tab === value ? "true" : "false",
+          onclick: () => switchHomeTab(value),
+        },
+        label,
+      ),
+    ),
+  );
+
   const head = h(
     "div",
     { class: "home-head" },
     h(
       "div",
       {},
-      h("h2", {}, tab === "photos" ? "Photos" : "Videos"),
+      h("h2", {}, "Local"),
+      subTabs,
       h(
         "p",
         {},
@@ -739,6 +944,13 @@ function folderCard(
       role: "button",
       dataset: { search: folder.name.toLowerCase() },
       onclick: () => openFolder(folder, tab),
+      oncontextmenu: isTag
+        ? undefined
+        : (event: MouseEvent) => {
+            event.preventDefault();
+            event.stopPropagation();
+            showFolderMenu(event, folder);
+          },
       onkeydown: (event: KeyboardEvent) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
@@ -1141,6 +1353,11 @@ function gridTile(item: MediaItem, index: number, items: MediaItem[]): HTMLEleme
     "aria-label": `${item.name}, ${kindLabel(item.kind)}, ${formatBytes(item.size)}`,
     dataset: { id: item.id },
     onclick: () => activateItem(item, index, items),
+    oncontextmenu: (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      showItemMenu(event, item);
+    },
     onkeydown: (event: KeyboardEvent) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
@@ -1185,6 +1402,11 @@ function listRow(item: MediaItem, index: number, items: MediaItem[]): HTMLElemen
     "aria-label": `${item.name}, ${kindLabel(item.kind)}, ${formatBytes(item.size)}`,
     dataset: { id: item.id },
     onclick: () => activateItem(item, index, items),
+    oncontextmenu: (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      showItemMenu(event, item);
+    },
     onkeydown: (event: KeyboardEvent) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
@@ -1241,6 +1463,12 @@ function buildSelectionBar(): HTMLElement {
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => selectAll() }, icon("check", 16), "All"),
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => void shareSelected() }, icon("share", 16), "Share"),
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => addSelectionToTag() }, icon("bookmark", 16), "Add to tag"),
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => {
+        const items = selectedItems();
+        const folders = new Set(items.map((item) => item.folder));
+        const folder = folders.size === 1 ? `/${[...folders][0]}` : "/";
+        void syncPaths(items.map((item) => item.path), folder);
+      } }, icon("telegram", 16), "Sync to TeleDrive"),
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => showDetails(selectedItems()) }, icon("info", 16), "Details"),
       h("button", { class: "btn btn-ghost danger-text", type: "button", onclick: () => void deleteSelected() }, icon("trash", 16), "Delete"),
       iconButton("close", "Clear selection", () => {
@@ -1372,7 +1600,11 @@ function updateSelection(): void {
 }
 
 async function deleteSelected(): Promise<void> {
-  const items = selectedItems();
+  await trashMediaItems(selectedItems());
+}
+
+/** Confirms, then moves media files to the VGallery Trash. */
+async function trashMediaItems(items: MediaItem[]): Promise<void> {
   if (items.length === 0) return;
   const ok = await askDialog({
     title: `Move ${items.length} ${plural(items.length, "item")} to Trash?`,
@@ -1489,6 +1721,34 @@ async function shareSelected(): Promise<void> {
   );
 }
 
+/** Properties of a folder card: counts, size and where it lives. */
+function showFolderDetails(folder: FolderEntry): void {
+  const stats = folderStats(folder);
+  const isTag = parseTagKey(folder.path) !== null;
+  openSheet("Folder details", () =>
+    h(
+      "div",
+      { class: "sheet-body details" },
+      h(
+        "div",
+        { class: "detail-list" },
+        detailRow("Name", folder.name),
+        detailRow("Type", isTag ? "Tag folder" : "Folder"),
+        detailRow("Items", String(stats.count)),
+        detailRow("Size", formatBytes(stats.size)),
+        isTag
+          ? null
+          : h(
+              "div",
+              { class: "detail-row path-row" },
+              h("span", { class: "detail-label" }, "Path"),
+              h("code", { class: "detail-value path" }, folder.path),
+            ),
+      ),
+    ),
+  );
+}
+
 function showDetails(items: MediaItem[]): void {
   if (items.length === 0) return;
   const single = items.length === 1 ? items[0] : null;
@@ -1507,6 +1767,14 @@ function showDetails(items: MediaItem[]): void {
               detailRow("Name", single.name),
               detailRow("Type", `${kindLabel(single.kind)} · ${single.ext.toUpperCase()}`),
               detailRow("Size", formatBytes(single.size)),
+              single.kind === "image" || single.kind === "video"
+                ? detailRow(
+                    "Resolution",
+                    single.width > 0 && single.height > 0
+                      ? `${single.width} × ${single.height}`
+                      : "Unknown",
+                  )
+                : null,
               detailRow("Modified", formatDate(single.modified)),
               detailRow("Folder", single.folder),
               h(

@@ -73,6 +73,9 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Label
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
@@ -173,6 +176,10 @@ import com.vgallery.app.data.gallery.hasDeviceGalleryPermission
 import com.vgallery.app.data.gallery.groupAlbums
 import com.vgallery.app.data.gallery.isTagAlbumKey
 import com.vgallery.app.data.gallery.tagIdFromAlbumKey
+import com.vgallery.app.ui.common.ContextMenuItem
+import com.vgallery.app.ui.common.ContextMenuSheet
+import com.vgallery.app.ui.common.PropertiesSheet
+import com.vgallery.app.ui.common.shareUris
 import com.vgallery.app.ui.theme.Black
 import com.vgallery.app.ui.theme.ErrorRed
 import com.vgallery.app.ui.theme.NewFolderDot
@@ -205,13 +212,23 @@ fun DeviceGalleryScreen(
     onSettingsClick: () -> Unit = {},
     isHome: Boolean = false,
     homeTab: HomeTab = HomeTab.PHOTOS,
+    /** Fires when the inner Photos | Videos row changes; lets the host keep the choice. */
+    onHomeTabChange: (HomeTab) -> Unit = {},
     /** Full-view feed: false hides the app bottom tabs; double-tap restores them with chrome. */
     onViewerChromeVisible: (Boolean) -> Unit = {},
+    /**
+     * "Sync to TeleDrive" from a long-press menu. Wired by the shell once Telegram is connected;
+     * while it is null the menu row is shown disabled, saying so. The Telegram code itself is
+     * deliberately not referenced here, so this screen builds and runs without it.
+     */
+    onSyncToTeleDrive: ((List<Uri>) -> Unit)? = null,
     viewModel: DeviceGalleryViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
 
-    LaunchedEffect(homeTab) {
+    // [homeTab] is the initial tab only: after that the inner row owns the choice,
+    // so this must not re-run and override a tap on Videos/Photos.
+    LaunchedEffect(Unit) {
         viewModel.selectTab(homeTab)
     }
     val context = LocalContext.current
@@ -252,6 +269,14 @@ fun DeviceGalleryScreen(
     var deleteTargets by remember { mutableStateOf<List<DevicePhotoRow>?>(null) }
     var infoTargets by remember { mutableStateOf<List<DevicePhotoRow>?>(null) }
     var showTagPicker by remember { mutableStateOf(false) }
+    // Long-press menus (media tile / folder card / tag card), and what the tag picker will tag.
+    var mediaMenuTarget by remember { mutableStateOf<DevicePhotoRow?>(null) }
+    var folderMenuTarget by remember { mutableStateOf<DeviceAlbum?>(null) }
+    var tagMenuTarget by remember { mutableStateOf<TagAlbumCard?>(null) }
+    var tagPickerTarget by remember { mutableStateOf<TagPickerTarget?>(null) }
+    var folderProperties by remember { mutableStateOf<DeviceAlbum?>(null) }
+    var tagProperties by remember { mutableStateOf<TagAlbumCard?>(null) }
+    var folderTrashTarget by remember { mutableStateOf<DeviceAlbum?>(null) }
 
     val selectedAlbumTitle = remember(uiState.selectedAlbum, uiState.allTags) {
         val key = uiState.selectedAlbum
@@ -285,6 +310,58 @@ fun DeviceGalleryScreen(
             }
         }
     }
+
+    /**
+     * The tag picker, opened from the selection bar or from a long-press menu. [mediaTargets] is
+     * the exact set of files to tag; null means "tag whatever is selected" (folders or files).
+     */
+    /**
+     * The tag picker, opened from the selection bar or from a long-press menu. Exactly one of
+     * [mediaTargets] (files) or [folders] (folder names) is tagged; with neither it falls back to
+     * the current selection.
+     */
+    fun openTagPicker(
+        mediaTargets: List<DevicePhotoRow>? = null,
+        folders: Set<String>? = null,
+    ) {
+        if (uiState.allTags.isEmpty()) {
+            toast("Create a tag folder in Settings first")
+            return
+        }
+        tagPickerTarget = TagPickerTarget(
+            media = mediaTargets,
+            folders = folders ?: if (mediaTargets == null) selectedFolders else emptySet(),
+        )
+        showTagPicker = true
+    }
+
+    fun addToTag(tagId: String, tagName: String) {
+        val target = tagPickerTarget
+        when {
+            target?.media != null ->
+                viewModel.addSelectionToTag(tagId = tagId, mediaUris = target.media.map { it.uri.toString() })
+            !target?.folders.isNullOrEmpty() ->
+                viewModel.addSelectionToTag(tagId = tagId, folderNames = target.folders)
+            selectedFolders.isNotEmpty() ->
+                viewModel.addSelectionToTag(tagId = tagId, folderNames = selectedFolders)
+            else ->
+                viewModel.addSelectionToTag(tagId = tagId, mediaUris = selectedAlbumRows().map { it.uri.toString() })
+        }
+        showTagPicker = false
+        tagPickerTarget = null
+        selectedFolders = emptySet()
+        selectedPhotoIds = emptySet()
+        toast("Added to \"$tagName\"")
+    }
+
+    /** Sync row for a menu: disabled with a reason until the shell wires the Telegram side. */
+    fun syncItem(uris: List<Uri>) = ContextMenuItem(
+        label = "Sync to TeleDrive",
+        icon = Icons.Outlined.CloudUpload,
+        enabled = onSyncToTeleDrive != null,
+        subtitle = if (onSyncToTeleDrive == null) "Connect Telegram in TeleDrive first" else null,
+        onClick = { onSyncToTeleDrive?.invoke(uris) },
+    )
 
     // (Move consent + folder-access launchers removed: move option is gone.)
 
@@ -373,13 +450,7 @@ fun DeviceGalleryScreen(
                     onShare = { sharePhotos(context, selectionRows()) },
                     onInfo = { infoTargets = selectionRows() },
                     onDelete = { deleteTargets = selectionRows() },
-                    onTag = {
-                        if (uiState.allTags.isEmpty()) {
-                            toast("Create a tag folder in Settings first")
-                        } else {
-                            showTagPicker = true
-                        }
-                    },
+                    onTag = { openTagPicker() },
                     onClear = {
                         selectedFolders = emptySet()
                         selectedPhotoIds = emptySet()
@@ -511,6 +582,15 @@ fun DeviceGalleryScreen(
                     // Tabs stay visible even when a tab has nothing, so an empty Photos
                     // tab can never trap you away from the Videos tab.
                     Column(modifier = Modifier.fillMaxSize()) {
+                        if (isHome) {
+                            HomeTabs(
+                                selected = uiState.selectedTab,
+                                onSelect = {
+                                    viewModel.selectTab(it)
+                                    onHomeTabChange(it)
+                                }
+                            )
+                        }
                         if (uiState.albums.isEmpty() && uiState.tagAlbums.isEmpty()) {
                             EmptyState(
                                 message = "No ${uiState.selectedTab.label.lowercase()} found on this device"
@@ -561,11 +641,17 @@ fun DeviceGalleryScreen(
                                     },
                                     onAlbumLongClick = { album ->
                                         selectedFolders = selectedFolders + album.name
+                                        folderMenuTarget = album
                                     },
                                     onTagClick = { card ->
                                         selectedPhotoIds = emptySet()
                                         selectedFolders = emptySet()
                                         viewModel.openTag(card.tag.id)
+                                    },
+                                    onTagLongClick = { card ->
+                                        selectedPhotoIds = emptySet()
+                                        selectedFolders = emptySet()
+                                        tagMenuTarget = card
                                     },
                                 )
                             } else {
@@ -595,11 +681,17 @@ fun DeviceGalleryScreen(
                                         },
                                         onAlbumLongClick = { album ->
                                             selectedFolders = selectedFolders + album.name
+                                            folderMenuTarget = album
                                         },
                                         onTagClick = { card ->
                                             selectedPhotoIds = emptySet()
                                             selectedFolders = emptySet()
                                             viewModel.openTag(card.tag.id)
+                                        },
+                                        onTagLongClick = { card ->
+                                            selectedPhotoIds = emptySet()
+                                            selectedFolders = emptySet()
+                                            tagMenuTarget = card
                                         },
                                     )
                                 }
@@ -635,6 +727,7 @@ fun DeviceGalleryScreen(
                                 },
                                 onAlbumLongClick = { album ->
                                     selectedFolders = selectedFolders + album.name
+                                    folderMenuTarget = album
                                 },
                             )
                         }
@@ -653,6 +746,7 @@ fun DeviceGalleryScreen(
                             val onPhotoLongClick: (Int) -> Unit = { gridIndex ->
                                 visiblePhotos.getOrNull(gridIndex)?.let {
                                     selectedPhotoIds = selectedPhotoIds + it.id
+                                    mediaMenuTarget = it
                                 }
                             }
                             if (listMode) {
@@ -725,9 +819,170 @@ fun DeviceGalleryScreen(
         }
     }
 
+    // ── Long-press menus ─────────────────────────────────────────────────────────────────
+    // One sheet at a time: opening a sheet sets its target, and closing it clears that target.
+
+    mediaMenuTarget?.let { photo ->
+        val menuUris = listOf(photo.uri)
+        ContextMenuSheet(
+            title = photo.name,
+            subtitle = mediaMenuSubtitle(photo),
+            items = listOf(
+                syncItem(menuUris),
+                ContextMenuItem(
+                    label = "Add to tag",
+                    icon = Icons.Outlined.Label,
+                    onClick = { openTagPicker(listOf(photo)) },
+                ),
+                ContextMenuItem(
+                    label = "Share",
+                    icon = Icons.Outlined.Share,
+                    onClick = { shareUris(context, menuUris, listOf(photo.mimeType)) },
+                ),
+                ContextMenuItem(
+                    label = "Properties",
+                    icon = Icons.Outlined.Info,
+                    onClick = { infoTargets = listOf(photo) },
+                ),
+                ContextMenuItem(
+                    label = "Delete",
+                    icon = Icons.Outlined.Delete,
+                    destructive = true,
+                    onClick = { deleteTargets = listOf(photo) },
+                ),
+            ),
+            onDismissRequest = { mediaMenuTarget = null },
+        )
+    }
+
+    folderMenuTarget?.let { album ->
+        ContextMenuSheet(
+            title = album.name,
+            subtitle = folderMenuSubtitle(album),
+            items = listOf(
+                syncItem(viewModel.photosInFolders(setOf(album.name)).map { it.uri }),
+                ContextMenuItem(
+                    label = "Add to tag",
+                    icon = Icons.Outlined.Label,
+                    onClick = {
+                        openTagPicker(
+                            mediaTargets = null,
+                            folders = setOf(album.name),
+                        )
+                    },
+                ),
+                ContextMenuItem(
+                    label = "Properties",
+                    icon = Icons.Outlined.Info,
+                    onClick = { folderProperties = album },
+                ),
+                ContextMenuItem(
+                    label = "Move contents to Trash",
+                    icon = Icons.Outlined.Delete,
+                    destructive = true,
+                    onClick = { folderTrashTarget = album },
+                ),
+            ),
+            onDismissRequest = { folderMenuTarget = null },
+        )
+    }
+
+    tagMenuTarget?.let { card ->
+        ContextMenuSheet(
+            title = card.tag.name,
+            subtitle = "Tag · ${card.count} items",
+            items = listOf(
+                syncItem(
+                    viewModel.photosInFolders(card.tag.folderNames).map { it.uri } +
+                        uiState.photos.filter { it.uri.toString() in card.tag.mediaUris }.map { it.uri }
+                ),
+                ContextMenuItem(
+                    label = "Add to tag",
+                    icon = Icons.Outlined.Label,
+                    onClick = {
+                        openTagPicker(
+                            mediaTargets = null,
+                            folders = card.tag.folderNames.map { it.ifBlank { "Unknown" } }.toSet(),
+                        )
+                    },
+                ),
+                ContextMenuItem(
+                    label = "Properties",
+                    icon = Icons.Outlined.Info,
+                    onClick = { tagProperties = card },
+                ),
+            ),
+            onDismissRequest = { tagMenuTarget = null },
+        )
+    }
+
+    folderProperties?.let { album ->
+        PropertiesSheet(
+            title = album.name,
+            rows = listOf(
+                "Items" to album.count.toString(),
+                "Size" to formatBytes(album.sizeBytes),
+                "Modified" to formatMediaDate(album.latestDateModified),
+                "Path" to "MediaStore · ${album.name}",
+            ),
+            onDismissRequest = { folderProperties = null },
+        )
+    }
+
+    tagProperties?.let { card ->
+        PropertiesSheet(
+            title = card.tag.name,
+            rows = listOf(
+                "Kind" to "Tag folder",
+                "Items" to card.count.toString(),
+                "Tagged files" to card.tag.mediaUris.size.toString(),
+                "Tagged folders" to card.tag.folderNames.size.toString(),
+            ),
+            onDismissRequest = { tagProperties = null },
+        )
+    }
+
+    folderTrashTarget?.let { album ->
+        val rows = viewModel.photosInFolders(setOf(album.name))
+        AlertDialog(
+            onDismissRequest = { folderTrashTarget = null },
+            containerColor = SurfaceVariant,
+            title = { Text("Move \"${album.name}\" contents to Trash?", color = TextPrimary) },
+            text = {
+                Text(
+                    text = if (rows.isEmpty()) {
+                        "Nothing in this folder is visible in the gallery, so there is nothing to trash."
+                    } else {
+                        "${rows.size} items (${formatBytes(rows.sumOf { it.size })}) will be moved to Trash. " +
+                            "You can restore them within 30 days."
+                    },
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                if (rows.isNotEmpty()) {
+                    TextButton(onClick = {
+                        folderTrashTarget = null
+                        performDelete(rows)
+                    }) {
+                        Text("Move to trash", color = ErrorRed)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { folderTrashTarget = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
+    }
+
     if (showTagPicker) {
         AlertDialog(
-            onDismissRequest = { showTagPicker = false },
+            onDismissRequest = {
+                showTagPicker = false
+                tagPickerTarget = null
+            },
             containerColor = SurfaceVariant,
             title = { Text("Add to tag", color = TextPrimary) },
             text = {
@@ -737,23 +992,7 @@ fun DeviceGalleryScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RectangleShape)
-                                .clickable {
-                                    if (selectedFolders.isNotEmpty()) {
-                                        viewModel.addSelectionToTag(
-                                            tagId = tag.id,
-                                            folderNames = selectedFolders,
-                                        )
-                                    } else {
-                                        viewModel.addSelectionToTag(
-                                            tagId = tag.id,
-                                            mediaUris = selectedAlbumRows().map { it.uri.toString() },
-                                        )
-                                    }
-                                    showTagPicker = false
-                                    selectedFolders = emptySet()
-                                    selectedPhotoIds = emptySet()
-                                    toast("Added to \"${tag.name}\"")
-                                }
+                                .clickable { addToTag(tag.id, tag.name) }
                                 .padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -771,7 +1010,10 @@ fun DeviceGalleryScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { showTagPicker = false }) {
+                TextButton(onClick = {
+                    showTagPicker = false
+                    tagPickerTarget = null
+                }) {
                     Text("Cancel", color = TextSecondary)
                 }
             },
@@ -779,6 +1021,12 @@ fun DeviceGalleryScreen(
     }
     } // root Box
 }
+
+/** What "Add to tag" will tag: specific files, or whole folders by name. */
+private data class TagPickerTarget(
+    val media: List<DevicePhotoRow>? = null,
+    val folders: Set<String> = emptySet(),
+)
 
 @Composable
 private fun PermissionPrompt(onGrant: () -> Unit) {
@@ -955,6 +1203,7 @@ internal fun AlbumGrid(
     grouped: Boolean = false,
     tagAlbums: List<TagAlbumCard> = emptyList(),
     onTagClick: (TagAlbumCard) -> Unit = {},
+    onTagLongClick: (TagAlbumCard) -> Unit = {},
 ) {
     LazyVerticalGrid(
         state = state,
@@ -978,6 +1227,7 @@ internal fun AlbumGrid(
                 TagAlbumCardView(
                     card = card,
                     onClick = { onTagClick(card) },
+                    onLongClick = { onTagLongClick(card) },
                     modifier = Modifier.animateItem(),
                 )
             }
@@ -1030,17 +1280,19 @@ internal fun AlbumGrid(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TagAlbumCardView(
     card: TagAlbumCard,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier
             .clip(RectangleShape)
             .border(1.dp, TextPrimary.copy(alpha = 0.08f), RectangleShape)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(4.dp)
     ) {
         Box(
@@ -1394,6 +1646,30 @@ private fun formatGridDuration(millis: Long): String {
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
     return "$minutes:${seconds.toString().padStart(2, '0')}"
+}
+
+/**
+ * The line under a media menu's title, Windows-style: `size · resolution` for a photo (the
+ * MediaStore shape, or "Video" + its length for a video). Unknown parts are left out rather
+ * than shown as a dash.
+ */
+private fun mediaMenuSubtitle(photo: DevicePhotoRow): String {
+    val parts = mutableListOf<String>()
+    if (photo.isVideo) {
+        parts += "Video"
+        if (photo.durationMs > 0) parts += formatGridDuration(photo.durationMs)
+    } else {
+        val resolution = formatResolution(photo.width, photo.height)
+        if (resolution != "—") parts += resolution
+    }
+    if (photo.size > 0L) parts += formatBytes(photo.size)
+    return parts.joinToString(" · ")
+}
+
+/** `128 items · 412 MB` for a folder's menu header. */
+private fun folderMenuSubtitle(album: DeviceAlbum): String {
+    val base = "${album.count} items"
+    return if (album.sizeBytes > 0L) "$base · ${formatBytes(album.sizeBytes)}" else base
 }
 
 /**

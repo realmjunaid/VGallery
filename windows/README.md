@@ -4,7 +4,7 @@
 [VGallery](../README.md), written in **Rust + Tauri** instead of Kotlin. Same idea, same
 black-and-violet look, much smaller footprint than a JVM app.
 
-> Status: **1.2.0.** Gallery, Browser hub, Downloads manager, tag folders, backup,
+> Status: **1.3.0.** Gallery, Browser hub, Downloads manager, TeleDrive, tag folders, backup,
 > Trash and Settings. Native OS integration stays intentionally small.
 
 ## Why Rust + Tauri?
@@ -46,6 +46,13 @@ plain `std::fs`, and the UI is vanilla TypeScript — no React, no UI framework 
   small resizable popup window instead of a tab, Chrome-style. Per-site rules with
   subdomains, “new-tab links only” or “every link” mode, and the popup remembers its size
   and position. Hold Alt while clicking to bypass.
+- **TeleDrive** (dock) — your Telegram account as a photo/video library: sign in with your
+  own api_id/api_hash from my.telegram.org, and the app keeps a “VGallery Drive” broadcast
+  channel with a shared JSON index, so Windows and Android signed into the same account see
+  the same files, folders and tags. Files over Telegram's 2 GB limit are split into 1.9 GB
+  parts and still play as one video; photos stream/cache on demand, videos stream through a
+  `tgstream` range protocol. Local files and folders sync from the Photos/Videos grid with
+  right-click › Sync to TeleDrive, and deleting in TeleDrive deletes from Telegram too.
 - **Downloads manager** — Android-parity queue: ALL / DOWNLOADING / FINISHED / ERROR,
   add link / clipboard / `.txt` import, gallery-album grab, MEGA file decrypt, multi-segment
   HTTP, pause/resume/retry/cancel, rename, schedule, SHA-256 verify, mark extracted,
@@ -205,7 +212,7 @@ windows/
 Nothing is copied out of your library folders except thumbnails and files you delete (which are
 moved, not copied, into the Trash folder). Downloads you start are written under Downloads\VGallery.
 
-## Not in 1.2.0 yet
+## Not in 1.3.0 yet
 
 - Browser media grabber (Android-only for now) and scriptable filter lists (the built-in
   blocklist is edited by hand).

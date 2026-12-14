@@ -19,11 +19,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
@@ -41,11 +41,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.hilt.navigation.compose.hiltViewModel
 import com.vgallery.app.data.download.DownloadNotifier
 import com.vgallery.app.data.gallery.HomeTab
 import com.vgallery.app.ui.browser.BrowserScreen
 import com.vgallery.app.ui.downloads.DownloadsScreen
 import com.vgallery.app.ui.gallery.DeviceGalleryScreen
+import com.vgallery.app.ui.teldrive.TeleDriveScreen
+import com.vgallery.app.ui.teldrive.TeleDriveViewModel
 import com.vgallery.app.ui.theme.Black
 import com.vgallery.app.ui.theme.TextMuted
 import com.vgallery.app.ui.theme.Violet500
@@ -53,8 +56,9 @@ import com.vgallery.app.ui.theme.glassDock
 
 /** Top-level home destinations shown as icon-only bottom navigation. */
 enum class MainDestination {
-    IMAGE,
-    VIDEO,
+    /** Device photos and videos, split by the inner Photos | Videos row. */
+    LOCAL,
+    TELEDRIVE,
     BROWSER,
     DOWNLOADS,
 }
@@ -67,29 +71,34 @@ private data class DestSpec(
 )
 
 private val Destinations = listOf(
-    DestSpec(MainDestination.IMAGE, Icons.Outlined.Image, Icons.Filled.Image, "Image"),
-    DestSpec(MainDestination.VIDEO, Icons.Outlined.Videocam, Icons.Filled.Videocam, "Video"),
+    DestSpec(MainDestination.LOCAL, Icons.Outlined.Image, Icons.Filled.Image, "Local"),
+    DestSpec(MainDestination.TELEDRIVE, Icons.Outlined.Send, Icons.Filled.Send, "TeleDrive"),
     DestSpec(MainDestination.BROWSER, Icons.Outlined.Language, Icons.Filled.Language, "Browser"),
     DestSpec(MainDestination.DOWNLOADS, Icons.Outlined.Download, Icons.Filled.Download, "Downloads"),
 )
 
 /**
- * Home shell: compact glass bottom dock for Image / Video / Browser / Downloads.
+ * Home shell: compact glass bottom dock for Local / Browser / Downloads.
  *
  * Browser and Downloads stay in composition after the first visit so the WebView
- * (and download UI) are not destroyed when switching to Photos/Video. The open
+ * (and download UI) are not destroyed when switching to Local. The open
  * site remains until the app process is killed.
  */
 @Composable
 fun MainScaffold(
     onSettingsClick: () -> Unit,
 ) {
-    var destination by rememberSaveable { mutableStateOf(MainDestination.IMAGE) }
+    var destination by rememberSaveable { mutableStateOf(MainDestination.LOCAL) }
+    // Inner Photos | Videos choice for the Local page, kept here so it survives
+    // leaving the page and coming back.
+    var homeTab by rememberSaveable { mutableStateOf(HomeTab.PHOTOS) }
     var showBottomBar by rememberSaveable { mutableStateOf(true) }
     var browserKeptAlive by rememberSaveable { mutableStateOf(false) }
     var downloadsKeptAlive by rememberSaveable { mutableStateOf(false) }
     var pendingBrowserUrl by remember { mutableStateOf<String?>(null) }
     val openDownloadsTick by DownloadNotifier.openDownloadsSignal.collectAsStateWithLifecycle()
+    // Shared with the TeleDrive page: syncing from Local writes into the same index.
+    val teleDriveViewModel: TeleDriveViewModel = hiltViewModel()
 
     LaunchedEffect(openDownloadsTick) {
         if (openDownloadsTick > 0) {
@@ -132,21 +141,21 @@ fun MainScaffold(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // Gallery tabs — composed only while selected (lighter than WebView).
+            // Local gallery — composed only while selected (lighter than WebView).
+            // Photos vs Videos is an inner row, not a separate dock destination.
             when (destination) {
-                MainDestination.IMAGE -> DeviceGalleryScreen(
+                MainDestination.LOCAL -> DeviceGalleryScreen(
                     onBack = {},
                     onSettingsClick = onSettingsClick,
                     isHome = true,
-                    homeTab = HomeTab.PHOTOS,
+                    homeTab = homeTab,
+                    onHomeTabChange = { homeTab = it },
                     onViewerChromeVisible = { showBottomBar = it },
+                    onSyncToTeleDrive = { uris -> teleDriveViewModel.uploadUris(uris, "/") },
                 )
-                MainDestination.VIDEO -> DeviceGalleryScreen(
+                MainDestination.TELEDRIVE -> TeleDriveScreen(
                     onBack = {},
-                    onSettingsClick = onSettingsClick,
-                    isHome = true,
-                    homeTab = HomeTab.VIDEOS,
-                    onViewerChromeVisible = { showBottomBar = it },
+                    onOpenSettings = onSettingsClick,
                 )
                 else -> Unit
             }

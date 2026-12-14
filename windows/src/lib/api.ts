@@ -79,6 +79,8 @@ export const inTauri = (): boolean => typeof window !== "undefined" && "__TAURI_
 
 /** Turn an absolute Windows path into something an <img>/<video> can load. */
 export function assetUrl(path: string): string {
+  // Streams (TeleDrive) and inline data already are real URLs.
+  if (/^(https?|data|blob):/i.test(path)) return path;
   if (!inTauri()) return path;
   try {
     return convertFileSrc(path);
@@ -339,3 +341,115 @@ export const browserPopupConfig = (
 export const popupOpen = (url: string): Promise<void> => invoke<void>("popup_open", { url });
 export const popupBoundsGet = (): Promise<PopupBounds> => invoke<PopupBounds>("popup_bounds_get");
 export const popupBoundsReset = (): Promise<PopupBounds> => invoke<PopupBounds>("popup_bounds_reset");
+
+// ---------------------------------------------------------------------------
+// TeleDrive (Telegram-backed library, shared between Windows and Android)
+// ---------------------------------------------------------------------------
+
+export interface TgStatus {
+  apiId: string;
+  apiHashSet: boolean;
+  authorized: boolean;
+  userName: string | null;
+  channelTitle: string | null;
+}
+
+export interface TgLoginStep {
+  step: "code" | "password" | "done";
+  hint: string | null;
+}
+
+export interface DriveEntry {
+  id: string;
+  folder: string;
+  name: string;
+  mime: string;
+  kind: string;
+  size: number;
+  msgId: number;
+  parts: { msgId: number; size: number }[];
+  thumbMsgId: number | null;
+  width: number;
+  height: number;
+  createdAt: number;
+  modifiedAt: number;
+  deleted: boolean;
+}
+
+export interface DriveTag {
+  id: string;
+  name: string;
+  mediaIds: string[];
+  folderPaths: string[];
+  createdAt: number;
+  modifiedAt: number;
+  deleted: boolean;
+}
+
+export interface DriveFolder {
+  path: string;
+  createdAt: number;
+  modifiedAt: number;
+  deleted: boolean;
+}
+
+export interface DriveIndex {
+  version: number;
+  rev: number;
+  updatedAt: number;
+  entries: DriveEntry[];
+  tags: DriveTag[];
+  folders: DriveFolder[];
+}
+
+export interface TgProgress {
+  phase: "upload" | "download";
+  name: string;
+  done: number;
+  total: number;
+}
+
+export const telegramStatus = (): Promise<TgStatus> => invoke<TgStatus>("tg_status");
+export const telegramConfigSave = (apiId: string, apiHash: string): Promise<TgStatus> =>
+  invoke<TgStatus>("tg_config_save", { apiId, apiHash });
+export const telegramLoginStart = (phone: string): Promise<TgLoginStep> =>
+  invoke<TgLoginStep>("tg_login_start", { phone });
+export const telegramLoginCode = (code: string): Promise<TgLoginStep> =>
+  invoke<TgLoginStep>("tg_login_code", { code });
+export const telegramLoginPassword = (password: string): Promise<TgLoginStep> =>
+  invoke<TgLoginStep>("tg_login_password", { password });
+export const telegramLogout = (): Promise<void> => invoke<void>("tg_logout");
+export const telegramChannelEnsure = (): Promise<string> => invoke<string>("tg_channel_ensure");
+
+export interface TgChannelInfo {
+  id: number;
+  /** 64-bit value kept as a string so JavaScript does not round it. */
+  accessHash: string;
+  title: string;
+}
+
+export const telegramChannelsList = (): Promise<TgChannelInfo[]> =>
+  invoke<TgChannelInfo[]>("tg_channels_list");
+export const telegramChannelSet = (id: number, accessHash: string, title: string): Promise<void> =>
+  invoke<void>("tg_channel_set", { id, accessHash, title });
+export const telegramChannelReset = (): Promise<string> => invoke<string>("tg_channel_reset");
+export const telegramIndexGet = (): Promise<DriveIndex> => invoke<DriveIndex>("tg_index_get");
+export const telegramIndexSave = (index: DriveIndex): Promise<DriveIndex> =>
+  invoke<DriveIndex>("tg_index_save", { index });
+export const telegramUpload = (paths: string[], folder: string): Promise<DriveIndex> =>
+  invoke<DriveIndex>("tg_upload", { paths, folder });
+/** Downloads a TeleDrive file into the local cache, returning its path. */
+export const telegramDownload = (id: string): Promise<string> =>
+  invoke<string>("tg_download", { id });
+/** Downloads an entry's Telegram thumbnail, returning its cached path. */
+export const telegramThumb = (id: string): Promise<string> => invoke<string>("tg_thumb", { id });
+export const telegramDelete = (ids: string[]): Promise<DriveIndex> =>
+  invoke<DriveIndex>("tg_delete", { ids });
+export const telegramCacheClear = (): Promise<void> => invoke<void>("tg_cache_clear");
+/** Bytes used by cached TeleDrive files and thumbnails. */
+export const telegramCacheSize = (): Promise<number> => invoke<number>("tg_cache_size");
+
+/** Range-streaming URL for a TeleDrive message, served by the `tgstream` scheme. */
+export function telegramStreamUrl(msgId: number, name: string): string {
+  return `http://tgstream.localhost/${msgId}/${encodeURIComponent(name)}`;
+}

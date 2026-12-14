@@ -1,0 +1,398 @@
+package com.vgallery.app.data.telegram
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * The TeleDrive index, byte-for-byte the document Windows writes:
+ * `vgallery-indice.json`, pinned in the "VGallery Drive" channel, with camelCase fields.
+ * Both apps merge it by `modifiedAt` per id, so either one can upload without losing the
+ * other's changes.
+ */
+data class DriveIndex(
+    val version: Int = 1,
+    val rev: Long = 0,
+    val updatedAt: Long = 0,
+    val entries: List<DriveEntry> = emptyList(),
+    val tags: List<DriveTag> = emptyList(),
+    val folders: List<DriveFolder> = emptyList(),
+) {
+    fun toJson(): String = JSONObject().apply {
+        put("version", version)
+        put("rev", rev)
+        put("updatedAt", updatedAt)
+        put("entries", JSONArray(entries.map { it.toJson() }))
+        put("tags", JSONArray(tags.map { it.toJson() }))
+        put("folders", JSONArray(folders.map { it.toJson() }))
+    }.toString()
+
+    companion object {
+        fun parse(raw: String): DriveIndex? = runCatching {
+            val root = JSONObject(raw)
+            DriveIndex(
+                version = root.optInt("version", 1),
+                rev = root.optLong("rev", 0L),
+                updatedAt = root.optLong("updatedAt", 0L),
+                entries = root.optJSONArray("entries").objects { DriveEntry.fromJson(it) },
+                tags = root.optJSONArray("tags").objects { DriveTag.fromJson(it) },
+                folders = root.optJSONArray("folders").objects { DriveFolder.fromJson(it) },
+            )
+        }.getOrNull()
+    }
+}
+
+private inline fun <T> JSONArray?.objects(parse: (JSONObject) -> T): List<T> {
+    if (this == null) return emptyList()
+    val out = mutableListOf<T>()
+    for (i in 0 until length()) {
+        optJSONObject(i)?.let { out += parse(it) }
+    }
+    return out
+}
+
+data class DriveEntry(
+    val id: String,
+    val folder: String,
+    val name: String,
+    val mime: String,
+    val kind: String,
+    val size: Long,
+    val msgId: Long,
+    val thumbMsgId: Long? = null,
+    val createdAt: Long,
+    val modifiedAt: Long,
+    val deleted: Boolean = false,
+    /**
+     * The messages that make up the file, in order. A file above Telegram's per-file limit is
+     * sent as several documents (1.9 GB each); [msgId] is always the first part's message id.
+     * Empty for entries written before parts existed: then the entry is one part of [size].
+     */
+    val parts: List<DrivePart> = emptyList(),
+) {
+    /** The parts to use, treating an older entry with no parts as a single one. */
+    fun effectiveParts(): List<DrivePart> {
+        val stored = parts.ifEmpty { listOf(DrivePart(msgId, size)) }
+        return if (stored.size == 1 && stored[0].size <= 0 && size > 0) {
+            listOf(DrivePart(stored[0].msgId, size))
+        } else {
+            stored
+        }
+    }
+
+    fun totalPartSize(): Long = effectiveParts().sumOf { it.size }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("folder", folder)
+        put("name", name)
+        put("mime", mime)
+        put("kind", kind)
+        put("size", size)
+        put("msgId", msgId)
+        put("thumbMsgId", thumbMsgId ?: JSONObject.NULL)
+        put("createdAt", createdAt)
+        put("modifiedAt", modifiedAt)
+        put("deleted", deleted)
+        put("parts", JSONArray(parts.map { it.toJson() }))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject) = DriveEntry(
+            id = obj.optString("id"),
+            folder = obj.optString("folder"),
+            name = obj.optString("name"),
+            mime = obj.optString("mime"),
+            kind = obj.optString("kind"),
+            size = obj.optLong("size", 0L),
+            msgId = obj.optLong("msgId", 0L),
+            thumbMsgId = if (obj.isNull("thumbMsgId")) null else obj.optLong("thumbMsgId", 0L),
+            createdAt = obj.optLong("createdAt", 0L),
+            modifiedAt = obj.optLong("modifiedAt", 0L),
+            deleted = obj.optBoolean("deleted", false),
+            parts = obj.optJSONArray("parts").objects { DrivePart.fromJson(it) },
+        )
+    }
+}
+
+/** One message of a (possibly split) file: its message id and its byte size. */
+data class DrivePart(val msgId: Long, val size: Long) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("msgId", msgId)
+        put("size", size)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject) = DrivePart(
+            msgId = obj.optLong("msgId", 0L),
+            size = obj.optLong("size", 0L),
+        )
+    }
+}
+
+/** A stretch of a file: which part holds it, and where inside that part it starts. */
+data class PartSlice(
+    val part: DrivePart,
+    val partOffset: Long,
+    val length: Long,
+    val globalOffset: Long,
+)
+
+/**
+ * Maps a global byte range of [entry] onto its parts, using each part's size (the contract
+ * Windows and Android share). A part with an unknown size is treated as the rest of the file.
+ */
+fun DriveEntry.partSlices(start: Long = 0L, length: Long = Long.MAX_VALUE): List<PartSlice> {
+    val parts = effectiveParts()
+    val slices = mutableListOf<PartSlice>()
+    var partStart = 0L
+    var wanted = length
+    for ((index, part) in parts.withIndex()) {
+        val partSize = when {
+            part.size > 0 -> part.size
+            index == parts.lastIndex -> Long.MAX_VALUE - partStart
+            else -> 0L
+        }
+        val partEnd = partStart + partSize
+        if (partEnd > start && partSize > 0) {
+            val from = (start - partStart).coerceIn(0L, partSize)
+            val available = partSize - from
+            val take = minOf(available, wanted)
+            if (take > 0) {
+                slices += PartSlice(part, from, take, partStart + from)
+                wanted -= take
+            }
+        }
+        partStart = partEnd
+        if (wanted <= 0) break
+    }
+    return slices
+}
+
+data class DriveTag(
+    val id: String,
+    val name: String,
+    val mediaIds: List<String> = emptyList(),
+    val folderPaths: List<String> = emptyList(),
+    val createdAt: Long,
+    val modifiedAt: Long,
+    val deleted: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("mediaIds", JSONArray(mediaIds))
+        put("folderPaths", JSONArray(folderPaths))
+        put("createdAt", createdAt)
+        put("modifiedAt", modifiedAt)
+        put("deleted", deleted)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject) = DriveTag(
+            id = obj.optString("id"),
+            name = obj.optString("name"),
+            mediaIds = obj.optJSONArray("mediaIds").strings(),
+            folderPaths = obj.optJSONArray("folderPaths").strings(),
+            createdAt = obj.optLong("createdAt", 0L),
+            modifiedAt = obj.optLong("modifiedAt", 0L),
+            deleted = obj.optBoolean("deleted", false),
+        )
+    }
+}
+
+data class DriveFolder(
+    val path: String,
+    val createdAt: Long,
+    val modifiedAt: Long,
+    val deleted: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("path", path)
+        put("createdAt", createdAt)
+        put("modifiedAt", modifiedAt)
+        put("deleted", deleted)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject) = DriveFolder(
+            path = obj.optString("path"),
+            createdAt = obj.optLong("createdAt", 0L),
+            modifiedAt = obj.optLong("modifiedAt", 0L),
+            deleted = obj.optBoolean("deleted", false),
+        )
+    }
+}
+
+/** Tombstones stay this long so a delete still wins over an older copy on another device. */
+const val TOMBSTONE_TTL_MS: Long = 30L * 24 * 60 * 60 * 1000
+
+/**
+ * Keeps the newest version of every entry, tag and folder (Windows' merge), then drops
+ * tombstones older than 30 days. `rev`/`updatedAt` advance to the larger of the two.
+ */
+fun mergeIndex(
+    local: DriveIndex,
+    remote: DriveIndex,
+    nowMs: Long = System.currentTimeMillis(),
+): DriveIndex {
+    val cutoff = nowMs - TOMBSTONE_TTL_MS
+    fun <T> mergeBy(localItems: List<T>, remoteItems: List<T>, key: (T) -> String, modified: (T) -> Long): List<T> {
+        val merged = LinkedHashMap<String, T>()
+        localItems.forEach { merged[key(it)] = it }
+        remoteItems.forEach { item ->
+            val current = merged[key(item)]
+            if (current == null || modified(item) > modified(current)) merged[key(item)] = item
+        }
+        return merged.values.toList()
+    }
+
+    val entries = mergeBy(local.entries, remote.entries, { it.id }, { it.modifiedAt })
+        .filter { !it.deleted || it.modifiedAt >= cutoff }
+    val tags = mergeBy(local.tags, remote.tags, { it.id }, { it.modifiedAt })
+        .filter { !it.deleted || it.modifiedAt >= cutoff }
+    val folders = mergeBy(local.folders, remote.folders, { it.path }, { it.modifiedAt })
+        .filter { !it.deleted || it.modifiedAt >= cutoff }
+    return DriveIndex(
+        version = maxOf(local.version, remote.version).coerceAtLeast(1),
+        rev = maxOf(local.rev, remote.rev),
+        updatedAt = maxOf(local.updatedAt, remote.updatedAt),
+        entries = entries,
+        tags = tags,
+        folders = folders,
+    )
+}
+
+/** Drops tombstones past their 30-day life (they are only kept to out-vote other devices). */
+fun DriveIndex.pruneTombstones(nowMs: Long = System.currentTimeMillis()): DriveIndex {
+    val cutoff = nowMs - TOMBSTONE_TTL_MS
+    return copy(
+        entries = entries.filter { !it.deleted || it.modifiedAt >= cutoff },
+        tags = tags.filter { !it.deleted || it.modifiedAt >= cutoff },
+        folders = folders.filter { !it.deleted || it.modifiedAt >= cutoff },
+    )
+}
+
+// ── Folder paths ─────────────────────────────────────────────────────────────────────────────
+// The same shape Windows uses: always rooted, "/" for the top, no trailing slash.
+
+fun hostFolder(path: String): String {
+    val trimmed = path.trim().trimEnd('/')
+    return if (trimmed.isEmpty()) "/" else if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+}
+
+fun parentFolder(path: String): String {
+    val normalized = hostFolder(path)
+    if (normalized == "/") return "/"
+    val cut = normalized.lastIndexOf('/')
+    return if (cut <= 0) "/" else normalized.substring(0, cut)
+}
+
+fun joinFolder(base: String, name: String): String {
+    val root = hostFolder(base)
+    val child = name.trim().trim('/')
+    return when {
+        child.isEmpty() -> root
+        root == "/" -> "/$child"
+        else -> "$root/$child"
+    }
+}
+
+fun folderParts(path: String): List<String> =
+    hostFolder(path).split('/').filter { it.isNotEmpty() }
+
+/** All folders directly under [path], from folder records and from where files live. */
+fun folderChildren(index: DriveIndex, path: String): List<String> {
+    val base = hostFolder(path)
+    val found = sortedSetOf<String>()
+    val all = index.folders.filter { !it.deleted }.map { it.path } +
+        index.entries.filter { !it.deleted }.map { it.folder }
+    for (raw in all) {
+        val folder = hostFolder(raw)
+        if (folder == base) continue
+        val prefix = if (base == "/") "/" else "$base/"
+        if (!folder.startsWith(prefix)) continue
+        val rest = folder.substring(prefix.length)
+        val child = rest.substringBefore('/')
+        if (child.isNotEmpty()) found += joinFolder(base, child)
+    }
+    return found.toList()
+}
+
+/** Adds every missing parent record for [path] (Windows' ensureFolder). */
+fun DriveIndex.ensureFolder(path: String, nowMs: Long = System.currentTimeMillis()): DriveIndex {
+    val normalized = hostFolder(path)
+    if (normalized == "/") return this
+    val missing = mutableListOf<DriveFolder>()
+    var current = ""
+    for (part in folderParts(normalized)) {
+        current = "$current/$part"
+        if (folders.none { it.path == current && !it.deleted }) {
+            missing += DriveFolder(current, nowMs, nowMs, deleted = false)
+        }
+    }
+    return if (missing.isEmpty()) this else copy(folders = folders + missing, updatedAt = nowMs)
+}
+
+// ── File kinds ───────────────────────────────────────────────────────────────────────────────
+
+/** The kind/mime pair Windows stores, decided from the file name. */
+fun kindAndMime(name: String): Pair<String, String> {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return when (ext) {
+        "jpg", "jpeg" -> "image" to "image/jpeg"
+        "png" -> "image" to "image/png"
+        "gif" -> "image" to "image/gif"
+        "webp" -> "image" to "image/webp"
+        "bmp" -> "image" to "image/bmp"
+        "tif", "tiff" -> "image" to "image/tiff"
+        "heic" -> "image" to "image/heic"
+        "mp4", "m4v" -> "video" to "video/mp4"
+        "webm" -> "video" to "video/webm"
+        "mkv" -> "video" to "video/x-matroska"
+        "mov" -> "video" to "video/quicktime"
+        "avi" -> "video" to "video/x-msvideo"
+        "3gp" -> "video" to "video/3gpp"
+        "mp3" -> "audio" to "audio/mpeg"
+        "pdf" -> "file" to "application/pdf"
+        "zip" -> "file" to "application/zip"
+        "apk" -> "file" to "application/vnd.android.package-archive"
+        else -> "file" to "application/octet-stream"
+    }
+}
+
+/** Strips anything a file system or Telegram could choke on, keeping the extension. */
+fun sanitizeFileName(name: String): String {
+    val cleaned = name.map { c ->
+        if (c.isLetterOrDigit() || c in ".-_ ") c else '_'
+    }.joinToString("").trim().trim('.').ifEmpty { "file" }
+    return cleaned.take(120)
+}
+
+/** "12.3 MB" style size for the TeleDrive cache, shared by the screen and Settings. */
+fun formatDriveSize(bytes: Long): String {
+    if (bytes <= 0) return "0 B"
+    val units = listOf("B", "KB", "MB", "GB", "TB")
+    var value = bytes.toDouble()
+    var unit = 0
+    while (value >= 1024 && unit < units.lastIndex) {
+        value /= 1024
+        unit++
+    }
+    return if (unit == 0 || value >= 10) {
+        "${value.roundToInt()} ${units[unit]}"
+    } else {
+        String.format(Locale.US, "%.1f %s", value, units[unit])
+    }
+}
+
+private fun JSONArray?.strings(): List<String> {
+    if (this == null) return emptyList()
+    val out = mutableListOf<String>()
+    for (i in 0 until length()) {
+        val value = optString(i)
+        if (value.isNotEmpty()) out += value
+    }
+    return out
+}

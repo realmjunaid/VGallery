@@ -32,6 +32,7 @@ export type IconName =
   | "download"
   | "chevron"
   | "globe"
+  | "telegram"
   | "bookmark"
   | "tabs"
   | "home"
@@ -104,6 +105,8 @@ const PATHS: Record<IconName, string> = {
   chevron: '<path d="m9 6 6 6-6 6"/>',
   globe:
     '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5a14 14 0 0 1 0 17"/><path d="M12 3.5a14 14 0 0 0 0 17"/>',
+  telegram:
+    '<path d="M20.5 3.5 3.5 10.5l6.5 2.5 2.5 6.5Z"/><path d="m10 13 10.5-9.5"/>',
   bookmark:
     '<path d="M6.5 20V6a2.5 2.5 0 0 1 2.5-2.5h6A2.5 2.5 0 0 1 17.5 6v14L12 16l-5.5 4Z"/>',
   tabs:

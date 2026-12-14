@@ -41,7 +41,7 @@ val missingReleaseSigning: List<String> = buildList {
 }
 
 /** Single place for the version: also names the APK file (vgallery_vX.Y.Z.apk). */
-val APP_VERSION_NAME = "1.2.13"
+val APP_VERSION_NAME = "1.3.0"
 
 android {
     namespace = "com.vgallery.app"
@@ -62,7 +62,7 @@ android {
         targetSdk = 36
         // VGallery starts fresh: new package identity, first version.
         // Bump APP_VERSION_NAME (and code) here; the APK file is named from it below.
-        versionCode = 37
+        versionCode = 38
         versionName = APP_VERSION_NAME
     }
 
@@ -203,6 +203,9 @@ dependencies {
 
     // DataStore
     implementation(libs.androidx.datastore.preferences)
+
+    // Telegram / TeleDrive: prebuilt TDLib (Java bindings + native libs, no NDK needed).
+    implementation(libs.tdlib.core)
 
     // Splash
     implementation(libs.androidx.core.splashscreen)
