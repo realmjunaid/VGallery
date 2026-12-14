@@ -84,19 +84,23 @@ fun FolderMediaGridScreen(
     }
     val loadError = uiState.error
 
-    LaunchedEffect(returnedIndex, displayedItems.size) {
-        if (displayedItems.isNotEmpty()) {
-            val targetIndex = returnedIndex ?: viewModel.getSavedLastIndex(folderUri)
-            val scrollIndex = if (isLandscapeMode) {
-                val targetUri = uiState.mediaItems.getOrNull(targetIndex)?.uri
-                val found = displayedItems.indexOfFirst { it.uri == targetUri }
-                if (found >= 0) found else 0
-            } else {
-                targetIndex
-            }
-            if (scrollIndex in displayedItems.indices) {
-                gridState.scrollToItem(scrollIndex)
-            }
+    // Restore the place once per folder (and once per return from the viewer) instead of on
+    // every list change: a delete or a refresh while scrolled down used to snap the grid
+    // back to the saved index.
+    var placeRestored by remember(folderUri, returnedIndex) { mutableStateOf(false) }
+    LaunchedEffect(folderUri, returnedIndex, displayedItems.size) {
+        if (placeRestored || displayedItems.isEmpty()) return@LaunchedEffect
+        placeRestored = true
+        val targetIndex = returnedIndex ?: viewModel.getSavedLastIndex(folderUri)
+        val scrollIndex = if (isLandscapeMode) {
+            val targetUri = uiState.mediaItems.getOrNull(targetIndex)?.uri
+            val found = displayedItems.indexOfFirst { it.uri == targetUri }
+            if (found >= 0) found else 0
+        } else {
+            targetIndex
+        }
+        if (scrollIndex in displayedItems.indices) {
+            gridState.scrollToItem(scrollIndex)
         }
     }
 

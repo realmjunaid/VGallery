@@ -242,8 +242,15 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   // --- backend events ------------------------------------------------------
 
   const unlisteners: UnlistenFn[] = [];
+  let disposed = false;
   const track = (pending: Promise<UnlistenFn>) => {
-    void pending.then((off) => unlisteners.push(off)).catch(() => undefined);
+    void pending
+      .then((off) => {
+        // A resolve after dispose must still unsubscribe.
+        if (disposed) off();
+        else unlisteners.push(off);
+      })
+      .catch(() => undefined);
   };
   track(
     listen<string>("vgallery:browser-download", (event) => {
@@ -919,7 +926,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
         : null,
       !isNtp(tab.url)
         ? menuItem("external", "Open in system browser", () => {
-            void openUrl(tab.url);
+            void openUrl(tab.url).catch((error) => toast(String(error), "error"));
           })
         : null,
       sep(),
@@ -959,7 +966,8 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
 
   function showBookmarks(): void {
     const list = loadBookmarks();
-    openSheet("Bookmarks", () =>
+    let close = () => {};
+    close = openSheet("Bookmarks", () =>
       h(
         "div",
         { class: "sheet-body" },
@@ -971,6 +979,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
               ...list.map((b) =>
                 linkRow(b, () => {
                   removeBookmark(b.id);
+                  close();
                   showBookmarks();
                 }),
               ),
@@ -1341,9 +1350,11 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
               class: "text-btn",
               type: "button",
               onclick: () => {
-                void popupBoundsReset().then((bounds: PopupBounds) => {
-                  sizeFigures.textContent = `${Math.round(bounds.width)} × ${Math.round(bounds.height)}`;
-                });
+                void popupBoundsReset()
+                  .then((bounds: PopupBounds) => {
+                    sizeFigures.textContent = `${Math.round(bounds.width)} × ${Math.round(bounds.height)}`;
+                  })
+                  .catch((error) => toast(String(error), "error"));
               },
             },
             "Reset",
@@ -1569,6 +1580,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     window.removeEventListener("blur", onWindowBlur);
     for (const off of unlisteners) off();
     unlisteners.length = 0;
+    disposed = true;
     if (owner === embedOwner) {
       paintHook = null;
       showSwitcher = false;

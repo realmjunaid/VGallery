@@ -6,10 +6,51 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * The TeleDrive index, byte-for-byte the document Windows writes:
+ * TDLib shifts the MTProto server message id left by this many bits
+ * (`MessageId::SERVER_ID_SHIFT` in TDLib): a TDLib message id is always a multiple of
+ * 2^20 = 1_048_576, and the server id is the quotient.
+ */
+const val TD_SERVER_ID_SHIFT = 20
+
+/** One server id step in TDLib ids: `1 shl 20` = 1_048_576. */
+const val TD_SERVER_ID_MULTIPLIER: Long = 1L shl TD_SERVER_ID_SHIFT
+
+/** The index stores the raw MTProto server ids Windows uses (the `idSpace` marker). */
+const val ID_SPACE_SERVER = "server"
+
+/**
+ * Internal sentinel for an index written before [DriveIndex.idSpace] existed. Its ids may be
+ * TDLib ids, so they are migrated when the index is loaded. Never written back to disk.
+ */
+const val ID_SPACE_LEGACY = "tdlib-legacy"
+
+/**
+ * A TDLib message id as the server id the shared index stores, so Windows can open the
+ * file too. Fails loudly for an id that is not server-backed (a local or yet-unsent message):
+ * storing it would write an id no other device can resolve.
+ */
+fun tdlibToServerId(tdlibId: Long): Long {
+    require(tdlibId > 0 && tdlibId % TD_SERVER_ID_MULTIPLIER == 0L) {
+        "Message id $tdlibId is not a server message id (local or unsent message)."
+    }
+    return tdlibId / TD_SERVER_ID_MULTIPLIER
+}
+
+/** The TDLib message id to use in a request for a stored server id. */
+fun serverToTdlibId(serverId: Long): Long {
+    require(serverId > 0) { "Message id $serverId is not a valid server message id." }
+    return serverId * TD_SERVER_ID_MULTIPLIER
+}
+
+/**
+ * The TeleDrive index, the document Windows writes:
  * `vgallery-indice.json`, pinned in the "VGallery Drive" channel, with camelCase fields.
  * Both apps merge it by `modifiedAt` per id, so either one can upload without losing the
  * other's changes.
+ *
+ * [idSpace] records what [DriveEntry.msgId], [DriveEntry.thumbMsgId] and [DrivePart.msgId]
+ * mean: `"server"` is the MTProto server id, shared with Windows. A document without the
+ * marker predates it (Android wrote TDLib ids) and is migrated by [migrateIdSpace].
  */
 data class DriveIndex(
     val version: Int = 1,
@@ -18,6 +59,7 @@ data class DriveIndex(
     val entries: List<DriveEntry> = emptyList(),
     val tags: List<DriveTag> = emptyList(),
     val folders: List<DriveFolder> = emptyList(),
+    val idSpace: String = ID_SPACE_SERVER,
 ) {
     fun toJson(): String = JSONObject().apply {
         put("version", version)
@@ -26,7 +68,34 @@ data class DriveIndex(
         put("entries", JSONArray(entries.map { it.toJson() }))
         put("tags", JSONArray(tags.map { it.toJson() }))
         put("folders", JSONArray(folders.map { it.toJson() }))
+        // Only a migrated index claims the marker; omitting it makes the next load migrate.
+        if (idSpace == ID_SPACE_SERVER) put("idSpace", ID_SPACE_SERVER)
     }.toString()
+
+    /**
+     * Converts an old index's TDLib message ids to server ids, once. Ids that are already
+     * server ids (small, not a multiple of 2^20) are left alone, and a marked index returns
+     * itself unchanged, so the migration can never run twice.
+     */
+    fun migrateIdSpace(): DriveIndex {
+        if (idSpace == ID_SPACE_SERVER) return this
+        fun migrate(id: Long): Long =
+            if (id >= TD_SERVER_ID_MULTIPLIER && id % TD_SERVER_ID_MULTIPLIER == 0L) {
+                id / TD_SERVER_ID_MULTIPLIER
+            } else {
+                id
+            }
+        val migratedEntries = entries.map { entry ->
+            val parts = entry.parts.map { it.copy(msgId = migrate(it.msgId)) }
+            entry.copy(
+                // Kept consistent: the entry's id is its first usable part's, else its own.
+                msgId = parts.firstOrNull()?.msgId?.takeIf { it > 0 } ?: migrate(entry.msgId),
+                thumbMsgId = entry.thumbMsgId?.let(::migrate)?.takeIf { it > 0 },
+                parts = parts,
+            )
+        }
+        return copy(idSpace = ID_SPACE_SERVER, entries = migratedEntries)
+    }
 
     companion object {
         fun parse(raw: String): DriveIndex? = runCatching {
@@ -38,6 +107,12 @@ data class DriveIndex(
                 entries = root.optJSONArray("entries").objects { DriveEntry.fromJson(it) },
                 tags = root.optJSONArray("tags").objects { DriveTag.fromJson(it) },
                 folders = root.optJSONArray("folders").objects { DriveFolder.fromJson(it) },
+                // A missing marker (or an unknown one) means "migrate on load".
+                idSpace = if (root.optString("idSpace", "") == ID_SPACE_SERVER) {
+                    ID_SPACE_SERVER
+                } else {
+                    ID_SPACE_LEGACY
+                },
             )
         }.getOrNull()
     }
@@ -123,7 +198,8 @@ data class DriveEntry(
             kind = obj.optString("kind"),
             size = obj.optLong("size", 0L),
             msgId = obj.optLong("msgId", 0L),
-            thumbMsgId = if (obj.isNull("thumbMsgId")) null else obj.optLong("thumbMsgId", 0L),
+            // 0 means "no thumbnail", the same as a missing field.
+            thumbMsgId = if (obj.isNull("thumbMsgId")) null else obj.optLong("thumbMsgId", 0L).takeIf { it > 0 },
             createdAt = obj.optLong("createdAt", 0L),
             modifiedAt = obj.optLong("modifiedAt", 0L),
             deleted = obj.optBoolean("deleted", false),
@@ -283,6 +359,10 @@ fun mergeIndex(
     remote: DriveIndex,
     nowMs: Long = System.currentTimeMillis(),
 ): DriveIndex {
+    // Both sides are in server ids before they are compared: an old TDLib-id index and a
+    // Windows one would otherwise look like different files (and merge into duplicates).
+    val safeLocal = local.migrateIdSpace()
+    val safeRemote = remote.migrateIdSpace()
     val cutoff = nowMs - TOMBSTONE_TTL_MS
     fun <T> mergeBy(localItems: List<T>, remoteItems: List<T>, key: (T) -> String, modified: (T) -> Long): List<T> {
         val merged = LinkedHashMap<String, T>()
@@ -297,17 +377,18 @@ fun mergeIndex(
     // A tag or folder record is a label/tree node: losing it loses what it groups, so it
     // outlives the tombstone window while a media entry (which is also deleted in Telegram)
     // does not need to.
-    val entries = mergeBy(local.entries, remote.entries, { it.id }, { it.modifiedAt })
+    val entries = mergeBy(safeLocal.entries, safeRemote.entries, { it.id }, { it.modifiedAt })
         .filter { !it.deleted || it.modifiedAt >= cutoff }
-    val tags = mergeBy(local.tags, remote.tags, { it.id }, { it.modifiedAt })
-    val folders = mergeBy(local.folders, remote.folders, { it.path }, { it.modifiedAt })
+    val tags = mergeBy(safeLocal.tags, safeRemote.tags, { it.id }, { it.modifiedAt })
+    val folders = mergeBy(safeLocal.folders, safeRemote.folders, { it.path }, { it.modifiedAt })
     return DriveIndex(
-        version = maxOf(local.version, remote.version).coerceAtLeast(1),
-        rev = maxOf(local.rev, remote.rev),
-        updatedAt = maxOf(local.updatedAt, remote.updatedAt),
+        version = maxOf(safeLocal.version, safeRemote.version).coerceAtLeast(1),
+        rev = maxOf(safeLocal.rev, safeRemote.rev),
+        updatedAt = maxOf(safeLocal.updatedAt, safeRemote.updatedAt),
         entries = entries,
         tags = tags,
         folders = folders,
+        idSpace = ID_SPACE_SERVER,
     )
 }
 

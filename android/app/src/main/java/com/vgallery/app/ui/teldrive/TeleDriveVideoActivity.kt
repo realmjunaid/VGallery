@@ -16,7 +16,9 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -55,7 +57,14 @@ class TeleDriveVideoActivity : ComponentActivity() {
             finish()
             return
         }
-        val mime = intent?.getStringExtra(EXTRA_MIME) ?: "video/*"
+        // Refuse early (with a message) when the index no longer knows the entry, instead of
+        // crashing the player deep inside its loader thread.
+        if (runCatching { repository.requireEntry(entryId) }.isFailure) {
+            Toast.makeText(this, "That video is no longer in TeleDrive", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        val mime = intent?.getStringExtra(EXTRA_MIME).orEmpty()
         val appContext = applicationContext
         enableEdgeToEdge()
         setContent {
@@ -90,6 +99,10 @@ private fun BoxScope.CloseButton(onClick: () -> Unit) {
     }
 }
 
+/** A real mime ("video/mp4"), not a wildcard or empty one: ExoPlayer sniffs those. */
+private fun String.isConcreteMimeType(): Boolean =
+    isNotBlank() && contains('/') && !endsWith("*")
+
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 private fun StreamedVideo(
@@ -99,18 +112,32 @@ private fun StreamedVideo(
     onError: () -> Unit,
 ) {
     val context = LocalContext.current
-    val player = remember {
-        val factory = DefaultMediaSourceFactory(
-            DataSource.Factory { TeleDriveDataSource(repository) }
-        )
-        ExoPlayer.Builder(context, factory).build().apply {
-            setMediaItem(MediaItem.Builder().setUri(mediaUri).setMimeType(mime).build())
-            addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) = onError()
-            })
-            playWhenReady = true
-            prepare()
-        }
+    // The listener outlives recompositions: always call the latest onError.
+    val currentOnError = rememberUpdatedState(onError)
+    val player = remember(mediaUri, mime) {
+        runCatching {
+            val factory = DefaultMediaSourceFactory(
+                DataSource.Factory { TeleDriveDataSource(repository) }
+            )
+            ExoPlayer.Builder(context, factory).build().apply {
+                setMediaItem(
+                    MediaItem.Builder()
+                        .setUri(mediaUri)
+                        .apply { if (mime.isConcreteMimeType()) setMimeType(mime) }
+                        .build()
+                )
+                addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) = currentOnError.value()
+                })
+                playWhenReady = true
+                prepare()
+            }
+        }.getOrNull()
+    }
+    if (player == null) {
+        // A synchronous player failure is an error state, never a composition crash.
+        LaunchedEffect(Unit) { onError() }
+        return
     }
     DisposableEffect(player) {
         onDispose { player.release() }

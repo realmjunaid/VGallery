@@ -176,6 +176,7 @@ pub async fn browser_open(
     let handle_download = app.clone();
     let handle_popup = app.clone();
     let handle_extension = app.clone();
+    let label_popup = label.clone();
     let handle_nav = app.clone();
     let handle_title = app.clone();
     let label_nav = label.clone();
@@ -185,8 +186,14 @@ pub async fn browser_open(
         .initialization_script(POPUP_INJECT)
         .on_navigation(move |url| {
             if url.scheme() == POPUP_SCHEME {
-                if let Ok(target) = popup_target(url) {
-                    let _ = open_popup_window(&handle_extension, &target);
+                // The site setting decides; a page cannot open popups by itself.
+                let allowed = handle_extension
+                    .state::<PopupState>()
+                    .popup_enabled(&label_popup);
+                if allowed {
+                    if let Ok(target) = popup_target(url) {
+                        let _ = open_popup_window(&handle_extension, &target);
+                    }
                 }
                 return false;
             }
@@ -293,6 +300,9 @@ pub async fn browser_current_url(app: AppHandle, label: String) -> Result<String
 pub async fn browser_close(app: AppHandle, label: String) -> Result<(), String> {
     if let Some(webview) = app.get_webview(&label) {
         webview.close().map_err(|e| e.to_string())?;
+    }
+    if let Some(state) = app.try_state::<PopupState>() {
+        state.set_popup_enabled(&label, false);
     }
     Ok(())
 }
@@ -977,15 +987,13 @@ const POPUP_CHROME_INJECT: &str = r#"
   if (window.__vgPopupChrome) return;
   window.__vgPopupChrome = true;
 
-  function invoke(command) {
+  // Chrome actions travel through the host scheme (the popup's webview has no
+  // IPC permission for remote pages): on_navigation performs them natively.
+  function ask(action) {
     try {
-      const internals = window.__TAURI_INTERNALS__;
-      if (internals && typeof internals.invoke === "function") {
-        const sent = internals.invoke(command, {});
-        if (sent && typeof sent.catch === "function") sent.catch(() => {});
-      }
+      location.href = "vgallery-popup:!" + action;
     } catch {
-      // No IPC; the window can still be moved with the keyboard.
+      // Nothing else to do.
     }
   }
 
@@ -1039,14 +1047,14 @@ const POPUP_CHROME_INJECT: &str = r#"
     drag.addEventListener("mousedown", (event) => {
       if (event.button !== 0) return;
       event.preventDefault();
-      invoke("popup_drag_start");
+      ask("drag");
     });
     const close = document.createElement("button");
     close.id = "vg-popup-close";
     close.type = "button";
     close.title = "Close";
     close.textContent = "\u00d7";
-    close.addEventListener("click", () => invoke("popup_close"));
+    close.addEventListener("click", () => ask("close"));
     bar.append(drag, close);
     root.append(bar);
   }
@@ -1271,6 +1279,8 @@ fn normalize_popup_size(width: f64, height: f64) -> (f64, f64) {
 struct PopupStateInner {
     /// Popup window label -> the URL it shows.
     windows: HashMap<String, String>,
+    /// Browser tab label -> whether the popup setting is on for its site.
+    enabled: HashMap<String, bool>,
     /// Last known bounds, mirrored to disk.
     bounds: Option<PopupBounds>,
     last_save: Option<std::time::Instant>,
@@ -1281,6 +1291,23 @@ struct PopupStateInner {
 #[derive(Default)]
 pub struct PopupState {
     inner: std::sync::Mutex<PopupStateInner>,
+}
+
+impl PopupState {
+    /// The frontend mirrors the per-site popup setting here, so the injected
+    /// page script cannot open popups on sites where the user turned it off.
+    pub(crate) fn set_popup_enabled(&self, label: &str, enabled: bool) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.enabled.insert(label.to_string(), enabled);
+        }
+    }
+
+    pub(crate) fn popup_enabled(&self, label: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.enabled.get(label).copied().unwrap_or(false))
+            .unwrap_or(false)
+    }
 }
 
 fn popup_bounds_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -1405,6 +1432,8 @@ fn open_popup_window(app: &AppHandle, raw: &str) -> Result<(), String> {
     }
 
     let handle_download = app.clone();
+    let chrome_app = app.clone();
+    let chrome_label = label.clone();
     builder = builder
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, .. } => {
@@ -1414,7 +1443,26 @@ fn open_popup_window(app: &AppHandle, raw: &str) -> Result<(), String> {
             }
             _ => true,
         })
-        .on_navigation(|url| !crate::adblock::is_blocked(url.as_str()))
+        .on_navigation(move |url| {
+            if url.scheme() == POPUP_SCHEME {
+                // The borderless window's drag strip and close button.
+                match url.path() {
+                    "!drag" => {
+                        if let Some(window) = chrome_app.get_webview_window(&chrome_label) {
+                            let _ = window.start_dragging();
+                        }
+                    }
+                    "!close" => {
+                        if let Some(window) = chrome_app.get_webview_window(&chrome_label) {
+                            let _ = window.close();
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            !crate::adblock::is_blocked(url.as_str())
+        })
         .on_document_title_changed(|window, title| {
             if !title.trim().is_empty() {
                 let _ = window.set_title(&title);
@@ -1464,6 +1512,9 @@ pub async fn browser_popup_config(
     mode: String,
 ) -> Result<(), String> {
     let webview = webview(&app, &label)?;
+    if let Some(state) = app.try_state::<PopupState>() {
+        state.set_popup_enabled(&label, enabled);
+    }
     let mode = if mode == "all" { "all" } else { "newtab" };
     let script = format!(
         "try {{ document.documentElement.setAttribute('data-vg-popup', JSON.stringify({{ enabled: {enabled}, mode: '{mode}' }})); }} catch (error) {{}}"

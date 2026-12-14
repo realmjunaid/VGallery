@@ -616,7 +616,9 @@ fn ext_from(value: &str) -> Option<String> {
 fn query_param(url: &str, key: &str) -> Option<String> {
     let query = url.split_once('?')?.1.split('#').next()?;
     for pair in query.split('&') {
-        let (name, value) = pair.split_once('=')?;
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
         if name == key && !value.is_empty() {
             return Some(percent_decode(value));
         }

@@ -8,6 +8,7 @@ import com.vgallery.app.data.telegram.DriveIndex
 import com.vgallery.app.data.telegram.TeleDriveRepository
 import com.vgallery.app.data.telegram.TelegramClient
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 /** Something the screen has to do outside Compose (open a viewer, show a toast). */
@@ -64,14 +66,23 @@ class TeleDriveViewModel @Inject constructor(
     val events = _events.receiveAsFlow()
 
     /** Entries whose download/open is already running, so repeated taps never race. */
-    private val opening = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val opening = ConcurrentHashMap.newKeySet<String>()
+
+    /** Thumbnail failures already shown, so a grid of failing tiles shows one banner, not twenty. */
+    private val reportedThumbFailures = ConcurrentHashMap.newKeySet<String>()
 
     fun start() {
-        viewModelScope.launch { client.start() }
+        viewModelScope.launch {
+            runCatching { client.start() }
+                .onFailure { _error.value = it.message ?: "Telegram could not start" }
+        }
     }
 
     fun retry() {
-        viewModelScope.launch { client.retry() }
+        viewModelScope.launch {
+            runCatching { client.retry() }
+                .onFailure { _error.value = it.message ?: "Telegram could not start" }
+        }
     }
 
     fun refresh() {
@@ -82,6 +93,7 @@ class TeleDriveViewModel @Inject constructor(
     }
 
     fun clearError() {
+        reportedThumbFailures.clear()
         _error.value = null
     }
 
@@ -95,15 +107,36 @@ class TeleDriveViewModel @Inject constructor(
 
     fun subfolders(folder: String): List<String> = repository.subfolders(folder)
 
-    /** Thumbnail file for a grid tile, downloaded once and cached. */
-    suspend fun thumbnail(entry: DriveEntry): File? = repository.downloadThumbnail(entry.id)
+    /**
+     * Thumbnail file for a grid tile, downloaded once and cached. A TDLib or storage failure
+     * becomes the error banner: an exception here would crash the composition that asked.
+     */
+    suspend fun thumbnail(entry: DriveEntry): File? =
+        guardedThumbnail("thumb:${entry.id}") { repository.downloadThumbnail(entry.id) }
 
     /** Cover for a folder tile: the thumbnail of the first media inside it. */
-    suspend fun folderCover(folder: String): File? = repository.downloadFolderCover(folder)
+    suspend fun folderCover(folder: String): File? =
+        guardedThumbnail("cover:$folder") { repository.downloadFolderCover(folder) }
+
+    private suspend fun guardedThumbnail(key: String, block: suspend () -> File?): File? =
+        try {
+            block()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (t: Throwable) {
+            // Never let one tile's failure take the whole screen (or app) down.
+            if (reportedThumbFailures.add(key)) {
+                _error.value = t.message ?: "Could not load TeleDrive previews"
+            }
+            null
+        }
 
     /** Deletes the downloaded media and thumbnails (never the index or the Telegram files). */
     fun clearCache() {
-        viewModelScope.launch { repository.clearCache() }
+        viewModelScope.launch {
+            runCatching { repository.clearCache() }
+                .onFailure { _error.value = it.message ?: "Could not clear the cache" }
+        }
     }
 
     /**
@@ -122,11 +155,15 @@ class TeleDriveViewModel @Inject constructor(
             try {
                 runCatching { repository.downloadFile(entry.id) }
                     .onSuccess { file ->
-                        val mime = when {
-                            entry.mime.startsWith("image/") || entry.mime.startsWith("video/") -> entry.mime
-                            entry.kind == "video" -> "video/*"
-                            else -> "image/*"
-                        }
+                        // The real type: ViewMediaActivity shows images/videos, the system
+                        // chooser handles everything else (a PDF as an image would fail).
+                        val mime = entry.mime.takeIf { it.contains('/') && it.isNotBlank() }
+                            ?: when (entry.kind) {
+                                "image" -> "image/*"
+                                "video" -> "video/*"
+                                "audio" -> "audio/*"
+                                else -> "*/*"
+                            }
                         _events.trySend(TeleDriveEvent.OpenMedia(file, mime, entry.kind == "video"))
                     }
                     .onFailure {

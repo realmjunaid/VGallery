@@ -8,6 +8,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,17 @@ fun TrashPurgePrompt(
         viewModel.consentRequests.collect { sender ->
             consentLauncher.launch(IntentSenderRequest.Builder(sender).build())
         }
+    }
+    // A request raised while no consent sheet was showing (or one the user backed out of):
+    // the pending IntentSender survives as state, so it is shown again instead of lost.
+    val pendingConsent by viewModel.pendingConsent.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingConsent) {
+        val sender = pendingConsent ?: return@LaunchedEffect
+        consentLauncher.launch(IntentSenderRequest.Builder(sender).build())
+    }
+    // This prompt leaving composition mid-consent must not leave the delete waiting forever.
+    DisposableEffect(Unit) {
+        onDispose { viewModel.consentDismissed() }
     }
 
     if (!enabled || dismissed || expired.isEmpty()) return

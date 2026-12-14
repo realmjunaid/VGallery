@@ -754,33 +754,71 @@ pub async fn tg_qr_poll(app: AppHandle) -> Result<TgQrStep, String> {
 // Storage channel
 // ---------------------------------------------------------------------------
 
-fn peer_of_channel(id: i64, hash: i64) -> PeerRef {
-    PeerRef {
-        id: PeerId::channel(id).expect("channel id in range"),
+fn peer_of_channel(id: i64, hash: i64) -> Result<PeerRef, String> {
+    Ok(PeerRef {
+        id: PeerId::channel(id).ok_or_else(|| "That channel id is not valid.".to_string())?,
         auth: PeerAuth::from_hash(hash),
-    }
+    })
 }
 
-async fn find_channel(client: &Client) -> Result<Option<(i64, i64, String)>, String> {
+/// Every channel called "VGallery Drive" in this account, newest id last.
+async fn channel_candidates(client: &Client) -> Result<Vec<(i64, i64)>, String> {
+    let mut found = Vec::new();
     let mut dialogs = client.iter_dialogs();
-    let mut scanned = 0;
     while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
-        scanned += 1;
-        if scanned > 500 {
-            break;
-        }
         if let grammers_client::peer::Peer::Channel(channel) = dialog.peer() {
-            let title = channel.title().to_string();
-            if title == CHANNEL_TITLE {
-                return Ok(Some((
-                    channel.id().bare_id().unwrap_or_default(),
-                    channel.raw.access_hash.unwrap_or_default(),
-                    title,
-                )));
+            // Only this account's own channels; joined channels are not storage.
+            let owned = channel.raw.creator
+                || channel
+                    .raw
+                    .admin_rights
+                    .as_ref()
+                    .map(|rights| match rights {
+                    grammers_client::tl::enums::ChatAdminRights::Rights(rights) => {
+                        rights.post_messages
+                    }
+                })
+                    .unwrap_or(false);
+            if !owned || channel.title() != CHANNEL_TITLE {
+                continue;
+            }
+            found.push((
+                channel.id().bare_id().unwrap_or_default(),
+                channel.raw.access_hash.unwrap_or_default(),
+            ));
+        }
+    }
+    found.sort_by_key(|(id, _)| *id);
+    Ok(found)
+}
+
+/// True when the channel's newest messages already contain an index upload.
+async fn channel_has_index(client: &Client, peer: PeerRef) -> bool {
+    let mut messages = client.iter_messages(peer).limit(20);
+    while let Ok(Some(message)) = messages.next().await {
+        if let Some(grammers_client::media::Media::Document(document)) = message.media() {
+            if document.name() == Some(INDEX_FILE_NAME) {
+                return true;
             }
         }
     }
-    Ok(None)
+    false
+}
+
+/// Finds the storage channel: one holding the index first, then any with that
+/// title, so connecting never creates a duplicate while one exists.
+async fn find_channel(client: &Client) -> Result<Option<(i64, i64, String)>, String> {
+    let candidates = channel_candidates(client).await?;
+    for (id, hash) in &candidates {
+        if let Ok(peer) = peer_of_channel(*id, *hash) {
+            if channel_has_index(client, peer).await {
+                return Ok(Some((*id, *hash, CHANNEL_TITLE.to_string())));
+            }
+        }
+    }
+    Ok(candidates
+        .last()
+        .map(|(id, hash)| (*id, *hash, CHANNEL_TITLE.to_string())))
 }
 
 async fn ensure_channel(app: &AppHandle) -> Result<(PeerRef, String), String> {
@@ -794,7 +832,7 @@ async fn ensure_channel(app: &AppHandle) -> Result<(PeerRef, String), String> {
     }
     let mut config = load_config(app);
     if let (Some(id), Some(hash)) = (config.channel_id, config.channel_hash) {
-        let peer = peer_of_channel(id, hash);
+        let peer = peer_of_channel(id, hash)?;
         if client.resolve_peer(peer.clone()).await.is_ok() {
             let title = config.channel_title.clone().unwrap_or_else(|| CHANNEL_TITLE.into());
             let mut inner = state.inner.lock().await;
@@ -811,7 +849,7 @@ async fn ensure_channel(app: &AppHandle) -> Result<(PeerRef, String), String> {
         config.channel_hash = Some(hash);
         config.channel_title = Some(title.clone());
         save_config(app, &config)?;
-        let peer = peer_of_channel(id, hash);
+        let peer = peer_of_channel(id, hash)?;
         let mut inner = state.inner.lock().await;
         inner.peer = Some(peer.clone());
         return Ok((peer, title));
@@ -840,7 +878,7 @@ async fn ensure_channel(app: &AppHandle) -> Result<(PeerRef, String), String> {
     config.channel_hash = Some(hash);
     config.channel_title = Some(title.clone());
     save_config(app, &config)?;
-    let peer = peer_of_channel(id, hash);
+    let peer = peer_of_channel(id, hash)?;
     let mut inner = state.inner.lock().await;
     inner.peer = Some(peer.clone());
     Ok((peer, title))
@@ -873,6 +911,22 @@ pub async fn tg_channels_list(app: AppHandle) -> Result<Vec<TgChannelInfo>, Stri
             break;
         }
         if let grammers_client::peer::Peer::Channel(channel) = dialog.peer() {
+            // Only channels this account owns or can post to; joined channels
+            // are not storage and only clutter the picker.
+            let owned = channel.raw.creator
+                || channel
+                    .raw
+                    .admin_rights
+                    .as_ref()
+                    .map(|rights| match rights {
+                    grammers_client::tl::enums::ChatAdminRights::Rights(rights) => {
+                        rights.post_messages
+                    }
+                })
+                    .unwrap_or(false);
+            if !owned {
+                continue;
+            }
             items.push(TgChannelInfo {
                 id: channel.id().bare_id().unwrap_or_default(),
                 access_hash: channel.raw.access_hash.unwrap_or_default().to_string(),
@@ -896,7 +950,7 @@ pub async fn tg_channel_set(
         .parse()
         .map_err(|_| "That channel reference is not valid.".to_string())?;
     let client = authorized_client(&app).await?;
-    let peer = peer_of_channel(id, hash);
+    let peer = peer_of_channel(id, hash)?;
     client
         .resolve_peer(peer.clone())
         .await
@@ -1405,6 +1459,8 @@ async fn upload_one(
         } else {
             label.clone()
         };
+        // Documents keep the original bytes; Telegram never recompresses them.
+        // (Sending as photo/video media would re-encode the file.)
         let message = send_message_retry(
             client,
             peer.clone(),

@@ -22,12 +22,14 @@ import com.vgallery.app.data.gallery.tagIdFromAlbumKey
 import com.vgallery.app.data.preferences.AppPreferences
 import com.vgallery.app.data.preferences.SortOrder
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /** Home card for a non-empty app-only tag folder. */
@@ -132,7 +134,9 @@ class DeviceGalleryViewModel @Inject constructor(
         if (snapshot.isEmpty()) return
         val refreshed = repository.sniffAnimatedWebps(snapshot)
         if (refreshed === snapshot) return
-        _uiState.update { derive(it, refreshed) }
+        // Regrouping the whole library is CPU work: keep it off the main thread.
+        val next = withContext(Dispatchers.Default) { derive(_uiState.value, refreshed) }
+        _uiState.value = next
     }
 
     private fun derive(state: DeviceGalleryUiState, rows: List<DevicePhotoRow>): DeviceGalleryUiState {
@@ -228,7 +232,11 @@ class DeviceGalleryViewModel @Inject constructor(
         viewModelScope.launch {
             if (openingRealFolder) repository.markFolderOpened(name)
             val rows = repository.loadAllPhotos(fresh = false)
-            _uiState.update { derive(it.copy(isLoading = false), rows) }
+            // Grouping and sorting the library is CPU work: keep it off the main thread.
+            val next = withContext(Dispatchers.Default) {
+                derive(_uiState.value.copy(isLoading = false), rows)
+            }
+            _uiState.value = next
         }
     }
 

@@ -38,64 +38,104 @@ object AppBackup {
         }.toString(2)
     }
 
-    suspend fun importJson(preferences: AppPreferences, raw: String): Boolean = runCatching {
+    /**
+     * Everything a backup can restore, already parsed and validated. Applying it is then a
+     * plain sequence of writes over a model that cannot fail halfway: a corrupt field rejects
+     * the whole file before a single setting has been touched, instead of leaving the app
+     * half-imported and reporting failure.
+     */
+    private data class ImportedSettings(
+        val themeMode: ThemeMode?,
+        val accent: AccentChoice?,
+        val amoledBlack: Boolean?,
+        val groupSimilarFolders: Boolean?,
+        val autoAdvanceDelaySeconds: Int?,
+        val videoSeekSkipSeconds: Int?,
+        val tagFoldersJson: String?,
+        val browserBookmarksJson: String?,
+        val browserHomeShortcutsJson: String?,
+        val browserHistoryJson: String?,
+        val browserSavedPagesJson: String?,
+        val browserAdBlock: Boolean?,
+        val adBlockExceptions: Set<String>?,
+        val desktopSiteHosts: Set<String>?,
+        val popupSiteHosts: Set<String>?,
+        val downloadWifiOnly: Boolean?,
+        val downloadSpeedLimitKbps: Int?,
+    )
+
+    /** Parses and validates the whole backup, or throws. Never touches [AppPreferences]. */
+    private fun parse(raw: String): ImportedSettings {
         val root = JSONObject(raw)
         val version = root.optInt("version", 0)
         if (version > VERSION) error("Unsupported backup version")
 
-        root.optString("themeMode").takeIf { it.isNotBlank() }?.let { stored ->
-            ThemeMode.entries.firstOrNull { it.name == stored }?.let { preferences.updateThemeMode(it) }
+        // getBoolean/getInt/getString throw on a wrong type, which rejects the file up front.
+        fun bool(name: String): Boolean? = if (root.has(name)) root.getBoolean(name) else null
+        fun int(name: String): Int? = if (root.has(name)) root.getInt(name) else null
+        fun text(name: String): String? =
+            if (root.has(name)) root.getString(name).takeIf { it.isNotBlank() } else null
+
+        // JSON payloads restored verbatim must themselves be readable, or the app would
+        // come back with a setting it can never parse.
+        fun jsonText(name: String): String? = text(name)?.also { value ->
+            JSONArray(value)
         }
-        root.optString("accentChoice").takeIf { it.isNotBlank() }?.let { stored ->
-            AccentChoice.entries.firstOrNull { it.name == stored }?.let { preferences.updateAccent(it) }
+
+        return ImportedSettings(
+            themeMode = text("themeMode")?.let { stored ->
+                ThemeMode.entries.firstOrNull { it.name == stored }
+            },
+            accent = text("accentChoice")?.let { stored ->
+                AccentChoice.entries.firstOrNull { it.name == stored }
+            },
+            amoledBlack = bool("amoledBlack"),
+            groupSimilarFolders = bool("groupSimilarFolders"),
+            autoAdvanceDelaySeconds = int("autoAdvanceDelaySeconds"),
+            videoSeekSkipSeconds = int("videoSeekSkipSeconds"),
+            tagFoldersJson = jsonText("tagFoldersJson"),
+            browserBookmarksJson = jsonText("browserBookmarksJson"),
+            browserHomeShortcutsJson = jsonText("browserHomeShortcutsJson"),
+            browserHistoryJson = jsonText("browserHistoryJson"),
+            browserSavedPagesJson = jsonText("browserSavedPagesJson"),
+            browserAdBlock = bool("browserAdBlock"),
+            adBlockExceptions = root.optJSONArray("adBlockExceptions")?.let(::jsonArrayToSet),
+            desktopSiteHosts = root.optJSONArray("desktopSiteHosts")?.let(::jsonArrayToSet),
+            popupSiteHosts = root.optJSONArray("popupSiteHosts")?.let(::jsonArrayToSet),
+            downloadWifiOnly = bool("downloadWifiOnly"),
+            downloadSpeedLimitKbps = int("downloadSpeedLimitKbps"),
+        )
+    }
+
+    suspend fun importJson(preferences: AppPreferences, raw: String): Boolean {
+        val imported = runCatching { parse(raw) }.getOrElse { return false }
+
+        // Each write reports its own outcome; a failing DataStore write still leaves the
+        // settings already applied, so the import says so instead of pretending success.
+        var ok = true
+        fun record(written: Boolean) {
+            if (!written) ok = false
         }
-        if (root.has("amoledBlack")) {
-            preferences.updateAmoledBlack(root.getBoolean("amoledBlack"))
-        }
-        if (root.has("groupSimilarFolders")) {
-            preferences.updateGroupSimilarFolders(root.getBoolean("groupSimilarFolders"))
-        }
-        if (root.has("autoAdvanceDelaySeconds")) {
-            preferences.updateAutoAdvanceDelay(root.getInt("autoAdvanceDelaySeconds"))
-        }
-        if (root.has("videoSeekSkipSeconds")) {
-            preferences.updateVideoSeekSkipSeconds(root.getInt("videoSeekSkipSeconds"))
-        }
-        root.optString("tagFoldersJson").takeIf { it.isNotBlank() }?.let {
-            preferences.setTagFoldersJson(it)
-        }
-        root.optString("browserBookmarksJson").takeIf { it.isNotBlank() }?.let {
-            preferences.setBrowserBookmarksJson(it)
-        }
-        root.optString("browserHomeShortcutsJson").takeIf { it.isNotBlank() }?.let {
-            preferences.setBrowserHomeShortcutsJson(it)
-        }
-        root.optString("browserHistoryJson").takeIf { it.isNotBlank() }?.let {
-            preferences.setBrowserHistoryJson(it)
-        }
-        root.optString("browserSavedPagesJson").takeIf { it.isNotBlank() }?.let {
-            preferences.setBrowserSavedPagesJson(it)
-        }
-        if (root.has("browserAdBlock")) {
-            preferences.setBrowserAdBlockEnabled(root.getBoolean("browserAdBlock"))
-        }
-        root.optJSONArray("adBlockExceptions")?.let { arr ->
-            preferences.setAdBlockExceptions(jsonArrayToSet(arr))
-        }
-        root.optJSONArray("desktopSiteHosts")?.let { arr ->
-            preferences.setDesktopSiteHosts(jsonArrayToSet(arr))
-        }
-        root.optJSONArray("popupSiteHosts")?.let { arr ->
-            preferences.setPopupSiteHosts(jsonArrayToSet(arr))
-        }
-        if (root.has("downloadWifiOnly")) {
-            preferences.setDownloadWifiOnly(root.getBoolean("downloadWifiOnly"))
-        }
-        if (root.has("downloadSpeedLimitKbps")) {
-            preferences.setDownloadSpeedLimitKbps(root.getInt("downloadSpeedLimitKbps"))
-        }
-        true
-    }.getOrDefault(false)
+
+        imported.themeMode?.let { record(preferences.updateThemeMode(it)) }
+        imported.accent?.let { record(preferences.updateAccent(it)) }
+        imported.amoledBlack?.let { record(preferences.updateAmoledBlack(it)) }
+        imported.groupSimilarFolders?.let { record(preferences.updateGroupSimilarFolders(it)) }
+        imported.autoAdvanceDelaySeconds?.let { record(preferences.updateAutoAdvanceDelay(it)) }
+        imported.videoSeekSkipSeconds?.let { record(preferences.updateVideoSeekSkipSeconds(it)) }
+        imported.tagFoldersJson?.let { record(preferences.setTagFoldersJson(it)) }
+        imported.browserBookmarksJson?.let { record(preferences.setBrowserBookmarksJson(it)) }
+        imported.browserHomeShortcutsJson?.let { record(preferences.setBrowserHomeShortcutsJson(it)) }
+        imported.browserHistoryJson?.let { record(preferences.setBrowserHistoryJson(it)) }
+        imported.browserSavedPagesJson?.let { record(preferences.setBrowserSavedPagesJson(it)) }
+        imported.browserAdBlock?.let { record(preferences.setBrowserAdBlockEnabled(it)) }
+        imported.adBlockExceptions?.let { record(preferences.setAdBlockExceptions(it)) }
+        imported.desktopSiteHosts?.let { record(preferences.setDesktopSiteHosts(it)) }
+        imported.popupSiteHosts?.let { record(preferences.setPopupSiteHosts(it)) }
+        imported.downloadWifiOnly?.let { record(preferences.setDownloadWifiOnly(it)) }
+        imported.downloadSpeedLimitKbps?.let { record(preferences.setDownloadSpeedLimitKbps(it)) }
+        return ok
+    }
 
     private fun jsonArrayToSet(arr: JSONArray): Set<String> =
         buildSet {

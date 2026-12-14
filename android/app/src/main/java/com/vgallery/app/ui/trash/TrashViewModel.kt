@@ -29,6 +29,13 @@ class TrashViewModel @Inject constructor(
 
     private val _consentRequests = MutableSharedFlow<IntentSender>(extraBufferCapacity = 1)
     val consentRequests: SharedFlow<IntentSender> = _consentRequests.asSharedFlow()
+
+    /**
+     * The consent sheet waiting on the user, if any. Held as state, not only as a flow event:
+     * a screen that goes away mid-prompt would otherwise leave the delete waiting forever.
+     */
+    private val _pendingConsent = MutableStateFlow<IntentSender?>(null)
+    val pendingConsent: StateFlow<IntentSender?> = _pendingConsent.asStateFlow()
     private var consentGate: CompletableDeferred<Boolean>? = null
 
     init {
@@ -38,8 +45,15 @@ class TrashViewModel @Inject constructor(
     }
 
     fun answerConsent(granted: Boolean) {
+        _pendingConsent.value = null
         consentGate?.complete(granted)
         consentGate = null
+    }
+
+    /** The screen showing the consent sheet went away: treat it as "not granted". */
+    fun consentDismissed() {
+        if (consentGate == null) return
+        answerConsent(false)
     }
 
     /** Restores items from Trash: removes them from the list (files were never touched). */
@@ -81,6 +95,9 @@ class TrashViewModel @Inject constructor(
                         consentGate?.complete(false)
                         val gate = CompletableDeferred<Boolean>()
                         consentGate = gate
+                        _pendingConsent.value = result.intentSender
+                        // Emitted after the state is set, so a collector that has just been
+                        // (re)started still sees the request through pendingConsent.
                         _consentRequests.emit(result.intentSender)
                         if (!gate.await()) {
                             // Earlier rounds may already have deleted some files: prune those.

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -55,6 +56,13 @@ class DownloadRepository @Inject constructor(
     /** Ids that already received one automatic retry after a transient HTTP failure. */
     private val autoRetried = ConcurrentHashMap.newKeySet<String>()
     private val scheduleMutex = Mutex()
+    /**
+     * One writer for [_items] and the queue file. Progress ticks, patches, queue
+     * transitions and appends each read-modify-write the list; without this they could
+     * interleave and the last writer would drop the others' changes (a finished status
+     * reverting to RUNNING, a freshly queued item vanishing).
+     */
+    private val itemsMutex = Mutex()
     private var runningCount = 0
     @Volatile private var wifiOnly = false
 
@@ -144,7 +152,9 @@ class DownloadRepository @Inject constructor(
                 mimeType = mime,
                 category = category,
             )
-            _items.value = store.append(item)
+            itemsMutex.withLock {
+                _items.value = store.append(item)
+            }
             notifier.notifyProgress(item)
             _toast.tryEmit("Download added: $fileName")
             pumpQueue()
@@ -199,7 +209,7 @@ class DownloadRepository @Inject constructor(
                     engine.pause(item.id)
                 }
             }
-            store.save(_items.value)
+            itemsMutex.withLock { store.save(_items.value) }
             syncForegroundService()
         }
     }
@@ -268,7 +278,7 @@ class DownloadRepository @Inject constructor(
                 }
                 DownloadStatus.QUEUED -> {
                     prioritizeQueued(id)
-                    store.save(_items.value)
+                    itemsMutex.withLock { store.save(_items.value) }
                     pumpQueue()
                 }
                 else -> Unit
@@ -277,6 +287,7 @@ class DownloadRepository @Inject constructor(
     }
 
     private fun prioritizeQueued(id: String) {
+        // A plain read-modify-write on the main thread: nothing else can run between the lines.
         val list = _items.value.toMutableList()
         val index = list.indexOfFirst { it.id == id && it.status == DownloadStatus.QUEUED }
         if (index <= 0) return
@@ -362,7 +373,9 @@ class DownloadRepository @Inject constructor(
                     engine.deletePublishedFile(item.localUri)
                 }
             }
-            _items.value = store.removeAll { it.id in idSet }
+            itemsMutex.withLock {
+                _items.value = store.removeAll { it.id in idSet }
+            }
             pumpQueue()
         }
     }
@@ -377,7 +390,9 @@ class DownloadRepository @Inject constructor(
                 requestExtras.remove(it.id)
                 engine.deleteWorkDir(it.id)
             }
-            _items.value = store.removeAll { it.status == DownloadStatus.COMPLETED }
+            itemsMutex.withLock {
+                _items.value = store.removeAll { it.status == DownloadStatus.COMPLETED }
+            }
         }
     }
 
@@ -498,28 +513,30 @@ class DownloadRepository @Inject constructor(
         if (!network.hasNetwork()) return
         val now = System.currentTimeMillis()
         val toStart = scheduleMutex.withLock {
-            buildList {
-                while (runningCount + size < MAX_CONCURRENT) {
-                    val index = _items.value.indexOfFirst { item ->
-                        item.status == DownloadStatus.QUEUED && item.scheduledAtMs <= now
+            itemsMutex.withLock {
+                buildList {
+                    while (runningCount + size < MAX_CONCURRENT) {
+                        val index = _items.value.indexOfFirst { item ->
+                            item.status == DownloadStatus.QUEUED && item.scheduledAtMs <= now
+                        }
+                        if (index < 0) break
+                        val next = _items.value[index]
+                        val list = _items.value.toMutableList()
+                        list[index] = next.copy(
+                            status = DownloadStatus.RUNNING,
+                            errorMessage = null,
+                            updatedAt = now,
+                        )
+                        _items.value = list
+                        add(next)
                     }
-                    if (index < 0) break
-                    val next = _items.value[index]
-                    val list = _items.value.toMutableList()
-                    list[index] = next.copy(
-                        status = DownloadStatus.RUNNING,
-                        errorMessage = null,
-                        updatedAt = now,
-                    )
-                    _items.value = list
-                    add(next)
+                }.also { batch ->
+                    if (batch.isNotEmpty()) runningCount += batch.size
                 }
-            }.also { batch ->
-                if (batch.isNotEmpty()) runningCount += batch.size
             }
         }
         if (toStart.isEmpty()) return
-        store.save(_items.value)
+        itemsMutex.withLock { store.save(_items.value) }
         syncForegroundService()
         toStart.forEach { item -> launchDownload(item) }
     }
@@ -567,23 +584,33 @@ class DownloadRepository @Inject constructor(
         try {
             val onProgress: DownloadProgressCallback = { bytes, total, speed ->
                 val now = System.currentTimeMillis()
-                val updated = _items.value.map { item ->
-                    if (item.id != id) item
-                    else item.copy(
-                        bytesDownloaded = bytes,
-                        totalBytes = if (total > 0L) total else item.totalBytes,
-                        speedBytesPerSec = speed,
-                        updatedAt = now,
-                    )
+                // No suspension here (the callback is a plain function called from the engine's
+                // worker threads): mutate inside update{} so a concurrent patch or append is
+                // never overwritten by a whole-list write from this tick.
+                var updated: DownloadItem? = null
+                _items.update { list ->
+                    list.map { item ->
+                        if (item.id != id) {
+                            item
+                        } else {
+                            item.copy(
+                                bytesDownloaded = bytes,
+                                totalBytes = if (total > 0L) total else item.totalBytes,
+                                speedBytesPerSec = speed,
+                                updatedAt = now,
+                            ).also { updated = it }
+                        }
+                    }
                 }
-                _items.value = updated
-                updated.firstOrNull { it.id == id }?.let { notifier.notifyProgress(it) }
+                updated?.let { notifier.notifyProgress(it) }
                 val last = lastPersistAt.getOrPut(id) { AtomicLong(0L) }
                 if (now - last.get() >= PERSIST_THROTTLE_MS) {
                     last.set(now)
                     scope.launch {
-                        val snap = _items.value.firstOrNull { it.id == id } ?: return@launch
-                        store.replace(id, snap)
+                        itemsMutex.withLock {
+                            val snap = _items.value.firstOrNull { it.id == id } ?: return@withLock
+                            store.replace(id, snap)
+                        }
                     }
                 }
             }
@@ -693,12 +720,14 @@ class DownloadRepository @Inject constructor(
     }
 
     private suspend fun patch(id: String, transform: (DownloadItem) -> DownloadItem) {
-        _items.value = store.update(id) { current ->
-            val next = transform(current)
-            if (next.updatedAt == current.updatedAt) {
-                next.copy(updatedAt = System.currentTimeMillis())
-            } else {
-                next
+        itemsMutex.withLock {
+            _items.value = store.update(id) { current ->
+                val next = transform(current)
+                if (next.updatedAt == current.updatedAt) {
+                    next.copy(updatedAt = System.currentTimeMillis())
+                } else {
+                    next
+                }
             }
         }
     }

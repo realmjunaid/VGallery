@@ -117,6 +117,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -141,10 +142,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.DrawableImage
 import coil3.compose.AsyncImagePainter
 import coil3.compose.rememberAsyncImagePainter
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
@@ -160,6 +166,7 @@ import com.vgallery.app.util.thumbnail.THUMB_PX
 import com.vgallery.app.util.thumbnail.gridImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import com.vgallery.app.data.gallery.AlbumGroup
 import com.vgallery.app.data.gallery.DeviceAlbum
@@ -416,6 +423,19 @@ fun DeviceGalleryScreen(
             permissionLauncher.launch(viewModel.requiredPermissions())
         }
         viewModel.refresh(has)
+    }
+
+    // Coming back from system settings (or another app that changed the grant) re-checks:
+    // a permission given while the app was in the background applies without a restart.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refresh(hasDeviceGalleryPermission(context))
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -2014,7 +2034,31 @@ private fun DevicePhotoViewer(
     // everything else stays paused. Aspect is learned per video once it plays.
     val videoAspects = remember { mutableStateMapOf<Long, Float>() }
     var playingVideoId by remember { mutableLongStateOf(-1L) }
-    val exoPlayer = remember(context) { ExoPlayer.Builder(context).build() }
+    val exoPlayer = remember(context) {
+        ExoPlayer.Builder(context).build().apply {
+            // Handle audio focus (and the duck/pause that follows a call or another app
+            // starting to play) like a real media session, and say what we are playing.
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
+                /* handleAudioFocus = */ true,
+            )
+        }
+    }
+    // A player that keeps decoding while the app is in the background would keep
+    // playing video and audio from the feed after the user left the app.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                exoPlayer.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -2037,8 +2081,34 @@ private fun DevicePhotoViewer(
             exoPlayer.release()
         }
     }
-    LaunchedEffect(playingIndex) {
+    // Loads by the item's identity, not by its position: the list can change under an open
+    // viewer (a delete moves every later item one slot up), and a positional key would then
+    // hand playback to a different photo entirely. playingId is the item the player is bound
+    // to, so a list change can be told apart from the user moving.
+    var playingId by remember {
+        mutableLongStateOf(photos.getOrNull(startIndex.coerceIn(0, (photos.size - 1).coerceAtLeast(0)))?.id ?: -1L)
+    }
+    // The list itself changed (delete inside the viewer, a refresh under it): follow the item
+    // being played by identity, and drop playback when that item is gone. Declared before the
+    // load effect, so it has already corrected playingIndex by the time that one runs.
+    LaunchedEffect(photos) {
+        if (playingIndex < 0) return@LaunchedEffect
+        val indexNow = photos.indexOfFirst { it.id == playingId }
+        if (indexNow != playingIndex) playingIndex = indexNow
+        if (indexNow < 0) autoPlay = false
+    }
+    LaunchedEffect(photos, playingIndex) {
         val item = photos.getOrNull(playingIndex)
+        // The player already holds this video (only its position moved, or it was re-tapped):
+        // reloading would restart it from the first frame.
+        val alreadyBound = item?.isVideo == true && playingVideoId == item.id &&
+            (exoPlayer.playbackState == Player.STATE_READY ||
+                exoPlayer.playbackState == Player.STATE_BUFFERING)
+        if (alreadyBound) {
+            exoPlayer.playWhenReady = true
+            return@LaunchedEffect
+        }
+        playingId = item?.id ?: -1L
         if (item?.isVideo == true) {
             playingVideoId = item.id
             exoPlayer.setMediaItem(androidx.media3.common.MediaItem.fromUri(item.uri))
@@ -2048,6 +2118,27 @@ private fun DevicePhotoViewer(
             playingVideoId = -1L
             exoPlayer.pause()
         }
+    }
+    // The shared player keeps playing when its item scrolls off-screen (the PlayerView is
+    // released, the player is not), so a video would carry on from outside the viewport.
+    // Watch the playing item's visibility and hand playback back when it leaves. Skipped while
+    // autoplay runs: a step deliberately plays the next item before the glide brings it into view.
+    LaunchedEffect(listState, playingIndex, autoPlay) {
+        if (playingIndex < 0 || autoPlay) return@LaunchedEffect
+        val index = playingIndex
+        var seenVisible = false
+        snapshotFlow {
+            listState.layoutInfo.visibleItemsInfo.any { it.index == index }
+        }
+            .distinctUntilChanged()
+            .collect { visible ->
+                if (visible) {
+                    seenVisible = true
+                } else if (seenVisible && playingIndex == index) {
+                    exoPlayer.pause()
+                    playingIndex = -1
+                }
+            }
     }
     // Autoplay pacing: a still (or an animation) holds the screen for the seconds the user chose in
     // Settings, while a video is advanced by the player the instant it ends. The timer here is only
@@ -2258,14 +2349,34 @@ private fun DevicePhotoViewer(
                     // Static photos keep the Coil painter above.
                     val useDirectDecode = Build.VERSION.SDK_INT >= 28 &&
                         (photo.mimeType == "image/gif" || photo.isAnimatedWebp)
+                    // Only the item being played decodes its animation: every other item is a
+                    // still, so decoding its every frame at full size would be pure waste (and
+                    // an OOM risk on long animated GIFs). The size is capped to the same width
+                    // the rest of the feed decodes at, so a 4K GIF does not land as a 4K bitmap.
                     var directDrawable by remember(photo.id) { mutableStateOf<Drawable?>(null) }
-                    LaunchedEffect(photo.id, useDirectDecode) {
-                        directDrawable = null
-                        if (!useDirectDecode) return@LaunchedEffect
+                    LaunchedEffect(photo.id, useDirectDecode, isPlaying) {
+                        if (!useDirectDecode || !isPlaying) {
+                            directDrawable = null
+                            return@LaunchedEffect
+                        }
                         directDrawable = withContext(Dispatchers.IO) {
                             try {
                                 val source = ImageDecoder.createSource(context.contentResolver, photo.uri)
-                                ImageDecoder.decodeDrawable(source)
+                                ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+                                    // info.size is the source dimensions; the target keeps the
+                                    // aspect ratio at the feed's decode width.
+                                    val sourceSize = info.size
+                                    val sourceWidth = sourceSize.width.coerceAtLeast(1)
+                                    val sourceHeight = sourceSize.height.coerceAtLeast(1)
+                                    val target = decodeWidth.coerceAtLeast(1)
+                                    if (sourceWidth > target) {
+                                        val scale = target.toFloat() / sourceWidth
+                                        decoder.setTargetSize(
+                                            target,
+                                            (sourceHeight * scale).roundToInt().coerceAtLeast(1),
+                                        )
+                                    }
+                                }
                             } catch (_: Exception) {
                                 null
                             }

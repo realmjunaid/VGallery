@@ -458,7 +458,9 @@ function showFolderMenu(event: MouseEvent, folder: FolderEntry): void {
           ],
         }).then((ok) => {
           if (!ok) return;
-          void removeRoot(folder.path).then(() => refreshLibrary().then(render));
+          void removeRoot(folder.path)
+            .then(() => refreshLibrary().then(render))
+            .catch((error) => toast(String(error), "error"));
         });
       },
     });
@@ -686,7 +688,9 @@ function mountDownloads(content: HTMLElement): void {
 
 function mountTeleDrive(content: HTMLElement): void {
   const token = viewToken;
-  void renderTeleDrive(content).then((cleanup) => {
+  void renderTeleDrive(content, {
+    onOpenMedia: (item) => openViewer([item], 0, item.name),
+  }).then((cleanup) => {
     if (token !== viewToken) {
       cleanup();
       return;

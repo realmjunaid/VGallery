@@ -289,17 +289,15 @@ class BrowserViewModel @Inject constructor(
         val host = hostOf(_uiState.value.addressBar)
         if (host.isBlank()) return
         viewModelScope.launch {
-            var applied = false
-            preferences.desktopSiteHosts.collect { existing ->
-                if (applied) return@collect
-                applied = true
-                val next = if (enabled) {
-                    existing + host
-                } else {
-                    existing.filterNot { host == it || host.endsWith(".$it") }.toSet()
-                }
-                preferences.setDesktopSiteHosts(next)
+            // first(), not collect: this is a one-shot edit, and a collector would stay
+            // subscribed to DataStore for the life of the ViewModel.
+            val existing = preferences.desktopSiteHosts.first()
+            val next = if (enabled) {
+                existing + host
+            } else {
+                existing.filterNot { host == it || host.endsWith(".$it") }.toSet()
             }
+            preferences.setDesktopSiteHosts(next)
         }
     }
 
@@ -338,17 +336,14 @@ class BrowserViewModel @Inject constructor(
         val host = hostOf(_uiState.value.addressBar)
         if (host.isBlank()) return
         viewModelScope.launch {
-            var applied = false
-            preferences.adBlockExceptions.collect { existing ->
-                if (applied) return@collect
-                applied = true
-                val next = if (existing.any { host == it || host.endsWith(".$it") }) {
-                    existing.filterNot { host == it || host.endsWith(".$it") }.toSet()
-                } else {
-                    existing + host
-                }
-                preferences.setAdBlockExceptions(next)
+            // first(), not collect: one edit, not a subscription that outlives it.
+            val existing = preferences.adBlockExceptions.first()
+            val next = if (existing.any { host == it || host.endsWith(".$it") }) {
+                existing.filterNot { host == it || host.endsWith(".$it") }.toSet()
+            } else {
+                existing + host
             }
+            preferences.setAdBlockExceptions(next)
         }
     }
 
@@ -711,28 +706,21 @@ class BrowserViewModel @Inject constructor(
         val host = hostOf(_uiState.value.addressBar)
         if (host.isBlank()) return
         viewModelScope.launch {
-            var applied = false
-            preferences.popupSiteHosts.collect { existing ->
-                if (applied) return@collect
-                applied = true
-                val next = if (hostInPopupList(host, existing)) {
-                    existing.filterNot { host == it || host.endsWith(".$it") }.toSet()
-                } else {
-                    existing + host
-                }
-                preferences.setPopupSiteHosts(next)
+            // first(), not collect: one edit, not a subscription that outlives it.
+            val existing = preferences.popupSiteHosts.first()
+            val next = if (hostInPopupList(host, existing)) {
+                existing.filterNot { host == it || host.endsWith(".$it") }.toSet()
+            } else {
+                existing + host
             }
+            preferences.setPopupSiteHosts(next)
         }
     }
 
     fun removePopupHost(host: String) {
         viewModelScope.launch {
-            var applied = false
-            preferences.popupSiteHosts.collect { existing ->
-                if (applied) return@collect
-                applied = true
-                preferences.setPopupSiteHosts(existing - host)
-            }
+            val existing = preferences.popupSiteHosts.first()
+            preferences.setPopupSiteHosts(existing - host)
         }
     }
 

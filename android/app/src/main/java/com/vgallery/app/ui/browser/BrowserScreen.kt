@@ -809,7 +809,7 @@ fun BrowserScreen(
                             },
                             onShare = {
                                 menuExpanded = false
-                                context.startActivity(
+                                context.startActivitySafely(
                                     Intent(Intent.ACTION_SEND).apply {
                                         type = "text/plain"
                                         putExtra(Intent.EXTRA_TEXT, viewModel.currentPageUrl())
@@ -820,7 +820,7 @@ fun BrowserScreen(
                                 menuExpanded = false
                                 val page = viewModel.currentPageUrl()
                                 if (page.isBlank() || BrowserViewModel.isNewTabPage(page)) return@ChromeOverflowMenu
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page)))
+                                context.startActivitySafely(Intent(Intent.ACTION_VIEW, Uri.parse(page)))
                             },
                             onDesktopToggle = {
                                 menuExpanded = false
@@ -1096,6 +1096,16 @@ fun BrowserScreen(
                         }
                         (resultMsg.obj as? WebView.WebViewTransport)?.webView = child
                         resultMsg.sendToTarget()
+                        // This throwaway WebView exists only to carry the URL the popup asked
+                        // for into a real tab; the tab owns a WebView of its own now, so this
+                        // one is torn down instead of leaking its renderer for the session.
+                        child.post {
+                            runCatching {
+                                child.stopLoading()
+                                child.loadUrl("about:blank")
+                                child.destroy()
+                            }
+                        }
                         true
                     }
                 },
@@ -1448,7 +1458,7 @@ fun BrowserScreen(
                             }
                             TextButton(
                                 onClick = {
-                                    context.startActivity(
+                                    context.startActivitySafely(
                                         Intent(Intent.ACTION_SEND).apply {
                                             type = "text/plain"
                                             putExtra(Intent.EXTRA_TEXT, menu.url)
@@ -3442,6 +3452,20 @@ private fun Context.findActivity(): Activity? {
         current = current.baseContext
     }
     return current as? Activity
+}
+
+/**
+ * Launching an intent the device may have no app for throws ActivityNotFoundException and
+ * takes the app down with it; a browser with no share target is not a crash.
+ */
+private fun Context.startActivitySafely(intent: Intent) {
+    if (intent.resolveActivity(packageManager) == null) {
+        Toast.makeText(this, "No app can open this", Toast.LENGTH_SHORT).show()
+        return
+    }
+    if (this !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { startActivity(intent) }
+        .onFailure { Toast.makeText(this, "No app can open this", Toast.LENGTH_SHORT).show() }
 }
 
 private fun urlsMatch(a: String, b: String): Boolean {

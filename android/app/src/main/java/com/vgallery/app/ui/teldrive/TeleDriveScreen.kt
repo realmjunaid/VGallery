@@ -1,6 +1,9 @@
 package com.vgallery.app.ui.teldrive
 
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -100,6 +103,8 @@ import com.vgallery.app.ui.theme.Violet400
 import com.vgallery.app.ui.theme.Violet500
 import java.io.File
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private enum class TeleDriveTab(val label: String, val kind: String) {
     PHOTOS("Photos", "image"),
@@ -152,24 +157,35 @@ fun TeleDriveScreen(
                     val uri = FileProvider.getUriForFile(
                         context, "${context.packageName}.fileprovider", event.file,
                     )
-                    context.startActivity(
+                    val isMedia = event.mime.startsWith("image/") || event.mime.startsWith("video/")
+                    val intent = if (isMedia) {
                         Intent(context, ViewMediaActivity::class.java).apply {
                             action = Intent.ACTION_VIEW
                             data = uri
                             type = event.mime
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
-                    )
+                    } else {
+                        // Anything else (audio, PDF…) goes to whichever app handles it.
+                        Intent(Intent.ACTION_VIEW).apply {
+                            data = uri
+                            type = event.mime
+                        }
+                    }
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    context.startActivitySafely(intent)
                 }.onFailure {
                     Toast.makeText(context, "Could not open the file", Toast.LENGTH_SHORT).show()
                 }
-                is TeleDriveEvent.StreamVideo ->
-                    context.startActivity(
+                is TeleDriveEvent.StreamVideo -> runCatching {
+                    context.startActivitySafely(
                         Intent(context, TeleDriveVideoActivity::class.java).apply {
                             putExtra(TeleDriveVideoActivity.EXTRA_ENTRY_ID, event.entryId)
                             putExtra(TeleDriveVideoActivity.EXTRA_MIME, event.mime)
                         }
                     )
+                }.onFailure {
+                    Toast.makeText(context, "Could not play this video", Toast.LENGTH_SHORT).show()
+                }
                 is TeleDriveEvent.Message ->
                     Toast.makeText(context, event.text, Toast.LENGTH_SHORT).show()
             }
@@ -216,6 +232,14 @@ fun TeleDriveScreen(
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            // Banners first: after the full-size grid (or connect card) they would be laid
+            // out in zero remaining height and never seen.
+            error?.let { message ->
+                ErrorBanner(message = message, onDismiss = viewModel::clearError)
+            }
+            indexWarning?.let { message ->
+                ErrorBanner(message = message, onDismiss = viewModel::clearIndexWarning)
+            }
             if (auth !is TelegramClient.AuthState.Ready) {
                 ConnectCard(
                     state = auth,
@@ -281,18 +305,16 @@ fun TeleDriveScreen(
                             EmptyLibrary()
                         }
                     }
-                    if (progress != null) {
+                    // Captured: the item content composes in a later frame, when `progress`
+                    // may already be null again (the transfer finished) - `progress!!` there
+                    // would crash. The snapshot value is what this item was built for.
+                    val currentProgress = progress
+                    if (currentProgress != null) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            ProgressBar(progress!!)
+                            ProgressBar(currentProgress)
                         }
                     }
                 }
-            }
-            error?.let { message ->
-                ErrorBanner(message = message, onDismiss = viewModel::clearError)
-            }
-            indexWarning?.let { message ->
-                ErrorBanner(message = message, onDismiss = viewModel::clearIndexWarning)
             }
         }
     }
@@ -481,14 +503,22 @@ private fun ConnectCard(
             }
             state is TelegramClient.AuthState.WaitOtherDevice && mode == TeleDriveLoginMode.QR -> {
                 Spacer(Modifier.height(12.dp))
-                // Keyed on the link: TDLib re-sends it when the token expires.
-                val qr = remember(state.link) { telegramQrBitmap(state.link, sizePx = 512) }
-                if (qr != null) {
+                // Keyed on the link: TDLib re-sends it when the token expires. Encoding runs
+                // off the main thread: zxing allocates a full matrix and bitmap per link.
+                val qr by produceState<Bitmap?>(initialValue = null, state.link) {
+                    value = withContext(Dispatchers.Default) {
+                        runCatching { telegramQrBitmap(state.link, sizePx = 512) }.getOrNull()
+                    }
+                }
+                val bitmap = qr
+                if (bitmap != null) {
                     Image(
-                        bitmap = qr.asImageBitmap(),
+                        bitmap = bitmap.asImageBitmap(),
                         contentDescription = "Telegram login QR code",
                         modifier = Modifier.size(200.dp),
                     )
+                } else {
+                    Text("Could not draw the QR code.", color = ErrorRed, fontSize = 11.sp)
                 }
             }
             state is TelegramClient.AuthState.WaitOtherDevice -> {
@@ -833,4 +863,14 @@ private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
         Text(message, color = ErrorRed, fontSize = 11.sp, modifier = Modifier.weight(1f))
         TextButton(onClick = onDismiss) { Text("Dismiss", color = TextSecondary, fontSize = 11.sp) }
     }
+}
+
+/**
+ * Starts [intent] from whatever context Compose handed us. A non-Activity context (a
+ * ContextThemeWrapper inside a dialog host, the application context) needs NEW_TASK or
+ * startActivity throws AndroidRuntimeException.
+ */
+private fun Context.startActivitySafely(intent: Intent) {
+    if (this !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    startActivity(intent)
 }

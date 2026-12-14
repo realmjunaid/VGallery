@@ -3,6 +3,7 @@ package com.vgallery.app.ui.settings
 import androidx.compose.ui.graphics.RectangleShape
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -76,11 +77,14 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1350,11 +1354,17 @@ private fun TelegramSettingsSection(
                     )
                     Spacer(Modifier.height(10.dp))
                     // TDLib pushes a fresh link whenever the token expires: the bitmap is
-                    // keyed on the link, so it simply re-renders.
-                    val qr = remember(state.link) { telegramQrBitmap(state.link) }
-                    if (qr != null) {
+                    // keyed on the link, so it simply re-renders. Encoding runs off the main
+                    // thread: zxing allocates a full matrix and bitmap per link.
+                    val qr by produceState<Bitmap?>(initialValue = null, state.link) {
+                        value = withContext(Dispatchers.Default) {
+                            runCatching { telegramQrBitmap(state.link) }.getOrNull()
+                        }
+                    }
+                    val bitmap = qr
+                    if (bitmap != null) {
                         Image(
-                            bitmap = qr.asImageBitmap(),
+                            bitmap = bitmap.asImageBitmap(),
                             contentDescription = "Telegram login QR code",
                             modifier = Modifier.size(220.dp),
                         )

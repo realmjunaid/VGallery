@@ -250,7 +250,11 @@ class TelegramClient @Inject constructor(
     suspend fun getMessage(chatId: Long, messageId: Long): TdApi.Message =
         send(TdApi.GetMessage(chatId, messageId))
 
-    /** The storage channel with exactly [title], or null. */
+    /**
+     * The storage channel with exactly [title], or null. Only channels this account owns or
+     * administers count: a channel the user merely joined is not storage (and writing the
+     * library into someone else's channel would be worse), so it is never picked.
+     */
     suspend fun findChannel(title: String): TdApi.Chat? {
         val ids = LinkedHashSet<Long>()
         // Local search first, then the server's (also on an empty local result, or a
@@ -263,9 +267,38 @@ class TelegramClient @Inject constructor(
             .getOrNull()?.let { ids.addAll(it.chatIds.toList()) }
         for (id in ids) {
             val chat = runCatching { send(TdApi.GetChat(id)) }.getOrNull() ?: continue
-            if (chat.title == title && chat.type is TdApi.ChatTypeSupergroup) return chat
+            if (chat.title != title || chat.type !is TdApi.ChatTypeSupergroup) continue
+            if (!isOwnedChannel(chat)) continue
+            return chat
         }
         return null
+    }
+
+    /**
+     * True when this account is the creator or an administrator of [chat] (the test the
+     * channel picker uses to hide channels that were merely joined). Falls back to TDLib's
+     * permission flags when the member status cannot be read.
+     */
+    private suspend fun isOwnedChannel(chat: TdApi.Chat): Boolean {
+        val me = currentUserId()
+        if (me != null) {
+            val member = runCatching {
+                send(TdApi.GetChatMember(chat.id, TdApi.MessageSenderUser(me)))
+            }.getOrNull()
+            if (member != null) {
+                return member.status is TdApi.ChatMemberStatusCreator ||
+                    member.status is TdApi.ChatMemberStatusAdministrator
+            }
+        }
+        return chat.permissions?.canSendBasicMessages == true
+    }
+
+    /** This account's user id, asked from TDLib once if the update has not delivered it yet. */
+    private suspend fun currentUserId(): Long? {
+        myUserId.takeIf { it != 0L }?.let { return it }
+        val me = runCatching { send(TdApi.GetMe()) }.getOrNull() ?: return null
+        myUserId = me.id
+        return me.id
     }
 
     suspend fun createChannel(title: String, about: String): TdApi.Chat =
@@ -416,32 +449,36 @@ class TelegramClient @Inject constructor(
     // ── The update loop ────────────────────────────────────────────────────────────────────
 
     private fun onUpdate(generation: Long, update: TdApi.Object) {
-        if (update !is TdApi.Update) return
-        when (update) {
-            is TdApi.UpdateAuthorizationState -> onAuthorizationState(generation, update.authorizationState)
-            is TdApi.UpdateConnectionState ->
-                _connected.value = update.state is TdApi.ConnectionStateReady
-            is TdApi.UpdateFile -> files[update.file.id] = update.file
-            is TdApi.UpdateMessageSendSucceeded -> {
-                val waiter = sentMessages.remove(update.oldMessageId)
-                if (waiter != null) waiter.complete(update.message.id)
-                else sentResults[update.oldMessageId] = Result.success(update.message.id)
+        // TDLib calls this on its own thread from native code: an exception escaping here
+        // (a null field in one update, a state race) can take the whole process down.
+        runCatching {
+            if (update !is TdApi.Update) return
+            when (update) {
+                is TdApi.UpdateAuthorizationState -> onAuthorizationState(generation, update.authorizationState)
+                is TdApi.UpdateConnectionState ->
+                    _connected.value = update.state is TdApi.ConnectionStateReady
+                is TdApi.UpdateFile -> files[update.file.id] = update.file
+                is TdApi.UpdateMessageSendSucceeded -> {
+                    val waiter = sentMessages.remove(update.oldMessageId)
+                    if (waiter != null) waiter.complete(update.message.id)
+                    else sentResults[update.oldMessageId] = Result.success(update.message.id)
+                }
+                is TdApi.UpdateMessageSendFailed -> {
+                    val failure = TdException(
+                        update.error?.code ?: 0,
+                        update.error?.message ?: "Telegram could not send the message",
+                    )
+                    val waiter = sentMessages.remove(update.oldMessageId)
+                    if (waiter != null) waiter.completeExceptionally(failure)
+                    else sentResults[update.oldMessageId] = Result.failure(failure)
+                }
+                is TdApi.UpdateUser -> {
+                    val me = update.user
+                    if (me.id == myUserId) _accountName.value = me.displayName()
+                }
+                else -> Unit
             }
-            is TdApi.UpdateMessageSendFailed -> {
-                val failure = TdException(
-                    update.error?.code ?: 0,
-                    update.error?.message ?: "Telegram could not send the message",
-                )
-                val waiter = sentMessages.remove(update.oldMessageId)
-                if (waiter != null) waiter.completeExceptionally(failure)
-                else sentResults[update.oldMessageId] = Result.failure(failure)
-            }
-            is TdApi.UpdateUser -> {
-                val me = update.user
-                if (me.id == myUserId) _accountName.value = me.displayName()
-            }
-            else -> Unit
-        }
+        }.onFailure { onUpdateException(it) }
     }
 
     private fun onAuthorizationState(generation: Long, state: TdApi.AuthorizationState) {
@@ -545,6 +582,7 @@ class TelegramClient @Inject constructor(
         _accountName.value = me.displayName()
     }
 
+    @Volatile
     private var myUserId: Long = 0L
 
     private fun TdApi.User.displayName(): String {

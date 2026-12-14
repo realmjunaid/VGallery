@@ -62,6 +62,7 @@ class TeleDriveRepository @Inject constructor(
 ) {
     private val indexMutex = Mutex()
     private val uploadMutex = Mutex()
+    private val channelMutex = Mutex()
     private val indexFile = File(context.filesDir, "telegram/index.json")
     private val uploadDir = File(context.cacheDir, "teldrive-upload")
     private val mediaDir = File(context.cacheDir, "teldrive-media")
@@ -100,6 +101,9 @@ class TeleDriveRepository @Inject constructor(
 
     init {
         scope.launch { refreshCacheSize() }
+        // One-time: write the server-id migration of an index left by an older build back
+        // to disk, so it never runs again.
+        scope.launch { persistIdSpaceMigration() }
         // A new login (or a sign-out) belongs to a different session: forget the channel.
         scope.launch {
             client.authState.collect { state ->
@@ -118,6 +122,24 @@ class TeleDriveRepository @Inject constructor(
         }
     }
 
+    /**
+     * Persists the id-space migration of [readLocalIndex] under the index lock, so it can
+     * never overwrite a newer index another coroutine saved in the meantime.
+     */
+    private suspend fun persistIdSpaceMigration() {
+        runCatching {
+            indexMutex.withLock {
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching { indexFile.readText() }.getOrNull()
+                } ?: return@withLock
+                val parsed = DriveIndex.parse(raw) ?: return@withLock
+                if (parsed.idSpace == ID_SPACE_SERVER) return@withLock
+                val migrated = parsed.migrateIdSpace()
+                withContext(Dispatchers.IO) { writeLocalIndex(migrated) }
+            }
+        }
+    }
+
     // ── The storage channel ────────────────────────────────────────────────────────────────
 
     /** Finds "VGallery Drive", creating it on first use, and returns its chat id. */
@@ -126,19 +148,23 @@ class TeleDriveRepository @Inject constructor(
             throw IllegalStateException("Connect your Telegram account first.")
         }
         chatId?.let { return it }
-        val chat = client.findChannel(CHANNEL_TITLE) ?: client.createChannel(CHANNEL_TITLE, CHANNEL_ABOUT)
-        chatId = chat.id
-        _channelTitle.value = chat.title
-        return chat.id
+        // Serialized: concurrent thumbnails must not each create their own channel.
+        return channelMutex.withLock {
+            chatId?.let { return@withLock it }
+            val chat = client.findChannel(CHANNEL_TITLE) ?: client.createChannel(CHANNEL_TITLE, CHANNEL_ABOUT)
+            chatId = chat.id
+            _channelTitle.value = chat.title
+            chat.id
+        }
     }
 
     // ── Cache ─────────────────────────────────────────────────────────────────────────────
 
     /** Re-measures the downloaded media and thumbnail folders. */
     suspend fun refreshCacheSize() {
-        _cacheSize.value = withContext(Dispatchers.IO) {
-            directorySize(mediaDir) + directorySize(thumbDir)
-        }
+        _cacheSize.value = runCatching {
+            withContext(Dispatchers.IO) { directorySize(mediaDir) + directorySize(thumbDir) }
+        }.getOrDefault(_cacheSize.value)
     }
 
     /**
@@ -147,10 +173,12 @@ class TeleDriveRepository @Inject constructor(
      */
     suspend fun clearCache() {
         withContext(Dispatchers.IO) {
-            mediaDir.deleteRecursively()
-            thumbDir.deleteRecursively()
-            mediaDir.mkdirs()
-            thumbDir.mkdirs()
+            runCatching {
+                mediaDir.deleteRecursively()
+                thumbDir.deleteRecursively()
+                mediaDir.mkdirs()
+                thumbDir.mkdirs()
+            }
         }
         _cacheSize.value = 0L
         _cacheGeneration.value += 1
@@ -252,7 +280,9 @@ class TeleDriveRepository @Inject constructor(
         if (message == null) return null
         val file = (message.content as? TdApi.MessageDocument)?.document?.document ?: return null
         val local = client.download(file) ?: return null
-        return withContext(Dispatchers.IO) { DriveIndex.parse(local.readText()) }
+        return withContext(Dispatchers.IO) {
+            DriveIndex.parse(local.readText())?.migrateIdSpace()
+        }
     }
 
     // ── Browsing ──────────────────────────────────────────────────────────────────────────
@@ -265,6 +295,8 @@ class TeleDriveRepository @Inject constructor(
         }
         return current.entries
             .filter { !it.deleted }
+            // One tile per id: a duplicated id would crash the lazy grid's key check.
+            .distinctBy { it.id }
             .filter { kind == null || it.kind == kind }
             .filter { hostFolder(it.folder) == hostFolder(folder) }
             .filter { tagIds == null || it.id in tagIds }
@@ -376,8 +408,11 @@ class TeleDriveRepository @Inject constructor(
                 } else {
                     "#vgallery $folderLabel/$name (part $number/$partCount)"
                 }
+                // Documents keep the original bytes; Telegram never recompresses
+                // them (photo/video media messages would be re-encoded).
                 val message = client.sendDocument(chatId, partFile, caption)
-                parts += DrivePart(msgId = message.id, size = length)
+                // The shared index stores the server id Windows uses, not TDLib's shifted one.
+                parts += DrivePart(msgId = tdlibToServerId(message.id), size = length)
             } finally {
                 if (partCount > 1) withContext(Dispatchers.IO) { partFile.delete() }
             }
@@ -437,7 +472,7 @@ class TeleDriveRepository @Inject constructor(
                 // Windows stores width/height per entry; keeping them here too means a merge
                 // from this device never drops them.
                 UploadedThumb(
-                    messageId = client.sendDocument(chatId, file, "#vgallery-thumb").id,
+                    messageId = tdlibToServerId(client.sendDocument(chatId, file, "#vgallery-thumb").id),
                     width = bitmap.width,
                     height = bitmap.height,
                 )
@@ -485,7 +520,7 @@ class TeleDriveRepository @Inject constructor(
                             partStart += partSize
                             continue
                         }
-                        val message = client.getMessage(chat, part.msgId)
+                        val message = client.getMessage(chat, serverToTdlibId(part.msgId))
                         val document = (message.content as? TdApi.MessageDocument)?.document
                             ?: throw IllegalStateException("Part ${part.msgId} has no file in Telegram.")
                         val local = client.download(document.document)
@@ -545,7 +580,7 @@ class TeleDriveRepository @Inject constructor(
         val chat = ensureChannel()
         val out = ByteArrayOutputStream()
         for (slice in entry.partSlices(start, length)) {
-            val message = client.getMessage(chat, slice.part.msgId)
+            val message = client.getMessage(chat, serverToTdlibId(slice.part.msgId))
             val document = (message.content as? TdApi.MessageDocument)?.document
                 ?: continue
             var done = 0L
@@ -573,17 +608,14 @@ class TeleDriveRepository @Inject constructor(
         return lock.withLock {
             if (target.exists() && target.length() > 0) return@withLock target
             val chat = ensureChannel()
-            val message = runCatching { client.getMessage(chat, entry.msgId) }.getOrNull()
+            val message = runCatching { client.getMessage(chat, serverToTdlibId(entry.msgId)) }.getOrNull()
             val document = (message?.content as? TdApi.MessageDocument)?.document
-            val telegramThumbnail = document?.thumbnail
-            val thumbnailFile: TdApi.File? = when {
-                entry.thumbMsgId != null -> {
-                    val thumbMessage = runCatching { client.getMessage(chat, entry.thumbMsgId) }.getOrNull()
-                    (thumbMessage?.content as? TdApi.MessageDocument)?.document?.document
-                }
-                telegramThumbnail != null -> telegramThumbnail.file
-                else -> null
+            // Our own thumbnail message first, then Telegram's preview of the document.
+            val ownThumbnail = entry.thumbMsgId?.takeIf { it > 0 }?.let { thumbId ->
+                runCatching { client.getMessage(chat, serverToTdlibId(thumbId)) }.getOrNull()
+                    ?.let { (it.content as? TdApi.MessageDocument)?.document?.document }
             }
+            val thumbnailFile: TdApi.File? = ownThumbnail ?: document?.thumbnail?.file
             if (thumbnailFile != null) {
                 val local = client.download(thumbnailFile) ?: return@withLock null
                 withContext(Dispatchers.IO) {
@@ -628,7 +660,9 @@ class TeleDriveRepository @Inject constructor(
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(media.absolutePath)
-                val frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                // A scaled frame, not a full 4K one: a full-size bitmap is tens of MB and
+                // an OOM would take the whole app down (this runs in the UI's thumbnail).
+                val frame = retriever.scaledFrame(THUMB_MAX_SIDE)
                     ?: return@withContext null
                 target.parentFile?.mkdirs()
                 FileOutputStream(target).use { frame.compress(Bitmap.CompressFormat.JPEG, 80, it) }
@@ -636,6 +670,8 @@ class TeleDriveRepository @Inject constructor(
                 _cacheSize.update { it + target.length() }
                 target
             } catch (_: Exception) {
+                null
+            } catch (_: OutOfMemoryError) {
                 null
             } finally {
                 runCatching { retriever.release() }
@@ -654,8 +690,13 @@ class TeleDriveRepository @Inject constructor(
         index = index.copy(
             entries = index.entries.map { entry ->
                 if (entry.id in ids && !entry.deleted) {
-                    entry.effectiveParts().forEach { messageIds += it.msgId }
-                    entry.thumbMsgId?.let { messageIds += it }
+                    // The index holds server ids; TDLib's requests need its shifted ids.
+                    entry.effectiveParts().forEach { part ->
+                        runCatching { serverToTdlibId(part.msgId) }.getOrNull()?.let { messageIds += it }
+                    }
+                    entry.thumbMsgId?.let { thumb ->
+                        runCatching { serverToTdlibId(thumb) }.getOrNull()?.let { messageIds += it }
+                    }
                     entry.copy(deleted = true, modifiedAt = now)
                 } else {
                     entry
@@ -682,7 +723,10 @@ class TeleDriveRepository @Inject constructor(
     }
 
     private fun readLocalIndex(): DriveIndex =
-        runCatching { DriveIndex.parse(indexFile.readText()) }.getOrNull() ?: DriveIndex()
+        runCatching { DriveIndex.parse(indexFile.readText()) }.getOrNull()
+            // Old builds wrote TDLib ids; the shared index must hold server ids.
+            ?.migrateIdSpace()
+            ?: DriveIndex()
 
     private fun writeLocalIndex(index: DriveIndex) {
         indexFile.parentFile?.mkdirs()
@@ -773,24 +817,36 @@ class TeleDriveRepository @Inject constructor(
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)
-            retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.scaled(THUMB_MAX_SIDE)
+            retriever.scaledFrame(THUMB_MAX_SIDE)
         } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
             null
         } finally {
             runCatching { retriever.release() }
         }
     }
 
-    private fun Bitmap.scaled(maxSide: Int): Bitmap {
+    /**
+     * One frame at the start, at most [maxSide] pixels on its longest side. Asking the
+     * retriever for a scaled frame avoids allocating a full-resolution bitmap (a 4K frame is
+     * ~33 MB) just to shrink it.
+     */
+    private fun MediaMetadataRetriever.scaledFrame(maxSide: Int): Bitmap? {
+        val width = extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        val height = extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
         val longest = maxOf(width, height)
-        if (longest <= maxSide) return this
-        val scale = maxSide.toFloat() / longest
-        return Bitmap.createScaledBitmap(
-            this,
-            (width * scale).toInt().coerceAtLeast(1),
-            (height * scale).toInt().coerceAtLeast(1),
-            true,
-        )
+        return if (longest > maxSide && width > 0 && height > 0) {
+            val scale = maxSide.toFloat() / longest
+            getScaledFrameAtTime(
+                0,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                (width * scale).toInt().coerceAtLeast(1),
+                (height * scale).toInt().coerceAtLeast(1),
+            )
+        } else {
+            getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }
     }
 
     companion object {

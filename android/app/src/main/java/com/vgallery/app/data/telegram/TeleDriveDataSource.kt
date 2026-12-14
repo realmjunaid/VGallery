@@ -2,6 +2,7 @@ package com.vgallery.app.data.telegram
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
@@ -14,6 +15,10 @@ import kotlinx.coroutines.runBlocking
  * the player asked for ([TeleDriveRepository.readRange], split across parts when needed).
  *
  * Its URIs are `teldrive://<entryId>`, where `<entryId>` is a [DriveEntry.id].
+ *
+ * The blocking bridge is safe here: Media3 calls a DataSource from its loading thread, never
+ * from the main thread, and every failure below is rethrown as a [DataSourceException] (an
+ * IOException) so the player reports a playback error instead of crashing.
  */
 class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDataSource(true) {
 
@@ -30,19 +35,25 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
-        val id = dataSpec.uri.host ?: dataSpec.uri.path?.trim('/')
-        if (id.isNullOrBlank()) {
-            throw DataSourceException("Not a TeleDrive URI: ${dataSpec.uri}", 0)
+        return try {
+            val id = dataSpec.uri.host ?: dataSpec.uri.path?.trim('/')
+            if (id.isNullOrBlank()) {
+                throw DataSourceException(
+                    "Not a TeleDrive URI: ${dataSpec.uri}", PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                )
+            }
+            entryId = id
+            uri = dataSpec.uri
+            position = dataSpec.position
+            val window = dataSpec.length.takeIf { it != C.LENGTH_UNSET.toLong() }
+            bytesRemaining = window
+            val length = window ?: runBlocking { repository.entrySize(id) }
+            opened = true
+            transferStarted(dataSpec)
+            length
+        } catch (e: Exception) {
+            throw asDataSourceException(e)
         }
-        entryId = id
-        uri = dataSpec.uri
-        position = dataSpec.position
-        val window = dataSpec.length.takeIf { it != C.LENGTH_UNSET.toLong() }
-        bytesRemaining = window
-        val length = window ?: runBlocking { repository.entrySize(id) }
-        opened = true
-        transferStarted(dataSpec)
-        return length
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -51,7 +62,11 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
         if (remaining != null && remaining <= 0) return C.RESULT_END_OF_INPUT
         val want = minOf(remaining ?: Long.MAX_VALUE, length.toLong())
         val id = entryId ?: return C.RESULT_END_OF_INPUT
-        val bytes = runBlocking { repository.readRange(id, position, want) }
+        val bytes = try {
+            runBlocking { repository.readRange(id, position, want) }
+        } catch (e: Exception) {
+            throw asDataSourceException(e)
+        }
         if (bytes.isEmpty()) return C.RESULT_END_OF_INPUT
         val take = minOf(bytes.size, length)
         System.arraycopy(bytes, 0, buffer, offset, take)
@@ -73,6 +88,18 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
         position = 0
         bytesRemaining = null
     }
+
+    /** Every TeleDrive failure is an I/O error to the player, never an uncaught exception. */
+    private fun asDataSourceException(e: Exception): DataSourceException =
+        if (e is DataSourceException) {
+            e
+        } else {
+            DataSourceException(
+                "TeleDrive could not read the file: ${e.message}",
+                e,
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            )
+        }
 
     /** Builds a fresh [TeleDriveDataSource] for every media item ExoPlayer opens. */
     class Factory(private val repository: TeleDriveRepository) : DataSource.Factory {

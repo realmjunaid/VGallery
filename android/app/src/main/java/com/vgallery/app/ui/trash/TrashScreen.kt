@@ -38,6 +38,7 @@ import com.vgallery.app.ui.theme.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -160,6 +161,18 @@ fun TrashScreen(onBack: () -> Unit) {
                 androidx.activity.result.IntentSenderRequest.Builder(sender).build()
             )
         }
+    }
+    // A request raised while no consent sheet was showing (or one the user backed out of):
+    // the pending IntentSender survives as state, so it is shown again instead of lost.
+    val pendingConsent by viewModel.pendingConsent.collectAsState()
+    LaunchedEffect(pendingConsent) {
+        val sender = pendingConsent ?: return@LaunchedEffect
+        consentLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(sender).build())
+    }
+    // Leaving this screen with a delete still waiting on consent: answer it as declined so
+    // the coroutine behind it finishes instead of hanging forever.
+    DisposableEffect(Unit) {
+        onDispose { viewModel.consentDismissed() }
     }
 
     BackHandler(enabled = previewIndex >= 0) { previewIndex = -1 }

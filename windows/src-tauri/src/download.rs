@@ -269,7 +269,8 @@ fn sanitize_name(raw: &str) -> String {
         out = "download".to_string();
     }
     if out.len() > 180 {
-        out.truncate(180);
+        // Truncate on a char boundary: byte truncation panics on UTF-8.
+        out = out.chars().take(180).collect();
     }
     out
 }
@@ -414,17 +415,30 @@ fn load_queue(app: &AppHandle) -> Vec<DownloadItem> {
     let Ok(path) = queue_path(app) else {
         return Vec::new();
     };
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+    // Fall back to the previous copy instead of silently emptying the queue
+    // when a write was interrupted.
+    for candidate in [path.clone(), path.with_extension("bak")] {
+        if let Ok(text) = fs::read_to_string(&candidate) {
+            if let Ok(items) = serde_json::from_str::<Vec<DownloadItem>>(&text) {
+                return items;
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn save_queue(app: &AppHandle, items: &[DownloadItem]) -> Result<(), String> {
     let dir = data_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
-    fs::write(queue_path(app)?, text).map_err(|e| format!("Could not save the download queue: {e}"))
+    let path = queue_path(app)?;
+    // Atomic replace: several download workers can finish at once.
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).map_err(|e| format!("Could not save the download queue: {e}"))?;
+    if path.exists() {
+        let _ = fs::copy(&path, path.with_extension("bak"));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("Could not save the download queue: {e}"))
 }
 
 fn load_prefs(app: &AppHandle) -> DownloadPrefs {
@@ -885,6 +899,14 @@ fn write_stream(
         }
     }
     file.flush().ok();
+    // A clean EOF before the advertised length means the connection died or
+    // the server sent a shorter body; do not report it as a completed file.
+    if total > 0 && written < total as u64 {
+        return Err(format!(
+            "The download stopped early ({} of {} bytes).",
+            written, total
+        ));
+    }
     Ok(written)
 }
 
@@ -1947,12 +1969,11 @@ pub fn downloads_schedule(
 }
 
 #[tauri::command]
-pub fn downloads_verify_checksum(
+pub async fn downloads_verify_checksum(
     app: AppHandle,
     state: State<'_, DownloadState>,
     id: String,
 ) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
     let path = {
         let mut guard = state.inner.lock().map_err(|_| "Downloads are busy.".to_string())?;
         ensure_loaded(&app, &mut guard);
@@ -1966,17 +1987,24 @@ pub fn downloads_verify_checksum(
         }
         item.local_path.clone()
     };
-    let mut file = File::open(&path).map_err(|_| "No file to verify".to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 128 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    // Hashing a multi-GB file must not block the UI thread.
+    let digest = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let mut file = File::open(&path).map_err(|_| "No file to verify".to_string())?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 128 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        hasher.update(&buf[..n]);
-    }
-    let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     let mut guard = state.inner.lock().map_err(|_| "Downloads are busy.".to_string())?;
     if let Some(item) = guard.items.iter_mut().find(|item| item.id == id) {
         item.checksum_sha256 = digest.clone();

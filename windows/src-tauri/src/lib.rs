@@ -907,28 +907,45 @@ fn reveal_blocking(path: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not open Explorer: {e}"))
 }
 
+/// Opens a file or URL with the system default handler.
+///
+/// Uses `ShellExecuteW` directly: going through `cmd /C start` re-parses the
+/// argument, so `&`, `|`, `%VAR%` in a file name or URL could run commands.
+#[cfg(windows)]
+fn shell_execute(target: &str) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let operation = HSTRING::from("open");
+    let file = HSTRING::from(target);
+    let result = unsafe { ShellExecuteW(None, &operation, &file, None, None, SW_SHOWNORMAL) };
+    // ShellExecuteW returns a value <= 32 on failure.
+    if result.0 as isize <= 32 {
+        Err(format!("Could not open {target}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_execute(target: &str) -> Result<(), String> {
+    Err(format!("Opening {target} is only supported on Windows."))
+}
+
 fn open_blocking(path: &str) -> Result<(), String> {
     let target = PathBuf::from(path);
     if !target.exists() {
         return Err("That file is no longer there.".to_string());
     }
-    let target_text = target.to_string_lossy().to_string();
-    Command::new("cmd")
-        .args(["/C", "start", "", target_text.as_str()])
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open the file: {e}"))
+    shell_execute(&target.to_string_lossy())
 }
 
 fn open_url_blocking(url: &str) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("Only web links can be opened.".to_string());
     }
-    Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open the link: {e}"))
+    shell_execute(url)
 }
 
 // ---------------------------------------------------------------------------

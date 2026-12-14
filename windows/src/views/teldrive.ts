@@ -113,7 +113,15 @@ function taggedIds(
   return { ids: new Set(tag?.mediaIds ?? []), folders: tag?.folderPaths ?? [] };
 }
 
-export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
+export interface TeleDriveContext {
+  /** Opens media through the app's feed so back/history keep working. */
+  onOpenMedia?: (item: MediaItem) => void;
+}
+
+export async function renderTeleDrive(
+  root: HTMLElement,
+  ctx: TeleDriveContext = {},
+): Promise<() => void> {
   const shell = h("div", { class: "teldrive-view" });
   root.append(shell);
 
@@ -885,21 +893,25 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
         })
         .catch(() => undefined);
     } else if (entry.kind === "video") {
-      // No ffmpeg here: the first frame comes from the stream itself, loaded
-      // only once the tile scrolls into view.
+      // No ffmpeg here: the first frame comes from the stream itself. The URL
+      // is only assigned once the tile scrolls into view, so a folder of
+      // videos does not fire dozens of Telegram requests at once.
       const video = h("video", {
         class: "td-thumb-video",
         muted: true,
         playsinline: true,
         preload: "metadata",
-        src: telegramStreamUrl(entry.msgId, entry.name),
+        dataset: { src: telegramStreamUrl(entry.msgId, entry.name) },
       }) as HTMLVideoElement;
       video.muted = true;
       thumb.append(video);
       const observer = new IntersectionObserver((items) => {
         if (items.some((item) => item.isIntersecting)) {
-          video.load();
           observer.disconnect();
+          const src = video.dataset.src;
+          if (!src) return;
+          video.src = src;
+          video.load();
         }
       });
       observer.observe(thumb);
@@ -964,6 +976,10 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
   async function openEntry(entry: DriveEntry): Promise<void> {
     try {
       const item = await mediaItemFor(entry);
+      if (ctx.onOpenMedia) {
+        ctx.onOpenMedia(item);
+        return;
+      }
       openFeed({
         items: [item],
         startIndex: 0,
@@ -998,15 +1014,27 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
     };
   }
 
+  // --- index writes are serialized so two saves cannot resolve out of order
+  let saveChain: Promise<void> = Promise.resolve();
+  let pendingSaves = 0;
+
   function saveDriveIndex(next: DriveIndex): void {
     cachedIndex = next;
     render();
-    void telegramIndexSave(next)
+    pendingSaves += 1;
+    saveChain = saveChain
+      .then(() => telegramIndexSave(next))
       .then((saved) => {
-        cachedIndex = saved;
-        render();
+        // Never let a stale response replace newer state.
+        if (!cachedIndex || saved.rev >= cachedIndex.rev) {
+          cachedIndex = saved;
+          render();
+        }
       })
-      .catch((error) => toast(String(error), "error"));
+      .catch((error) => toast(String(error), "error"))
+      .finally(() => {
+        pendingSaves = Math.max(0, pendingSaves - 1);
+      }) as Promise<void>;
   }
 
   function createTag(index: DriveIndex, name: string, mediaId?: string, folderPath?: string): DriveIndex {
@@ -1392,9 +1420,11 @@ export async function renderTeleDrive(root: HTMLElement): Promise<() => void> {
   // Real-time: other devices change the index; merge it every few seconds.
   pollTimer = window.setInterval(() => {
     if (!alive() || !cachedStatus?.authorized || document.hidden) return;
+    // A save in flight owns cachedIndex; a poll would race it.
+    if (pendingSaves > 0) return;
     telegramIndexGet()
       .then((index) => {
-        if (!alive()) return;
+        if (!alive() || pendingSaves > 0) return;
         if (!cachedIndex || index.rev !== cachedIndex.rev) {
           cachedIndex = index;
           render();

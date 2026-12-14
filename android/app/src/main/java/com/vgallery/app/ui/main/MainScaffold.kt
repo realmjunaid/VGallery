@@ -29,6 +29,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -97,11 +98,15 @@ fun MainScaffold(
     var downloadsKeptAlive by rememberSaveable { mutableStateOf(false) }
     var pendingBrowserUrl by remember { mutableStateOf<String?>(null) }
     val openDownloadsTick by DownloadNotifier.openDownloadsSignal.collectAsStateWithLifecycle()
+    // The signal is a counter, not an event: remember the last one acted on, so coming back
+    // to Home does not re-open Downloads for a tap that was already handled.
+    var lastOpenDownloadsTick by rememberSaveable { mutableIntStateOf(0) }
     // Shared with the TeleDrive page: syncing from Local writes into the same index.
     val teleDriveViewModel: TeleDriveViewModel = hiltViewModel()
 
     LaunchedEffect(openDownloadsTick) {
-        if (openDownloadsTick > 0) {
+        if (openDownloadsTick > lastOpenDownloadsTick) {
+            lastOpenDownloadsTick = openDownloadsTick
             destination = MainDestination.DOWNLOADS
             showBottomBar = true
         }
