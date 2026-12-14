@@ -1,6 +1,6 @@
 [package]
 name = "vgallery"
-version = "1.0.2"
+version = "1.1.0"
 description = "VGallery for Windows - your photo library, scrolled like reels."
 authors = ["M Junaid"]
 edition = "2021"
@@ -14,12 +14,19 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "unstable"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 ureq = { version = "2.12", default-features = false, features = ["native-tls", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+regex = "1"
+aes = "0.8"
+ctr = "0.9"
+cipher = "0.4"
+base64 = "0.22"
+url = "2"
 walkdir = "2"
 dirs = "6"
 image = { version = "0.25", default-features = false, features = [
@@ -33,6 +40,8 @@ image = { version = "0.25", default-features = false, features = [
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 codegen-units = 1

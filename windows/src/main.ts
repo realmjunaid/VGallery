@@ -24,11 +24,25 @@ import { formatBytes, formatDate, kindLabel, plural } from "./lib/format";
 import { icon, type IconName } from "./lib/icons";
 import { applySettings, loadSettings, resolveTheme, saveSettings, watchSystemTheme, type Settings } from "./lib/settings";
 import { thumbFor } from "./lib/thumbnails";
+import {
+  addPathsToTag,
+  createTag,
+  loadTags,
+  parseTagKey,
+  removeFolderFromTag,
+  setFolderTag,
+  tagKey,
+  tagOfFolder,
+  type TagFolder,
+} from "./lib/tags";
+import { openBrowserUrl, renderBrowser } from "./views/browser";
+import { renderDownloads } from "./views/downloads";
 import { openFeed, type FeedHandle } from "./views/feed";
 import { renderSettings } from "./views/settings";
 import { renderTrash } from "./views/trash";
 
-type Tab = "photos" | "videos";
+type Tab = "photos" | "videos" | "browser" | "downloads";
+type LibraryTab = "photos" | "videos";
 
 type View =
   | { name: "home" }
@@ -42,7 +56,7 @@ let settings: Settings = loadSettings();
 let library: Library | null = null;
 let info: AppInfo | null = null;
 let state: View = { name: "home" };
-let homeTab: Tab = "photos";
+let homeTab: Tab = "browser";
 let homeQuery = "";
 let selected = new Set<string>();
 let currentItems: MediaItem[] = [];
@@ -52,6 +66,9 @@ let loadError: string | null = null;
 let trashCount = 0;
 let feedHandle: FeedHandle | null = null;
 let seenFolders = loadSeen();
+let downloadsCleanup: (() => void) | null = null;
+let browserCleanup: (() => void) | null = null;
+let viewToken = 0;
 const scrollMemory = new Map<string, number>();
 
 type NavPlace =
@@ -151,7 +168,7 @@ function applyPlace(place: NavPlace | undefined): void {
     }
     selected = new Set();
     if (target.name === "folder") {
-      homeTab = target.tab;
+      homeTab = isLibraryTab(target.tab) ? target.tab : "photos";
       const folder = folderByPath(target.path);
       if (!folder) {
         state = { name: "home" };
@@ -200,17 +217,63 @@ function markSeen(path: string): void {
   saveSeen();
 }
 
+function isLibraryTab(tab: Tab): tab is LibraryTab {
+  return tab === "photos" || tab === "videos";
+}
+
 function itemsForTab(folder: FolderEntry, tab: Tab): MediaItem[] {
-  return tab === "photos"
-    ? folder.items.filter((item) => item.kind === "image")
-    : folder.items.filter((item) => item.kind === "video" || item.kind === "motion");
+  if (tab === "photos") return folder.items.filter((item) => item.kind === "image");
+  if (tab === "videos") return folder.items.filter((item) => item.kind === "video" || item.kind === "motion");
+  return [];
 }
 
 function tabFolders(tab: Tab): FolderEntry[] {
-  if (!library) return [];
+  if (!library || !isLibraryTab(tab)) return [];
   return library.folders
     .map((folder) => ({ ...folder, items: itemsForTab(folder, tab) }))
     .filter((folder) => folder.items.length > 0);
+}
+
+function itemsForTag(tag: TagFolder, tab: LibraryTab): MediaItem[] {
+  if (!library) return [];
+  const paths = new Set(tag.mediaPaths);
+  const names = new Set(tag.folderNames);
+  const seen = new Set<string>();
+  const items: MediaItem[] = [];
+  for (const folder of library.folders) {
+    const named = names.has(folder.name);
+    for (const item of itemsForTab(folder, tab)) {
+      if (!named && !paths.has(item.path) && !names.has(item.folder)) continue;
+      if (seen.has(item.path)) continue;
+      seen.add(item.path);
+      items.push(item);
+    }
+  }
+  return items;
+}
+
+/** A tag shown as a folder card on the library home. */
+interface TagCard {
+  tag: TagFolder;
+  folder: FolderEntry;
+  folderCount: number;
+}
+
+/** Tags as folder-style cards, scoped to the current library tab. */
+function tagCardsForTab(tab: LibraryTab): TagCard[] {
+  const all = tabFolders(tab);
+  return loadTags().map((tag) => {
+    const items = itemsForTag(tag, tab);
+    const folderCount = all.filter((folder) => tag.folderNames.includes(folder.name)).length;
+    return { tag, folder: { name: tag.name, path: tagKey(tag.id), items }, folderCount };
+  });
+}
+
+/** Folders that already live inside a tag, so they are not repeated outside. */
+function taggedFolderNames(): Set<string> {
+  const names = new Set<string>();
+  for (const tag of loadTags()) for (const name of tag.folderNames) names.add(name);
+  return names;
 }
 
 function folderCover(folder: FolderEntry): MediaItem | null {
@@ -292,7 +355,43 @@ async function refreshLibrary(options: { silent?: boolean } = {}): Promise<void>
 }
 
 function folderByPath(path: string): FolderEntry | null {
+  const tagId = parseTagKey(path);
+  if (tagId) {
+    const tag = loadTags().find((entry) => entry.id === tagId);
+    if (!tag) return null;
+    const tab: LibraryTab = isLibraryTab(homeTab) ? homeTab : "photos";
+    return { name: tag.name, path: tagKey(tag.id), items: itemsForTag(tag, tab) };
+  }
   return library?.folders.find((folder) => folder.path === path) ?? null;
+}
+
+function disposeDownloads(): void {
+  if (!downloadsCleanup) return;
+  const cleanup = downloadsCleanup;
+  downloadsCleanup = null;
+  cleanup();
+}
+
+function disposeBrowser(): void {
+  if (!browserCleanup) return;
+  const cleanup = browserCleanup;
+  browserCleanup = null;
+  cleanup();
+}
+
+/** Photos, Videos, Browser, and Downloads share one home place in the history stack. */
+function switchHomeTab(tab: Tab): void {
+  if (state.name === "home" && homeTab === tab) return;
+  homeTab = tab;
+  homeQuery = "";
+  selected = new Set();
+  state = { name: "home" };
+  scrollMemory.delete(`home:${tab}`);
+  if (!navSilent) {
+    navStack[navIndex] = { name: "home", tab: homeTab };
+    history.replaceState({ i: navIndex }, "");
+  }
+  render();
 }
 
 async function pickFolder(): Promise<void> {
@@ -318,6 +417,9 @@ async function pickFolder(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function render(): void {
+  viewToken += 1;
+  disposeDownloads();
+  disposeBrowser();
   clear(app);
   switch (state.name) {
     case "home":
@@ -340,76 +442,97 @@ function render(): void {
 // Home
 // ---------------------------------------------------------------------------
 
-function brand(): HTMLElement {
-  return h(
-    "div",
-    { class: "brand" },
-    h("div", { class: "brand-copy" }, h("h1", {}, "VGallery"), h("p", {}, "for Windows")),
-  );
+function settingsButton(): HTMLButtonElement {
+  return iconButton("settings", "Settings", () => {
+    state = { name: "settings" };
+    pushNav({ name: "settings" });
+    render();
+  });
 }
 
-function renderHome(): void {
-  const shell = h("div", { class: "app-shell" });
+function rescanButton(): HTMLButtonElement {
+  return iconButton("refresh", "Rescan library", () => {
+    void (async () => {
+      toast("Scanning your folders…");
+      await refreshLibrary();
+      render();
+    })();
+  });
+}
 
-  const photoCount = tabFolders("photos").reduce((sum, folder) => sum + folder.items.length, 0);
-  const videoCount = tabFolders("videos").reduce((sum, folder) => sum + folder.items.length, 0);
-
-  const tab = (name: Tab, label: string, iconName: IconName, count: number): HTMLElement =>
+function bottomDock(): HTMLElement {
+  const item = (name: Tab, label: string, iconName: IconName): HTMLElement =>
     h(
       "button",
       {
-        class: `tab ${homeTab === name ? "active" : ""}`.trim(),
+        class: `dock-item ${homeTab === name ? "active" : ""}`.trim(),
         type: "button",
-        onclick: () => {
-          if (homeTab === name) return;
-          homeTab = name;
-          homeQuery = "";
-          scrollMemory.delete(`home:${homeTab}`);
-          navStack[navIndex] = { name: "home", tab: homeTab };
-          history.replaceState({ i: navIndex }, "");
-          render();
-        },
+        "aria-current": homeTab === name ? "page" : "false",
+        onclick: () => switchHomeTab(name),
       },
-      icon(iconName, 17),
-      label,
-      h("span", { class: "tab-count" }, String(count)),
+      icon(iconName, 22),
+      h("span", { class: "dock-label" }, label),
     );
 
-  const search = h("input", {
-    class: "search-input",
-    type: "search",
-    placeholder: "Search folders",
-    value: homeQuery,
-    "aria-label": "Search folders",
-  }) as HTMLInputElement;
-  search.addEventListener("input", () => {
-    homeQuery = search.value;
-    filterHome();
+  return h(
+    "nav",
+    { class: "bottom-dock", "aria-label": "Primary" },
+    item("photos", "Photos", "photos"),
+    item("videos", "Videos", "videos"),
+    item("browser", "Browser", "globe"),
+    item("downloads", "Downloads", "download"),
+  );
+}
+
+function mountBrowser(content: HTMLElement): void {
+  const token = viewToken;
+  void renderBrowser(content, {
+    onOpenDownloads: () => switchHomeTab("downloads"),
+  }).then((cleanup) => {
+    if (token !== viewToken) {
+      cleanup();
+      return;
+    }
+    browserCleanup = cleanup;
+  }).catch((error) => {
+    toast(String(error), "error");
+  });
+}
+
+function mountDownloads(content: HTMLElement): void {
+  const token = viewToken;
+  void renderDownloads(content, {
+    onOpenBrowser: (url) => {
+      openBrowserUrl(url);
+      switchHomeTab("browser");
+    },
+  }).then((cleanup) => {
+    if (token !== viewToken) {
+      cleanup();
+      return;
+    }
+    downloadsCleanup = cleanup;
+  }).catch((error) => {
+    toast(String(error), "error");
+  });
+}
+
+function renderHome(): void {
+  const libraryHome = isLibraryTab(homeTab);
+  const shell = h("div", { class: "app-shell has-dock" });
+  const content = h("main", {
+    class: `content home-content${libraryHome ? "" : " utility-content"}`.trim(),
+    id: "main-content",
   });
 
-  const topbar = h(
-    "header",
-    { class: "topbar" },
-    brand(),
-    h("nav", { class: "tabs", role: "tablist" }, tab("photos", "Photos", "photos", photoCount), tab("videos", "Videos", "videos", videoCount)),
-    h("div", { class: "search" }, icon("search", 17), search),
-    iconButton("refresh", "Rescan library", () => {
-      void (async () => {
-        toast("Scanning your folders…");
-        await refreshLibrary();
-        render();
-      })();
-    }),
-    iconButton("settings", "Settings", () => {
-      state = { name: "settings" };
-      pushNav({ name: "settings" });
-      render();
-    }),
-  );
-
-  const content = h("main", { class: "content home-content", id: "main-content" });
-  shell.append(topbar, content);
+  shell.append(content, bottomDock());
   app.append(shell);
+
+  if (!isLibraryTab(homeTab)) {
+    if (homeTab === "browser") mountBrowser(content);
+    else mountDownloads(content);
+    return;
+  }
 
   if (loading) {
     content.append(loadingState());
@@ -424,9 +547,28 @@ function renderHome(): void {
     return;
   }
 
-  const folders = tabFolders(homeTab);
+  renderLibraryHome(content, homeTab);
+}
+
+function renderLibraryHome(content: HTMLElement, tab: LibraryTab): void {
+  const allFolders = tabFolders(tab);
+  const tagCards = tagCardsForTab(tab);
+  const owned = taggedFolderNames();
+  const folders = allFolders.filter((folder) => !owned.has(folder.name));
   const totalSize = folders.reduce((sum, folder) => sum + folderStats(folder).size, 0);
   const totalItems = folders.reduce((sum, folder) => sum + folder.items.length, 0);
+
+  const search = h("input", {
+    class: "search-input",
+    type: "search",
+    placeholder: "Search folders",
+    value: homeQuery,
+    "aria-label": "Search folders",
+  }) as HTMLInputElement;
+  search.addEventListener("input", () => {
+    homeQuery = search.value;
+    filterHome();
+  });
 
   const head = h(
     "div",
@@ -434,7 +576,7 @@ function renderHome(): void {
     h(
       "div",
       {},
-      h("h2", {}, homeTab === "photos" ? "Photos" : "Videos"),
+      h("h2", {}, tab === "photos" ? "Photos" : "Videos"),
       h(
         "p",
         {},
@@ -452,45 +594,55 @@ function renderHome(): void {
         icon("plus", 17),
         "Add folder",
       ),
+      h("div", { class: "search" }, icon("search", 17), search),
+      rescanButton(),
+      settingsButton(),
     ),
   );
 
   const groupsRoot = h("div", { class: "home-groups", id: "home-groups" });
   content.append(head, groupsRoot);
 
-  if (folders.length === 0) {
-    content.append(emptyLibrary(homeTab));
+  if (tagCards.length === 0 && folders.length === 0) {
+    content.append(emptyLibrary(tab));
     return;
   }
 
-  const allGroups = sortGroups(groupFolders(folders, settings.groupSimilar), "newest");
-  if (settings.groupSimilar) {
-    for (const group of allGroups) {
-      const wrapper = h("section", { class: "group-block", dataset: { search: groupSearchText(group) } });
-      if (group.folders.length > 1) {
-        wrapper.append(
-          h(
-            "div",
-            { class: "group-head" },
-            h("h3", { class: "group-title" }, group.title),
-            h("span", { class: "group-sub" }, `${group.folders.length} folders`),
-          ),
-        );
+  // Tags sit in the folder grid like any other folder.
+  const tagGrid = h("div", { class: "folder-grid" });
+  for (const card of tagCards) {
+    tagGrid.append(folderCard(card.folder, tab, { tagFolderCount: card.folderCount }));
+  }
+
+  if (folders.length > 0) {
+    const allGroups = sortGroups(groupFolders(folders, settings.groupSimilar), "newest");
+    if (settings.groupSimilar) {
+      if (tagCards.length > 0) groupsRoot.append(tagGrid);
+      for (const group of allGroups) {
+        const wrapper = h("section", { class: "group-block", dataset: { search: groupSearchText(group) } });
+        if (group.folders.length > 1) {
+          wrapper.append(
+            h(
+              "div",
+              { class: "group-head" },
+              h("h3", { class: "group-title" }, group.title),
+              h("span", { class: "group-sub" }, `${group.folders.length} folders`),
+            ),
+          );
+        }
+        const grid = h("div", { class: "folder-grid" });
+        for (const folder of group.folders) grid.append(folderCard(folder, tab));
+        wrapper.append(grid);
+        groupsRoot.append(wrapper);
       }
-      const grid = h("div", { class: "folder-grid" });
-      for (const folder of group.folders) {
-        grid.append(folderCard(folder, homeTab));
+    } else {
+      for (const folder of allGroups.flatMap((group) => group.folders)) {
+        tagGrid.append(folderCard(folder, tab));
       }
-      wrapper.append(grid);
-      groupsRoot.append(wrapper);
+      groupsRoot.append(tagGrid);
     }
   } else {
-    // No grouping: one grid, so the cards line up in a single flow.
-    const grid = h("div", { class: "folder-grid" });
-    for (const folder of allGroups.flatMap((group) => group.folders)) {
-      grid.append(folderCard(folder, homeTab));
-    }
-    groupsRoot.append(grid);
+    groupsRoot.append(tagGrid);
   }
 
   const noMatch = h("div", { class: "empty-state compact hidden", id: "no-match" }, icon("search", 34), h("h2", {}, "No folders match"), h("p", {}, "Try another name."));
@@ -512,18 +664,25 @@ function filterHome(): void {
     card.classList.toggle("hidden", !match);
     if (match) visible += 1;
   }
-  // A grouped block disappears with its last matching card.
+  // A grouped block disappears with its last matching card, but groups that
+  // only hold a tag shortcut stay put unless the search is active.
   for (const group of document.querySelectorAll<HTMLElement>(".group-block")) {
     const any = group.querySelector(".folder-card:not(.hidden)") !== null;
-    group.classList.toggle("hidden", !any);
+    group.classList.toggle("hidden", query !== "" && !any);
   }
   document.getElementById("no-match")?.classList.toggle("hidden", visible !== 0 || query === "");
 }
 
-function folderCard(folder: FolderEntry, tab: Tab): HTMLElement {
+function folderCard(
+  folder: FolderEntry,
+  tab: LibraryTab,
+  options: { tagFolderCount?: number } = {},
+): HTMLElement {
   const stats = folderStats(folder);
   const cover = folderCover(folder);
-  const isNew = !seenFolders.has(folder.path);
+  const isTag = parseTagKey(folder.path) !== null;
+  const isNew = !isTag && !seenFolders.has(folder.path);
+  const owner = isTag ? null : tagOfFolder(folder.name);
 
   const coverWrap = h("div", { class: "folder-cover" });
   if (cover) {
@@ -541,10 +700,41 @@ function folderCard(folder: FolderEntry, tab: Tab): HTMLElement {
     coverWrap.append(h("span", { class: "cover-play" }, icon("play", 18)));
   }
 
+  // Top-right shortcut: file this folder inside a tag (Chrome-style quick action).
+  if (isTag) {
+    coverWrap.append(
+      h("span", { class: "folder-tag-badge", title: "Tag folder" }, icon("bookmark", 13)),
+    );
+  } else {
+    coverWrap.append(
+      h(
+        "button",
+        {
+          class: `folder-tag-btn${owner ? " active" : ""}`.trim(),
+          type: "button",
+          title: owner ? `In tag: ${owner.name} — change` : "Add folder to tag",
+          "aria-label": owner ? `Folder in tag ${owner.name}` : `Add ${folder.name} to a tag`,
+          onclick: (event: MouseEvent) => {
+            event.stopPropagation();
+            showFolderTagSheet(folder);
+          },
+        },
+        icon("bookmark", 15),
+      ),
+    );
+  }
+
+  const folderCount = options.tagFolderCount ?? 0;
+  const meta = isTag
+    ? `${folderCount} ${plural(folderCount, "folder")} · ${stats.count} ${plural(stats.count, "item")}`
+    : owner
+      ? `${owner.name} · ${stats.count} ${plural(stats.count, "item")}`
+      : `${stats.count} ${plural(stats.count, "item")} · ${formatBytes(stats.size)}`;
+
   const card = h(
     "article",
     {
-      class: "folder-card",
+      class: `folder-card${isTag ? " tag-card" : ""}`,
       tabindex: "0",
       role: "button",
       dataset: { search: folder.name.toLowerCase() },
@@ -561,14 +751,101 @@ function folderCard(folder: FolderEntry, tab: Tab): HTMLElement {
       "div",
       { class: "folder-meta" },
       h("h3", { title: folder.name }, folder.name),
-      h("p", {}, `${stats.count} ${plural(stats.count, "item")} · ${formatBytes(stats.size)}`),
+      h("p", {}, meta),
     ),
   );
   return card;
 }
 
-function openFolder(folder: FolderEntry, tab: Tab): void {
-  markSeen(folder.path);
+/** Sheet that files one folder inside a tag (or takes it back out). */
+function showFolderTagSheet(folder: FolderEntry): void {
+  openSheet("Add folder to tag", (close) => {
+    const tags = loadTags();
+    const owner = tags.find((tag) => tag.folderNames.includes(folder.name));
+    const list = h("div", { class: "sheet-actions" });
+
+    if (tags.length === 0) {
+      list.append(
+        h("p", { class: "sheet-note" }, `No tags yet. Name one below and “${folder.name}” will live inside it.`),
+      );
+    }
+
+    for (const tag of tags) {
+      const on = tag.id === owner?.id;
+      list.append(
+        h(
+          "button",
+          {
+            class: `btn btn-ghost tag-option${on ? " is-on" : ""}`.trim(),
+            type: "button",
+            onclick: () => {
+              if (on) {
+                removeFolderFromTag(tag.id, folder.name);
+                toast(`Removed from ${tag.name}`);
+              } else {
+                setFolderTag(tag.id, folder.name);
+                toast(`Moved into ${tag.name}`);
+              }
+              close();
+              render();
+            },
+          },
+          icon(on ? "check" : "bookmark", 17),
+          h("span", { class: "tag-option-name" }, tag.name),
+          on ? h("span", { class: "tag-option-note" }, "click to remove") : null,
+        ),
+      );
+    }
+
+    const input = h("input", {
+      class: "search-input",
+      type: "text",
+      placeholder: "New tag name",
+      "aria-label": "New tag name",
+    }) as HTMLInputElement;
+
+    const create = () => {
+      const name = input.value.trim();
+      if (!name) {
+        toast("Name the tag first.");
+        return;
+      }
+      const before = new Set(loadTags().map((tag) => tag.id));
+      const created = createTag(name).find((tag) => !before.has(tag.id));
+      if (!created) return;
+      setFolderTag(created.id, folder.name);
+      toast(`Moved into ${created.name}`);
+      close();
+      render();
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        create();
+      }
+    });
+
+    return h(
+      "div",
+      { class: "sheet-body" },
+      h(
+        "p",
+        { class: "sheet-note" },
+        `“${folder.name}” will live inside the tag instead of the folder list.`,
+      ),
+      list,
+      h(
+        "div",
+        { class: "sheet-actions" },
+        h("div", { class: "search", style: { flex: "1 1 180px", marginLeft: "0" } }, input),
+        h("button", { class: "btn btn-primary", type: "button", onclick: create }, icon("plus", 16), "Create tag"),
+      ),
+    );
+  });
+}
+
+function openFolder(folder: FolderEntry, tab: LibraryTab): void {
+  if (!parseTagKey(folder.path)) markSeen(folder.path);
   const items = itemsForTab(folder, tab);
   if (items.length === 0) {
     toast("That folder has nothing to show yet.");
@@ -602,8 +879,8 @@ function errorState(message: string, retry: () => void): HTMLElement {
   );
 }
 
-function emptyLibrary(tab: Tab): HTMLElement {
-  const otherTab: Tab = tab === "photos" ? "videos" : "photos";
+function emptyLibrary(tab: LibraryTab): HTMLElement {
+  const otherTab: LibraryTab = tab === "photos" ? "videos" : "photos";
   const hasAnything = (library?.totalCount ?? 0) > 0;
   return h(
     "div",
@@ -626,11 +903,7 @@ function emptyLibrary(tab: Tab): HTMLElement {
             {
               class: "btn btn-ghost",
               type: "button",
-              onclick: () => {
-                homeTab = otherTab;
-                homeQuery = "";
-                render();
-              },
+              onclick: () => switchHomeTab(otherTab),
             },
             icon(otherTab === "photos" ? "photos" : "videos", 17),
             otherTab === "photos" ? "Open Photos" : "Open Videos",
@@ -661,6 +934,13 @@ function renderFolder(): void {
   const items = sortItems(itemsForTab(folder, homeTab), settings.sort);
   currentItems = items;
   currentFolderName = folder.name;
+
+  // A tag opens like a folder, but shows the folders filed inside it.
+  const tagId = parseTagKey(folder.path);
+  if (tagId) {
+    renderTagFolder(tagId, folder, items, isLibraryTab(homeTab) ? homeTab : "photos");
+    return;
+  }
 
   const stats = folderStats({ ...folder, items });
 
@@ -754,6 +1034,90 @@ function renderFolder(): void {
     items.forEach((item, index) => {
       itemsWrap.append(settings.folderView === "grid" ? gridTile(item, index, items) : listRow(item, index, items));
     });
+  }
+
+  const bar = buildSelectionBar();
+  shell.append(bar);
+  app.append(shell);
+
+  requestAnimationFrame(() => updateSelection());
+}
+
+/**
+ * Tag folder view: the folders inside a tag stay folders (never flattened into
+ * files). Individually tagged files, if any, are listed beneath them.
+ */
+function renderTagFolder(tagId: string, folder: FolderEntry, items: MediaItem[], tab: LibraryTab): void {
+  const tag = loadTags().find((entry) => entry.id === tagId);
+  if (!tag) {
+    state = { name: "home" };
+    render();
+    return;
+  }
+
+  const ownedNames = new Set(tag.folderNames);
+  const ownedFolders = tabFolders(tab).filter((entry) => ownedNames.has(entry.name));
+  const looseItems = sortItems(items.filter((item) => !ownedNames.has(item.folder)), settings.sort);
+  currentItems = looseItems;
+  currentFolderName = tag.name;
+
+  const head = h(
+    "header",
+    { class: "folder-head" },
+    iconButton("back", "Back to library", () => goBack()),
+    h(
+      "div",
+      { class: "folder-heading" },
+      h("h1", { title: tag.name }, tag.name),
+      h(
+        "p",
+        {},
+        `${ownedFolders.length} ${plural(ownedFolders.length, "folder")} · ${items.length} ${plural(items.length, "item")}`,
+      ),
+    ),
+    h("div", { class: "head-spacer" }),
+  );
+
+  const content = h("main", { class: "content folder-content", id: "main-content" });
+  const shell = h("div", { class: "app-shell" }, head, content);
+
+  if (ownedFolders.length > 0) {
+    const grid = h("div", { class: "folder-grid" });
+    for (const entry of ownedFolders) grid.append(folderCard(entry, tab));
+    content.append(grid);
+  }
+
+  if (looseItems.length > 0) {
+    content.append(
+      h(
+        "div",
+        { class: "group-head tag-files-head" },
+        h("h3", { class: "group-title" }, "Tagged files"),
+        h("span", { class: "group-sub" }, `${looseItems.length} ${plural(looseItems.length, "item")}`),
+      ),
+    );
+    const wrap = h("div", { class: settings.folderView === "grid" ? "media-grid" : "media-list" });
+    looseItems.forEach((item, index) => {
+      wrap.append(settings.folderView === "grid" ? gridTile(item, index, looseItems) : listRow(item, index, looseItems));
+    });
+    content.append(wrap);
+  }
+
+  if (ownedFolders.length === 0 && looseItems.length === 0) {
+    content.append(
+      h(
+        "div",
+        { class: "empty-state compact" },
+        icon("bookmark", 38),
+        h("h2", {}, "This tag is empty"),
+        h("p", {}, "On the library page, use the bookmark button on a folder's cover to file it in here."),
+        h(
+          "div",
+          { class: "inline-actions" },
+          h("button", { class: "btn btn-ghost", type: "button", onclick: () => goBack() }, icon("back", 16), "Back to library"),
+        ),
+      ),
+    );
   }
 
   const bar = buildSelectionBar();
@@ -876,6 +1240,7 @@ function buildSelectionBar(): HTMLElement {
       { class: "selection-actions" },
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => selectAll() }, icon("check", 16), "All"),
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => void shareSelected() }, icon("share", 16), "Share"),
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => addSelectionToTag() }, icon("bookmark", 16), "Add to tag"),
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => showDetails(selectedItems()) }, icon("info", 16), "Details"),
       h("button", { class: "btn btn-ghost danger-text", type: "button", onclick: () => void deleteSelected() }, icon("trash", 16), "Delete"),
       iconButton("close", "Clear selection", () => {
@@ -889,6 +1254,88 @@ function buildSelectionBar(): HTMLElement {
 
 function selectedItems(): MediaItem[] {
   return currentItems.filter((item) => selected.has(item.id));
+}
+
+function addSelectionToTag(): void {
+  const items = selectedItems();
+  if (items.length === 0) return;
+  const tags = loadTags();
+
+  const commit = (id: string, name: string, close: () => void) => {
+    const paths = items.map((item) => item.path);
+    const folderNames: string[] = [];
+    if (
+      state.name === "folder" &&
+      !parseTagKey(state.folder.path) &&
+      currentItems.length > 0 &&
+      selected.size === currentItems.length
+    ) {
+      folderNames.push(state.folder.name);
+    }
+    addPathsToTag(id, paths, folderNames);
+    selected = new Set();
+    updateSelection();
+    toast(`Added to ${name}`);
+    close();
+  };
+
+  openSheet("Add to tag", (close) => {
+    const list = h("div", { class: "sheet-actions" });
+    if (tags.length === 0) {
+      list.append(h("p", { class: "sheet-note" }, "No tags yet. Name one below and it will keep this selection."));
+    }
+    for (const tag of tags) {
+      list.append(
+        h(
+          "button",
+          {
+            class: "btn btn-ghost",
+            type: "button",
+            onclick: () => commit(tag.id, tag.name, close),
+          },
+          icon("bookmark", 17),
+          tag.name,
+        ),
+      );
+    }
+
+    const input = h("input", {
+      class: "search-input",
+      type: "text",
+      placeholder: "New tag name",
+      "aria-label": "New tag name",
+    }) as HTMLInputElement;
+    const create = () => {
+      const name = input.value.trim();
+      if (!name) {
+        toast("Name the tag first.");
+        return;
+      }
+      const before = new Set(loadTags().map((tag) => tag.id));
+      const created = createTag(name).find((tag) => !before.has(tag.id));
+      if (!created) return;
+      commit(created.id, created.name, close);
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        create();
+      }
+    });
+
+    return h(
+      "div",
+      { class: "sheet-body" },
+      h("p", { class: "sheet-note" }, `${items.length} ${plural(items.length, "item")} will be added to the tag you pick.`),
+      list,
+      h(
+        "div",
+        { class: "sheet-actions" },
+        h("div", { class: "search", style: { flex: "1 1 180px", marginLeft: "0" } }, input),
+        h("button", { class: "btn btn-primary", type: "button", onclick: create }, icon("plus", 16), "Create tag"),
+      ),
+    );
+  });
 }
 
 function toggleSelect(id: string): void {
@@ -1275,7 +1722,7 @@ document.addEventListener("keydown", (event) => {
   }
 
   if (state.name === "home") {
-    if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    if (isLibraryTab(homeTab) && event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
       document.querySelector<HTMLInputElement>(".search-input")?.focus();
     }
@@ -1330,6 +1777,9 @@ async function boot(): Promise<void> {
   window.addEventListener("pointerdown", (event) => {
     if (event.button === 3 || event.button === 4) event.preventDefault();
   }, true);
+  // The app chrome is not a web page: suppress WebView2's default context menu.
+  // The embedded browser webview is a separate webview and keeps its own menu.
+  window.addEventListener("contextmenu", (event) => event.preventDefault());
   window.addEventListener("mouseup", onMouseNav, true);
   window.addEventListener("auxclick", onMouseNav, true);
   window.addEventListener("pointerup", onMouseNav, true);

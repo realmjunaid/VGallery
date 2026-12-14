@@ -1,5 +1,10 @@
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
+  downloadsFolder,
+  downloadsList,
+  downloadsSetFolder,
+  downloadsSetSpeedLimit,
   inTauri,
   installWindowsUpdate,
   openUrl,
@@ -8,10 +13,12 @@ import {
   type Library,
   type UpdateProgress,
 } from "../lib/api";
-import { askDialog, h, iconButton, openSheet, toast } from "../lib/dom";
+import { applyBackup, buildBackup } from "../lib/backup";
+import { askDialog, h, iconButton, openSheet, promptDialog, toast } from "../lib/dom";
 import { formatBytes, plural } from "../lib/format";
 import { icon, type IconName } from "../lib/icons";
 import { ACCENTS, clampSeconds, type AccentName, type Settings, type ThemeMode } from "../lib/settings";
+import { createTag, deleteTag, loadTags, renameTag } from "../lib/tags";
 
 const UPDATE_REPO = "realmjunaid/vgallery";
 const RELEASES_API = `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=100`;
@@ -177,7 +184,7 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     "header",
     { class: "subpage-head" },
     back,
-    h("div", {}, h("h1", {}, "Settings"), h("p", {}, "Appearance, playback, library and Trash")),
+    h("div", {}, h("h1", {}, "Settings"), h("p", {}, "Appearance, playback, library, tags and backup")),
     h("div", { class: "head-spacer" }),
     h(
       "button",
@@ -337,6 +344,294 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     ),
   );
 
+  // --- tag folders -------------------------------------------------------
+
+  const tagList = h("div");
+  const paintTags = () => {
+    const tags = loadTags();
+    if (tags.length === 0) {
+      tagList.replaceChildren(
+        h("p", { class: "empty-note", style: { padding: "16px 18px" } }, "No tag folders yet. Create one to group folders and items."),
+      );
+      return;
+    }
+    tagList.replaceChildren(
+      ...tags.map((tag) =>
+        row(
+          tag.name,
+          `${tag.folderNames.length} folders · ${tag.mediaPaths.length} items`,
+          h(
+            "div",
+            { class: "inline-actions" },
+            h(
+              "button",
+              {
+                class: "btn btn-ghost",
+                type: "button",
+                onclick: async () => {
+                  const name = await promptDialog({
+                    title: "Rename tag folder",
+                    label: "Tag folder name",
+                    value: tag.name,
+                    confirmLabel: "Rename",
+                  });
+                  if (name === null) return;
+                  renameTag(tag.id, name);
+                  paintTags();
+                  toast("Tag folder renamed");
+                },
+              },
+              "Rename",
+            ),
+            h(
+              "button",
+              {
+                class: "btn btn-ghost danger-text",
+                type: "button",
+                onclick: async () => {
+                  const ok = await askDialog({
+                    title: "Delete this tag folder?",
+                    body: h(
+                      "p",
+                      {},
+                      `"${tag.name}" will be removed. Photos and videos stay on disk.`,
+                    ),
+                    actions: [
+                      { label: "Keep", value: false },
+                      { label: "Delete", value: true, danger: true, primary: true },
+                    ],
+                  });
+                  if (!ok) return;
+                  deleteTag(tag.id);
+                  paintTags();
+                  toast("Tag folder deleted");
+                },
+              },
+              "Delete",
+            ),
+          ),
+        ),
+      ),
+    );
+  };
+  paintTags();
+
+  const tagsSection = section(
+    "Tag folders",
+    tagList,
+    h(
+      "div",
+      { class: "setting-block" },
+      h(
+        "div",
+        { class: "setting-copy" },
+        h("h3", {}, "Albums only in VGallery"),
+        h("p", {}, "A tag folder groups folder names and individual items. It does not move files."),
+      ),
+      h(
+        "div",
+        { class: "inline-actions" },
+        h(
+          "button",
+          {
+            class: "btn btn-ghost",
+            type: "button",
+            onclick: async () => {
+              const name = await promptDialog({
+                title: "New tag folder",
+                label: "Tag folder name",
+                placeholder: "e.g. Wallpapers",
+                confirmLabel: "Create",
+              });
+              if (name === null) return;
+              createTag(name);
+              paintTags();
+              toast("Tag folder created");
+            },
+          },
+          icon("plus", 17),
+          "New tag folder",
+        ),
+      ),
+    ),
+  );
+
+  // --- downloads ---------------------------------------------------------
+
+  const downloadsDir = h("p", {}, "");
+  const paintDownloadsDir = async () => {
+    if (!inTauri()) {
+      downloadsDir.textContent = "Downloads are handled by the desktop app.";
+      return;
+    }
+    try {
+      downloadsDir.textContent = await downloadsFolder();
+    } catch {
+      downloadsDir.textContent = "Could not read the download folder.";
+    }
+  };
+  void paintDownloadsDir();
+
+  const downloadsSection = section(
+    "Downloads",
+    h(
+      "div",
+      { class: "setting-block" },
+      h(
+        "div",
+        { class: "setting-copy" },
+        h("h3", {}, "Download folder"),
+        downloadsDir,
+        h("p", {}, "New downloads are saved here. Empty restores the default Downloads\\VGallery."),
+      ),
+      h(
+        "div",
+        { class: "inline-actions" },
+        h(
+          "button",
+          {
+            class: "btn btn-ghost",
+            type: "button",
+            onclick: async () => {
+              if (!inTauri()) return;
+              try {
+                const picked = await open({ directory: true, title: "Choose the download folder" });
+                if (!picked || Array.isArray(picked)) return;
+                await downloadsSetFolder(picked);
+                downloadsDir.textContent = picked;
+                toast("Download folder updated");
+              } catch (error) {
+                toast(error instanceof Error ? error.message : "Could not change the download folder", "error");
+              }
+            },
+          },
+          icon("folder", 15),
+          "Change folder",
+        ),
+        h(
+          "button",
+          {
+            class: "btn btn-ghost",
+            type: "button",
+            onclick: async () => {
+              if (!inTauri()) return;
+              try {
+                await downloadsSetFolder("");
+                toast("Back to the default folder");
+                await paintDownloadsDir();
+              } catch (error) {
+                toast(String(error), "error");
+              }
+            },
+          },
+          "Use default",
+        ),
+      ),
+    ),
+  );
+
+  // --- backup ------------------------------------------------------------
+
+  const backupFile = h("input", {
+    type: "file",
+    accept: ".json,application/json",
+    hidden: true,
+    "aria-hidden": "true",
+  }) as HTMLInputElement;
+
+  const downloadBackup = (json: string) => {
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = h("a", { href: url, download: "vgallery-backup.json" }) as HTMLAnchorElement;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const exportBackup = async () => {
+    try {
+      let kbps = 0;
+      if (inTauri()) {
+        try {
+          const snap = await downloadsList();
+          kbps = snap.prefs?.speedLimitKbps ?? 0;
+        } catch {
+          kbps = 0;
+        }
+      }
+      downloadBackup(JSON.stringify(buildBackup(kbps), null, 2));
+      toast("Backup saved as vgallery-backup.json");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "Could not export the backup", "error");
+    }
+  };
+
+  backupFile.addEventListener("change", async () => {
+    const file = backupFile.files?.[0];
+    backupFile.value = "";
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text()) as { downloadSpeedLimitKbps?: unknown };
+      const next = applyBackup(data);
+      Object.assign(settings, next);
+      ctx.onChange(settings);
+      if (typeof data.downloadSpeedLimitKbps === "number" && Number.isFinite(data.downloadSpeedLimitKbps) && inTauri()) {
+        try {
+          await downloadsSetSpeedLimit(data.downloadSpeedLimitKbps);
+        } catch {
+          /* speed limit is optional and only exists in the desktop app */
+        }
+      }
+      toast("Backup restored");
+      container.replaceChildren();
+      renderSettings(container, ctx);
+    } catch (error) {
+      const message =
+        error instanceof SyntaxError
+          ? "That file is not valid JSON."
+          : error instanceof Error
+            ? error.message
+            : "Could not restore that backup";
+      toast(message, "error");
+    }
+  });
+
+  const backupSection = section(
+    "Backup",
+    h(
+      "div",
+      { class: "setting-block" },
+      h(
+        "div",
+        { class: "setting-copy" },
+        h("h3", {}, "Export and import"),
+        h(
+          "p",
+          {},
+          "Saves theme, playback, tag folders, browser data and the download speed limit as JSON.",
+        ),
+      ),
+      h(
+        "div",
+        { class: "inline-actions" },
+        h(
+          "button",
+          { class: "btn btn-ghost", type: "button", onclick: () => void exportBackup() },
+          icon("download", 17),
+          "Export",
+        ),
+        h(
+          "button",
+          { class: "btn btn-ghost", type: "button", onclick: () => backupFile.click() },
+          icon("folder", 17),
+          "Import",
+        ),
+      ),
+      backupFile,
+    ),
+  );
+
   // --- trash -------------------------------------------------------------
 
   const trashSection = section(
@@ -384,7 +679,7 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     void openUrl(url).catch((error) => toast(String(error), "error"));
   };
 
-  const version = ctx.info?.version ?? "1.0.2";
+  const version = ctx.info?.version ?? "1.1.0";
   const updateActions = h("div", { class: "inline-actions" });
   const updateBar = h("div", { class: "update-progress-bar" });
   const updateProgress = h(
@@ -749,6 +1044,9 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     appearance,
     playback,
     librarySection,
+    tagsSection,
+    downloadsSection,
+    backupSection,
     trashSection,
     updatesSection,
     about,

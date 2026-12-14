@@ -184,6 +184,90 @@ export function hasOverlay(): boolean {
   return document.querySelector(".modal-backdrop") !== null;
 }
 
+/** Flat, in-app replacement for window.prompt. Resolves null when cancelled. */
+export function promptDialog(options: {
+  title: string;
+  label?: string;
+  value?: string;
+  placeholder?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+}): Promise<string | null> {
+  const root = document.getElementById("overlay-root") ?? document.body;
+  return new Promise((resolve) => {
+    const previous = document.activeElement as HTMLElement | null;
+    const titleId = `dialog-title-${(overlaySeq += 1)}`;
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      restoreFocus(previous);
+      resolve(value);
+    };
+    const input = h("input", {
+      class: "dialog-input",
+      type: "text",
+      value: options.value ?? "",
+      placeholder: options.placeholder ?? "",
+      "aria-labelledby": titleId,
+    }) as HTMLInputElement;
+    const submit = () => {
+      const value = input.value.trim();
+      if (!value) {
+        input.focus();
+        return;
+      }
+      finish(value);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(null);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      } else {
+        trapTab(dialog, event);
+      }
+    };
+    const dialog = h(
+      "div",
+      { class: "dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": titleId },
+      h("h2", { class: "dialog-title", id: titleId }, options.title),
+      h(
+        "div",
+        { class: "dialog-body" },
+        options.label ? h("label", { class: "dialog-label" }, options.label) : null,
+        input,
+      ),
+      h(
+        "div",
+        { class: "dialog-actions" },
+        h("button", { class: "btn btn-ghost", type: "button", onclick: () => finish(null) }, options.cancelLabel ?? "Cancel"),
+        h("button", { class: "btn btn-primary", type: "button", onclick: submit }, options.confirmLabel ?? "OK"),
+      ),
+    );
+    const backdrop = h(
+      "div",
+      {
+        class: "modal-backdrop",
+        onclick: (event: MouseEvent) => {
+          if (event.target === backdrop) finish(null);
+        },
+      },
+      dialog,
+    );
+    document.addEventListener("keydown", onKey);
+    root.append(backdrop);
+    requestAnimationFrame(() => backdrop.classList.add("show"));
+    input.focus({ preventScroll: true });
+    input.select();
+  });
+}
+
 /** A modal that owns arbitrary content. Returns close() and the content node. */
 export function openSheet(
   title: string,

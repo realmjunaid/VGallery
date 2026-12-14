@@ -1,8 +1,7 @@
 //! VGallery for Windows - the native half.
 //!
-//! Everything here is local: we walk the folders the user pointed at, hand the
-//! UI a flat list of media, cache thumbnails, and move deletions into a
-//! restorable trash. The only network call is an update the user asks for.
+//! Local gallery walk, thumbnails, trash, plus an HTTP download manager.
+//! Network is used for downloads the user starts and for in-app updates.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -16,6 +15,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use walkdir::{DirEntry, WalkDir};
 
+mod adblock;
+mod browser;
+mod download;
+mod gallery_album;
+mod mega;
 mod update;
 
 // ---------------------------------------------------------------------------
@@ -1335,12 +1339,17 @@ pub fn run() {
 
     builder
         .manage(AppState::default())
+        .manage(download::DownloadState::default())
         .manage(LaunchState {
             file: Mutex::new(launch_file),
         })
-        .setup(|_app| {
+        .setup(|app| {
             #[cfg(not(debug_assertions))]
             register_file_associations();
+            {
+                let state = app.state::<download::DownloadState>();
+                download::boot(app.handle(), &*state);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1363,6 +1372,34 @@ pub fn run() {
             read_subtitle,
             install_windows_update,
             app_info,
+            download::downloads_list,
+            download::downloads_add,
+            download::downloads_pause,
+            download::downloads_resume,
+            download::downloads_cancel,
+            download::downloads_remove,
+            download::downloads_clear_finished,
+            download::downloads_set_speed_limit,
+            download::downloads_folder,
+            download::downloads_set_folder,
+            download::downloads_rename,
+            download::downloads_mark_extracted,
+            download::downloads_schedule,
+            download::downloads_verify_checksum,
+            download::downloads_start,
+            download::downloads_retry,
+            download::gallery_album_start,
+            browser::browser_open,
+            browser::browser_set_bounds,
+            browser::browser_set_visible,
+            browser::browser_navigate,
+            browser::browser_back,
+            browser::browser_forward,
+            browser::browser_reload,
+            browser::browser_current_url,
+            browser::browser_close,
+            browser::browser_capture,
+            browser::browser_clear_data,
         ])
         .run(tauri::generate_context!())
         .expect("VGallery failed to start");

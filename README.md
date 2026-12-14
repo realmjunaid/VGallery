@@ -7,7 +7,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
   <a href="https://github.com/realmjunaid/VGallery/releases/latest">
     <img src="https://img.shields.io/badge/Download-Android_APK-7C3AED?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK">
   </a>
-  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.0.2-windows">
+  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.1.0-windows">
     <img src="https://img.shields.io/badge/Download-Windows_Setup-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer">
   </a>
 </p>
@@ -70,19 +70,22 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 3. Install and allow photo access (and notifications if you want download progress in the shade). Requires **Android 9+**.
 
 ### Windows
-**Recommended:** Download the installer from the [Windows release](https://github.com/realmjunaid/VGallery/releases/tag/v1.0.2-windows)
+**Recommended:** Download the installer from the [Windows release](https://github.com/realmjunaid/VGallery/releases/tag/v1.1.0-windows)
 
-Or go to Releases → look for "VGallery for Windows 1.0.2"
+Download `VGallery_1.1.0_x64-setup.exe`, run it, and VGallery opens. Requires **Windows 10/11** with WebView2 (already on most systems).
 
-> **Note:** Windows is at version **1.0.2**. Later updates install inside the app (Settings → Check for updates) and restart it. No separate setup to run.
+> **Note:** Windows is at version **1.1.0** — gallery, browser hub, downloads, tags and backup. Later updates install inside the app (Settings → Check for updates) and restart it. No separate setup to run.
 
-If no Windows installer is attached yet, build it yourself (see below).
+If you prefer a portable build or the source, build it yourself (see below).
 
 ## 🖥 VGallery for Windows
 
 The Windows version is written in **Rust + Tauri**. Light, fast, and native-feeling.
 
 - Same continuous feed + global 1×–10× zoom
+- Photos / Videos / Browser / Downloads dock (parity with Android primary surfaces)
+- Browser hub (NTP, bookmarks, history) + download manager → `Downloads\VGallery`
+- Tag folders + local JSON backup
 - Full keyboard support (arrows, space, T/C for tracks, Ctrl+0 to reset zoom)
 - Subtitles & alternate audio tracks
 - Explorer integration
@@ -107,7 +110,7 @@ npm install
 npx tauri build
 ```
 The installer will be in:
-`windows\src-tauri\target\release\bundle\nsis\VGallery_1.0.2_x64-setup.exe`
+`windows\src-tauri\target\release\bundle\nsis\VGallery_1.1.0_x64-setup.exe`
 
 ### Android
 ```bash

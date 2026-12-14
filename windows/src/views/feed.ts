@@ -154,26 +154,32 @@ export function openFeed(options: FeedOptions): FeedHandle {
 
   // --- layout ------------------------------------------------------------
   //
-  // Every item gets the same card, before the picture loads, so a portrait and
-  // a square never come out bigger or smaller than each other. The photo keeps
-  // its own ratio inside that card (cover, centred) instead of resizing the card.
+  // Every card has the same width, so all pictures line up on both sides, and
+  // the height follows the file's own ratio — a 1.1 photo stays 1.1, a 9:16
+  // clip stays 9:16 — so the picture fills its card with no side bars.
 
   const SIDE_INSET = 72;
 
-  /** One box for the whole feed. Ratio of the file does not change it. */
-  function mediaBox(): { width: number; height: number } {
+  /** Largest width one card may occupy. */
+  function mediaWidth(): number {
     const availableWidth = Math.max(280, feed.clientWidth - SIDE_INSET);
-    const availableHeight = Math.max(280, feed.clientHeight);
-    // Tall enough that the next card still peeks in, short of filling the window.
-    const height = Math.round(Math.min(availableHeight * 0.58, 680));
-    const width = Math.round(Math.min(availableWidth, height * 0.82, 560));
-    return { width: Math.max(240, width), height: Math.max(280, height) };
+    return Math.min(availableWidth, 680);
+  }
+
+  /** Card size for one item: shared width on the sides, height from the ratio. */
+  function frameBox(item: MediaItem): { width: number; height: number } {
+    const width = mediaWidth();
+    const known = item.width > 0 && item.height > 0;
+    const raw = known ? item.width / item.height : 1;
+    const ratio = Number.isFinite(raw) && raw > 0 ? raw : 1;
+    const height = width / ratio;
+    return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
   }
 
   function sizeFrame(i: number): void {
     const frame = frames[i];
     if (!frame) return;
-    const box = mediaBox();
+    const box = frameBox(items[i]);
     frame.style.width = `${box.width}px`;
     frame.style.height = `${box.height}px`;
   }

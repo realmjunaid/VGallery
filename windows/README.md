@@ -4,8 +4,8 @@
 [VGallery](../README.md), written in **Rust + Tauri** instead of Kotlin. Same idea, same
 black-and-violet look, much smaller footprint than a JVM app.
 
-> Status: **1.0.2.** The gallery, folder grouping, grid/list, full-screen feed,
-> autoplay, Trash and Settings are in. Native OS integration is intentionally small.
+> Status: **1.1.0.** Gallery, Browser hub, Downloads manager, tag folders, backup,
+> Trash and Settings. Native OS integration stays intentionally small.
 
 ## Why Rust + Tauri?
 
@@ -36,7 +36,21 @@ plain `std::fs`, and the UI is vanilla TypeScript — no React, no UI framework 
 - **Settings › About** — *About VGallery* (version, features, privacy), *About Developer*
   (M Junaid, website, source and issues) and *Check for updates*, which asks GitHub for the
   newest release and only offers it when that release ships a Windows `.exe` or `.msi`.
-- **Photos & Videos tabs** — stills in one, everything that plays in the other.
+- **Photos / Videos / Browser / Downloads dock** — same primary surfaces as Android.
+- **Browser hub** — Chrome-style tab strip, omnibox and menu, NTP, bookmarks, history.
+  Pages open embedded inside the app (WebView2), with a built-in ad/tracker blocker
+  (`src-tauri/src/blocklist.txt`) and popup guard; “Download page” queues into the
+  Downloads tab.
+- **Downloads manager** — Android-parity queue: ALL / DOWNLOADING / FINISHED / ERROR,
+  add link / clipboard / `.txt` import, gallery-album grab, MEGA file decrypt, multi-segment
+  HTTP, pause/resume/retry/cancel, rename, schedule, SHA-256 verify, mark extracted,
+  properties sheet, speed limit; files land in `Downloads\VGallery` unless you pick
+  another folder in Settings › Downloads.
+- **Tag folders** — app-only labels (Settings › Tag folders). File a folder into a tag from
+  the cover's top-right bookmark button; a tag shows up as a folder on Home and opens to
+  the folders filed inside it. Multi-select → Add to tag still works for single items.
+- **Backup** — Settings export/import of theme, library prefs, tags, bookmarks, history.
+- **Photos & Videos** — stills in one tab, everything that plays in the other.
 - **Grid or list** — switch per folder; sort by name (natural order, so `1(2).png` before
   `1(10).png`) or newest first.
 - **Group similar folders** — Settings › Library: *WhatsApp Images* and *WhatsApp Video*
@@ -57,8 +71,8 @@ plain `std::fs`, and the UI is vanilla TypeScript — no React, no UI framework 
   the Android launcher logo (`make-icon.ps1`), so both apps read as VGallery.
 - **In-app updates** — Settings › Check for updates downloads a newer Windows release
   inside the app, installs it, and restarts. Nothing lands in Downloads for you to run.
-- **Offline by design** — no account, no analytics, no uploads. The only online moment is
-  an update you ask for yourself; skip it and the app never touches the network.
+- **Offline by design** — no account, no analytics, no uploads. Network is used only for
+  browsing, downloads you start, and an update you ask for yourself.
 
 ## Subtitles & audio tracks
 
@@ -139,37 +153,57 @@ windows/
 ├─ icon-source.png       # 1024px app icon, cropped from the Android logo
 ├─ make-icon.ps1         # regenerates icon-source.png from the Android launcher icon
 ├─ src/
-│  ├─ main.ts              # router: home, folder, settings, trash
-│  ├─ styles.css           # the whole palette + feed
+│  ├─ main.ts              # dock: photos/videos/browser/downloads + folder/settings/trash
+│  ├─ styles.css           # palette, feed, browser, downloads, dock
 │  ├─ lib/
-│  │  ├─ api.ts            # typed invoke() wrappers
+│  │  ├─ api.ts            # typed invoke() wrappers (gallery + downloads)
 │  │  ├─ albums.ts         # folder grouping + natural sorting
+│  │  ├─ browser-store.ts  # bookmarks, history, NTP shortcuts
+│  │  ├─ tags.ts           # tag folders
+│  │  ├─ backup.ts         # JSON backup v1
 │  │  ├─ settings.ts       # localStorage settings
 │  │  ├─ icons.ts          # inline SVG icons
 │  │  ├─ thumbnails.ts     # lazily loaded, Rust-generated thumbnails
 │  │  └─ dom.ts            # tiny DOM helpers, dialogs, toasts
 │  └─ views/
 │     ├─ feed.ts           # the continuous feed, zoom, autoplay, tracks
+│     ├─ browser.ts        # Chrome-style browser hub + embedded page host
+│     ├─ downloads.ts      # download manager UI
 │     ├─ settings.ts
 │     └─ trash.ts
 └─ src-tauri/
    ├─ Cargo.toml
    ├─ tauri.conf.json
-   └─ src/lib.rs           # scan, thumbnails, trash, sidecar tracks, Explorer registration
+   └─ src/
+      ├─ lib.rs            # scan, thumbnails, trash, tracks, Explorer registration
+      ├─ download.rs       # queue, segments, schedule, MEGA files → Downloads/VGallery
+      ├─ gallery_album.rs  # e-hentai / exhentai / pawchive album crawl
+      ├─ mega.rs           # MEGA public-file resolve + AES-CTR
+      ├─ browser.rs        # embedded WebView2 child webview + download intercept
+      ├─ adblock.rs        # request blocking + popup guard for the browser webview
+      ├─ blocklist.txt     # blocked ad/tracker hosts (one domain per line)
+      └─ update.rs         # in-app installer updates
 ```
 
 ## Where your data lives
 
-- Settings: `localStorage` inside the app's WebView profile.
+- Settings / tags / browser data: `localStorage` inside the app's WebView profile.
 - Thumbnail cache: `%LOCALAPPDATA%\me.mjunaid.vgallery\cache\thumbs`
 - Trash: `%LOCALAPPDATA%\me.mjunaid.vgallery\data\trash` (plus `trash.json`)
+- Download queue: `%LOCALAPPDATA%\me.mjunaid.vgallery\data\downloads_queue.json`
+- Download settings: `%LOCALAPPDATA%\me.mjunaid.vgallery\data\download_prefs.json`
+- Downloaded files: `%USERPROFILE%\Downloads\VGallery` (change it in Settings › Downloads)
 - Folder list: `%APPDATA%\me.mjunaid.vgallery\roots.json`
 
-Nothing is copied out of your folders except thumbnails and files you delete (which are
-moved, not copied, into the Trash folder).
+Nothing is copied out of your library folders except thumbnails and files you delete (which are
+moved, not copied, into the Trash folder). Downloads you start are written under Downloads\VGallery.
 
-## Not in 1.0.2 yet
+## Not in 1.1.0 yet
 
+- Browser media grabber (Android-only for now) and scriptable filter lists (the built-in
+  blocklist is edited by hand).
+- MEGA folder links (queue each file from the browser; single-file MEGA links work).
+- Wi‑Fi-only download gate and OS download notifications (Android-only).
 - Switching audio/subtitle tracks that are muxed inside an MP4/MKV (use sidecar files —
   see [Subtitles & audio tracks](#subtitles--audio-tracks)).
 - Video thumbnails from arbitrary codecs (poster frames come from WebView2's own decoder).

@@ -123,3 +123,173 @@ export const listVideoTracks = (path: string): Promise<VideoTracks> =>
 export const readSubtitle = (path: string): Promise<string> =>
   invoke<string>("read_subtitle", { path });
 export const appInfo = (): Promise<AppInfo> => invoke<AppInfo>("app_info");
+
+// ---------------------------------------------------------------------------
+// Downloads
+// ---------------------------------------------------------------------------
+
+export type DownloadStatus =
+  | "QUEUED"
+  | "RUNNING"
+  | "PAUSED"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED";
+
+export type DownloadCategory = "VIDEO" | "IMAGE" | "ARCHIVE" | "AUDIO" | "OTHER";
+
+export interface DownloadItem {
+  id: string;
+  url: string;
+  fileName: string;
+  mimeType: string;
+  status: DownloadStatus;
+  bytesDownloaded: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  errorMessage: string;
+  localPath: string;
+  createdAt: number;
+  updatedAt: number;
+  category: DownloadCategory;
+  referer: string;
+  subfolder: string;
+  userAgent: string;
+  /** Set after the user unpacks a zip/rar. Absent until the backend stores it. */
+  extracted?: boolean;
+  /** Epoch millis. While this is in the future the row stays queued and shows Scheduled. */
+  scheduledAtMs?: number;
+  /** Hex digest filled in by downloads_verify_checksum. */
+  checksumSha256?: string;
+  /** Milliseconds the transfer was actually running, when the backend tracks it. */
+  activeTimeMs?: number;
+  /** Epoch millis the file finished, when distinct from updatedAt. */
+  completedAt?: number;
+}
+
+export interface DownloadPrefs {
+  speedLimitKbps: number;
+}
+
+export interface DownloadSnapshot {
+  items: DownloadItem[];
+  prefs: DownloadPrefs;
+}
+
+export interface AddDownloadRequest {
+  url: string;
+  fileName?: string;
+  referer?: string;
+  subfolder?: string;
+  mimeType?: string;
+  userAgent?: string;
+  cookies?: string;
+  /** Epoch millis; stay queued until then. */
+  scheduledAtMs?: number;
+  /** Base64url MEGA file key when the link alone is not enough. */
+  megaKeyB64?: string;
+  /** Known Content-Length when the server omits it. */
+  contentLength?: number;
+  /** Queue again even if the same URL is already listed. */
+  allowDuplicate?: boolean;
+}
+
+export const downloadsList = (): Promise<DownloadSnapshot> => invoke<DownloadSnapshot>("downloads_list");
+export const downloadsAdd = (request: AddDownloadRequest): Promise<DownloadItem> =>
+  invoke<DownloadItem>("downloads_add", { request });
+export const downloadsPause = (id: string): Promise<void> => invoke<void>("downloads_pause", { id });
+export const downloadsResume = (id: string): Promise<void> => invoke<void>("downloads_resume", { id });
+export const downloadsCancel = (id: string): Promise<void> => invoke<void>("downloads_cancel", { id });
+export const downloadsRemove = (ids: string[], deleteFile = false): Promise<number> =>
+  invoke<number>("downloads_remove", { ids, deleteFile });
+export const downloadsClearFinished = (): Promise<number> => invoke<number>("downloads_clear_finished");
+export const downloadsSetSpeedLimit = (kbps: number): Promise<DownloadPrefs> =>
+  invoke<DownloadPrefs>("downloads_set_speed_limit", { kbps });
+export const downloadsFolder = (): Promise<string> => invoke<string>("downloads_folder");
+/** Empty string restores the default `Downloads\VGallery`. */
+export const downloadsSetFolder = (path: string): Promise<DownloadPrefs> =>
+  invoke<DownloadPrefs>("downloads_set_folder", { path });
+
+/**
+ * Newer queue commands. Argument names match Rust params in camelCase
+ * (`fileName`, `extracted`, `scheduledAtMs`, `folderName`).
+ */
+export const downloadsRename = (id: string, fileName: string): Promise<void> =>
+  invoke<void>("downloads_rename", { id, fileName });
+export const downloadsMarkExtracted = (id: string, extracted = true): Promise<void> =>
+  invoke<void>("downloads_mark_extracted", { id, extracted });
+/** Epoch millis. Pass 0 to clear a schedule. */
+export const downloadsSchedule = (id: string, scheduledAtMs: number): Promise<void> =>
+  invoke<void>("downloads_schedule", { id, scheduledAtMs });
+export const downloadsVerifyChecksum = (id: string): Promise<string> =>
+  invoke<string>("downloads_verify_checksum", { id });
+export const downloadsStart = (id: string): Promise<void> => invoke<void>("downloads_start", { id });
+export const downloadsRetry = (id: string): Promise<void> => invoke<void>("downloads_retry", { id });
+
+/** Start a gallery/post grab. Progress arrives on `vgallery:gallery-progress`. */
+export const galleryAlbumStart = (url: string, referer = "", folderName = ""): Promise<string> =>
+  invoke<string>("gallery_album_start", { url, referer, folderName });
+
+export type GalleryPhase = "SCANNING" | "DOWNLOADING" | "DONE" | "FAILED";
+
+/** Payload of `vgallery:gallery-progress`. Fields are optional because the event can be partial. */
+export interface GalleryProgress {
+  id?: string;
+  title?: string;
+  name?: string;
+  galleryUrl?: string;
+  url?: string;
+  phase?: GalleryPhase | string;
+  statusLine?: string;
+  grabDone?: number;
+  grabTotal?: number;
+  downloadCompleted?: number;
+  downloadRunning?: number;
+  downloadQueued?: number;
+  downloadFailed?: number;
+  downloadTotal?: number;
+  /** Legacy aliases from older emitters. */
+  grabbed?: number;
+  total?: number;
+  done?: number;
+  active?: number;
+  queued?: number;
+  failed?: number;
+  message?: string;
+  error?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Browser (embedded webviews inside the main window, one per tab)
+// ---------------------------------------------------------------------------
+
+export interface EmbedBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export const browserOpen = (label: string, url: string, bounds: EmbedBounds): Promise<void> =>
+  invoke<void>("browser_open", { label, url, ...bounds });
+export const browserSetBounds = (label: string, bounds: EmbedBounds): Promise<void> =>
+  invoke<void>("browser_set_bounds", { label, ...bounds });
+export const browserSetVisible = (label: string, visible: boolean): Promise<void> =>
+  invoke<void>("browser_set_visible", { label, visible });
+export const browserNavigate = (label: string, url: string): Promise<void> =>
+  invoke<void>("browser_navigate", { label, url });
+export const browserBack = (label: string): Promise<void> => invoke<void>("browser_back", { label });
+export const browserForward = (label: string): Promise<void> =>
+  invoke<void>("browser_forward", { label });
+export const browserReload = (label: string): Promise<void> =>
+  invoke<void>("browser_reload", { label });
+export const browserCurrentUrl = (label: string): Promise<string> =>
+  invoke<string>("browser_current_url", { label });
+export const browserClose = (label: string): Promise<void> =>
+  invoke<void>("browser_close", { label });
+/** Base64 PNG of the page, used to keep it visible behind in-app overlays. */
+export const browserCapture = (label: string): Promise<string> =>
+  invoke<string>("browser_capture", { label });
+/** Clears the shared WebView2 cache and cookies. */
+export const browserClearData = (label: string): Promise<void> =>
+  invoke<void>("browser_clear_data", { label });
