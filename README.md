@@ -90,7 +90,7 @@ The Windows version is written in **Rust + Tauri**. Light, fast, and native-feel
 - Subtitles & alternate audio tracks
 - Explorer integration
 - In-app updates — download, install, and restart without leaving the app
-- ~1.5 MB installer
+- ~2 MB installer
 
 Full details and data locations are in [`windows/README.md`](windows/README.md).
 
