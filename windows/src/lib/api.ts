@@ -293,3 +293,49 @@ export const browserCapture = (label: string): Promise<string> =>
 /** Clears the shared WebView2 cache and cookies. */
 export const browserClearData = (label: string): Promise<void> =>
   invoke<void>("browser_clear_data", { label });
+
+// ---------------------------------------------------------------------------
+// Browser extensions (unpacked Chrome extensions in the shared WebView2 profile)
+// ---------------------------------------------------------------------------
+
+export interface BrowserExtensionInfo {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** Data URL of the extension's toolbar icon, when it has one. */
+  icon: string | null;
+  /** `chrome-extension://<id>/<options page>` when the manifest declares one. */
+  options: string | null;
+}
+
+export const extensionsList = (): Promise<BrowserExtensionInfo[]> =>
+  invoke<BrowserExtensionInfo[]>("browser_extensions_list");
+/** `path` is an unpacked extension folder or a .zip / .crx file. */
+export const extensionsAdd = (path: string): Promise<void> =>
+  invoke<void>("browser_extensions_add", { path });
+export const extensionsSetEnabled = (id: string, enabled: boolean): Promise<void> =>
+  invoke<void>("browser_extensions_set_enabled", { id, enabled });
+export const extensionsRemove = (id: string): Promise<void> =>
+  invoke<void>("browser_extensions_remove", { id });
+
+// ---------------------------------------------------------------------------
+// Popup windows (Chrome-style popup instead of a new tab on saved sites)
+// ---------------------------------------------------------------------------
+
+export interface PopupBounds {
+  width: number;
+  height: number;
+  left: number | null;
+  top: number | null;
+}
+
+/** Enables link interception inside one browser tab's webview. */
+export const browserPopupConfig = (
+  label: string,
+  enabled: boolean,
+  mode: "newtab" | "all",
+): Promise<void> => invoke<void>("browser_popup_config", { label, enabled, mode });
+/** Opens a URL in a popup window (http/https only). */
+export const popupOpen = (url: string): Promise<void> => invoke<void>("popup_open", { url });
+export const popupBoundsGet = (): Promise<PopupBounds> => invoke<PopupBounds>("popup_bounds_get");
+export const popupBoundsReset = (): Promise<PopupBounds> => invoke<PopupBounds>("popup_bounds_reset");

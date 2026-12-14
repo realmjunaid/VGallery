@@ -38,7 +38,8 @@ export type IconName =
   | "forward"
   | "more"
   | "lock"
-  | "star";
+  | "star"
+  | "puzzle";
 
 /**
  * Inner markup for a 24x24 icon. Static, author-controlled strings only.
@@ -114,6 +115,8 @@ const PATHS: Record<IconName, string> = {
   lock:
     '<rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"/>',
   star: '<path d="M12 3.7l2.5 5.4 5.9.7-4.4 4.1 1.2 5.8-5.2-2.9-5.2 2.9 1.2-5.8-4.4-4.1 5.9-.7Z"/>',
+  puzzle:
+    '<path d="M9.5 4.2a2.3 2.3 0 0 1 4.6 0v1.3h2.4a1.8 1.8 0 0 1 1.8 1.8v2.4h1.3a2.3 2.3 0 0 1 0 4.6h-1.3v2.4a1.8 1.8 0 0 1-1.8 1.8h-2.4v-1.3a2.3 2.3 0 0 0-4.6 0v1.3H7.1a1.8 1.8 0 0 1-1.8-1.8v-2.4H4a2.3 2.3 0 0 1 0-4.6h1.3V7.3a1.8 1.8 0 0 1 1.8-1.8h2.4Z"/>',
 };
 
 export function icon(name: IconName, size = 20, strokeWidth = 1.6): SVGSVGElement {

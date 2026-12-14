@@ -2956,6 +2956,187 @@ body:has(.bottom-dock) #toast-root {
   background: var(--border);
 }
 
+/* Extension toolbar icons (Chrome-style row before the ⋮ button) ---------- */
+
+.ext-icons {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ext-icon-wrap {
+  position: relative;
+}
+
+.ext-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.ext-icon-btn:hover,
+.ext-icon-btn.active {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.ext-icon-btn.disabled-ext {
+  opacity: 0.45;
+}
+
+.ext-icon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.extension-menu {
+  top: 38px;
+  right: 0;
+  min-width: 236px;
+  max-width: 320px;
+}
+
+.extension-menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px 4px;
+}
+
+.extension-menu-head strong {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.extension-menu-head span {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.extension-details .btn {
+  margin-top: 6px;
+}
+
+/* Popup windows (toolbar badge + settings sheet) ------------------------- */
+
+.popup-btn {
+  position: relative;
+}
+
+.popup-badge {
+  position: absolute;
+  right: 0;
+  bottom: 2px;
+  padding: 0 2px;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 10px;
+  letter-spacing: 0.02em;
+  color: #fff;
+  background: var(--accent);
+}
+
+.popup-current {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+  padding: 8px 4px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.popup-mode {
+  display: flex;
+  gap: 6px;
+  margin: 4px 0 8px;
+}
+
+.popup-mode-btn {
+  flex: 1 1 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.popup-mode-btn:hover {
+  color: var(--text);
+}
+
+.popup-mode-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.popup-size {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+}
+
+.popup-size-figures {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.popup-size .text-btn:first-of-type {
+  margin-left: auto;
+}
+
+.text-btn {
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12.5px;
+}
+
+.text-btn:hover {
+  text-decoration: underline;
+}
+
+.popup-site-row {
+  gap: 10px;
+}
+
+.popup-subdomains {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.popup-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.popup-add .search-input {
+  flex: 1 1 auto;
+}
+
 .ntp {
   flex: 1 1 auto;
   min-height: 0;
@@ -3817,6 +3998,47 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Extensions sheet -------------------------------------------------------- */
+
+.extensions-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
+.extension-row {
+  gap: 12px;
+  padding: 8px 4px;
+}
+
+.extension-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.extension-row .switch {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 22px;
+}
+
+.extension-row .switch::after {
+  width: 16px;
+  height: 16px;
+}
+
+.extension-row .switch.on::after {
+  transform: translateX(16px);
 }
 
 .field-label {

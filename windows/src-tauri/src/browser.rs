@@ -10,6 +10,17 @@ use tauri::{
 };
 use url::Url;
 
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_13, ICoreWebView2BrowserExtension, ICoreWebView2Profile7,
+};
+use windows::core::{HSTRING, PWSTR};
+use windows::core::BOOL;
+
 #[derive(Clone, serde::Serialize)]
 pub struct BrowserNavEvent {
     pub label: String,
@@ -28,7 +39,14 @@ fn main_window(app: &AppHandle) -> Result<Window, String> {
 }
 
 fn parse_url(raw: &str) -> Result<Url, String> {
-    raw.trim().parse::<Url>().map_err(|e| format!("Invalid URL: {e}"))
+    let trimmed = raw.trim();
+    // Extension pages (options, popups) live on chrome-extension:// and have no host.
+    if trimmed.to_ascii_lowercase().starts_with("chrome-extension://") {
+        return trimmed
+            .parse::<Url>()
+            .map_err(|e| format!("Invalid extension page: {e}"));
+    }
+    trimmed.parse::<Url>().map_err(|e| format!("Invalid URL: {e}"))
 }
 
 fn webview(app: &AppHandle, label: &str) -> Result<tauri::Webview, String> {
@@ -157,11 +175,23 @@ pub async fn browser_open(
     let environment = shared_environment(&app);
     let handle_download = app.clone();
     let handle_popup = app.clone();
+    let handle_extension = app.clone();
     let handle_nav = app.clone();
     let handle_title = app.clone();
     let label_nav = label.clone();
     let label_title = label.clone();
     let mut builder = WebviewBuilder::new(label.clone(), WebviewUrl::External(parsed))
+        .browser_extensions_enabled(true)
+        .initialization_script(POPUP_INJECT)
+        .on_navigation(move |url| {
+            if url.scheme() == POPUP_SCHEME {
+                if let Ok(target) = popup_target(url) {
+                    let _ = open_popup_window(&handle_extension, &target);
+                }
+                return false;
+            }
+            true
+        })
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, .. } => {
                 let _ = handle_download.emit("vgallery:browser-download", url.to_string());
@@ -352,4 +382,1144 @@ pub async fn browser_clear_data(app: AppHandle, label: String) -> Result<(), Str
             }
         })
         .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Browser extensions
+// ---------------------------------------------------------------------------
+//
+// WebView2 can host unpacked Chrome extensions (Manifest V3) when the shared
+// environment is created with `AreBrowserExtensionsEnabled`. Extension sources
+// are copied into the app data folder so they keep working even if the user
+// later deletes the folder they installed from.
+
+#[derive(Clone, serde::Serialize)]
+pub struct BrowserExtensionInfo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Data URL of the extension's toolbar icon, when it has one.
+    pub icon: Option<String>,
+    /// `chrome-extension://<id>/<options page>` when the manifest declares one.
+    pub options: Option<String>,
+}
+
+fn extensions_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("extensions");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn registry_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(extensions_root(app)?.join(".installed.json"))
+}
+
+fn load_registry(app: &AppHandle) -> HashMap<String, String> {
+    registry_file(app)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_registry(app: &AppHandle, registry: &HashMap<String, String>) {
+    if let Ok(path) = registry_file(app) {
+        if let Ok(text) = serde_json::to_string_pretty(registry) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+/// Turns an extension file into a data URL the web UI can show.
+fn file_data_url(path: &Path) -> Option<String> {
+    use base64::Engine;
+
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > 512 * 1024 {
+        return None;
+    }
+    let mime = match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("svg") => "image/svg+xml",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+/// Toolbar icon and options page declared by an extension's manifest.
+///
+/// Icons come from `icons` or `action.default_icon`; the manifest is inside the
+/// extension folder that `browser_extensions_add` copied into app data.
+fn manifest_details(folder: &str, id: &str) -> (Option<String>, Option<String>) {
+    let root = Path::new(folder);
+    let Ok(text) = std::fs::read_to_string(root.join("manifest.json")) else {
+        return (None, None);
+    };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (None, None);
+    };
+
+    let icon_from = |value: Option<&serde_json::Value>| -> Option<String> {
+        let value = value?;
+        if let Some(path) = value.as_str() {
+            return file_data_url(&root.join(path));
+        }
+        let object = value.as_object()?;
+        // Prefer 32px, then the closest larger, then the closest smaller size.
+        let mut entries: Vec<(u64, &str)> = object
+            .iter()
+            .filter_map(|(size, path)| {
+                Some((size.parse::<u64>().ok()?, path.as_str()?))
+            })
+            .collect();
+        entries.sort_by_key(|(size, _)| {
+            if *size >= 32 {
+                (0, size.abs_diff(32))
+            } else {
+                (1, 32 - size)
+            }
+        });
+        entries
+            .first()
+            .and_then(|(_, path)| file_data_url(&root.join(path)))
+    };
+    let icon = icon_from(manifest.get("icons")).or_else(|| {
+        icon_from(
+            manifest
+                .get("action")
+                .or_else(|| manifest.get("browser_action"))
+                .and_then(|action| action.get("default_icon")),
+        )
+    });
+
+    let options = manifest
+        .get("options_ui")
+        .and_then(|ui| ui.get("page"))
+        .or_else(|| manifest.get("options_page"))
+        .and_then(|page| page.as_str())
+        .map(|page| format!("chrome-extension://{id}/{}", page.trim_start_matches('/')));
+
+    (icon, options)
+}
+
+fn slugify(raw: &str) -> String {    let mut slug = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if slug.chars().last().map(|c| c != '-').unwrap_or(false) {
+            slug.push('-');
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    let out: String = trimmed.chars().take(48).collect();
+    if out.is_empty() {
+        "extension".to_string()
+    } else {
+        out
+    }
+}
+
+fn copy_dir(source: &Path, dest: &Path) -> Result<(), String> {
+    for entry in walkdir::WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
+        let relative = entry.path().strip_prefix(source).map_err(|e| e.to_string())?;
+        let target = dest.join(relative);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let Some(relative) = entry.enclosed_name() else {
+            continue;
+        };
+        let target = dest.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut file = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// A `.crx` is a small header followed by a plain zip archive.
+fn crx_payload(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.len() < 16 || &bytes[..4] != b"Cr24" {
+        return Err("That .crx file is not a Chrome extension.".to_string());
+    }
+    let read_u32 = |offset: usize| -> usize {
+        u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+            as usize
+    };
+    let start = match read_u32(4) {
+        // v3 layout: "Cr24" | version | header size | header | zip.
+        // Offsets 0..12 are already the prefix, so the zip starts at 12 + header size.
+        3 => 12 + read_u32(8),
+        // v2 layout: "Cr24" | version | key size | sig size | key | sig | zip.
+        2 => 16 + read_u32(8) + read_u32(12),
+        _ => return Err("That .crx version is not supported.".to_string()),
+    };
+    if start >= bytes.len() {
+        return Err("That .crx file is incomplete.".to_string());
+    }
+    Ok(bytes[start..].to_vec())
+}
+
+/// Copies/unpacks an extension into the app data folder and returns its path.
+fn prepare_extension(app: &AppHandle, source: &str) -> Result<PathBuf, String> {
+    let src = PathBuf::from(source);
+    if !src.exists() {
+        return Err("That file or folder no longer exists.".to_string());
+    }
+    let root = extensions_root(app)?;
+    let file_name = src
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("extension");
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(file_name);
+    let slug = slugify(stem);
+    let mut dest = root.join(&slug);
+    let mut suffix = 2;
+    while dest.exists() {
+        dest = root.join(format!("{slug}-{suffix}"));
+        suffix += 1;
+    }
+
+    let extension = src
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    if src.is_dir() {
+        copy_dir(&src, &dest)?;
+    } else if matches!(extension.as_deref(), Some("zip") | Some("crx")) {
+        let bytes = std::fs::read(&src).map_err(|e| e.to_string())?;
+        let payload = if extension.as_deref() == Some("crx") {
+            crx_payload(bytes)?
+        } else {
+            bytes
+        };
+        extract_zip(&payload, &dest)?;
+    } else {
+        return Err("Pick an unpacked extension folder or a .zip / .crx file.".to_string());
+    }
+
+    if !dest.join("manifest.json").exists() {
+        // Most archives wrap the extension in a single top-level folder.
+        let mut children: Vec<PathBuf> = std::fs::read_dir(&dest)
+            .map_err(|e| e.to_string())?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .collect();
+        if children.len() == 1 && children[0].join("manifest.json").exists() {
+            let inner = children.remove(0);
+            let parked = root.join(format!(
+                "{}-unpacked",
+                dest.file_name().and_then(|name| name.to_str()).unwrap_or(&slug)
+            ));
+            let _ = std::fs::remove_dir_all(&parked);
+            std::fs::rename(&inner, &parked).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&dest);
+            std::fs::rename(&parked, &dest).map_err(|e| e.to_string())?;
+        } else {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(
+                "That folder has no manifest.json, so it is not a Chrome extension.".to_string(),
+            );
+        }
+    }
+    Ok(dest)
+}
+
+/// Runs `action` with the WebView2 profile shared by every browser tab.
+fn profile_action<T, F>(app: &AppHandle, action: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&ICoreWebView2Profile7, std::sync::mpsc::Sender<Result<T, String>>) -> Result<(), String>
+        + Send
+        + 'static,
+{
+    let main = app
+        .get_webview("main")
+        .ok_or_else(|| "The main window is not available.".to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<T, String>>();
+    let fallback = tx.clone();
+    main.with_webview(move |platform| {
+        let result = (|| -> Result<(), String> {
+            use windows::core::Interface;
+
+            let core = unsafe { platform.controller().CoreWebView2() }.map_err(|e| e.to_string())?;
+            let newer: ICoreWebView2_13 = core.cast().map_err(|e| e.to_string())?;
+            let profile: ICoreWebView2Profile7 = unsafe { newer.Profile() }
+                .map_err(|e| e.to_string())?
+                .cast()
+                .map_err(|e| e.to_string())?;
+            action(&profile, tx)
+        })();
+        if let Err(error) = result {
+            let _ = fallback.send(Err(error));
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(30))
+        .map_err(|_| "WebView2 did not answer the extension request.".to_string())?
+}
+
+fn extension_id(extension: &ICoreWebView2BrowserExtension) -> Option<String> {
+    let mut raw = PWSTR::null();
+    unsafe { extension.Id(&mut raw) }.ok()?;
+    Some(webview2_com::take_pwstr(raw))
+}
+
+fn extension_name(extension: &ICoreWebView2BrowserExtension) -> String {
+    let mut raw = PWSTR::null();
+    match unsafe { extension.Name(&mut raw) } {
+        Ok(()) => webview2_com::take_pwstr(raw),
+        Err(_) => "Extension".to_string(),
+    }
+}
+
+fn read_extensions(
+    list: Option<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2BrowserExtensionList>,
+    folders: &HashMap<String, String>,
+) -> Result<Vec<BrowserExtensionInfo>, String> {
+    let Some(list) = list else {
+        return Ok(Vec::new());
+    };
+    let mut count = 0u32;
+    unsafe { list.Count(&mut count) }.map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    for index in 0..count {
+        let extension = unsafe { list.GetValueAtIndex(index) }.map_err(|e| e.to_string())?;
+        let mut enabled = BOOL::default();
+        unsafe { extension.IsEnabled(&mut enabled) }.map_err(|e| e.to_string())?;
+        let id = extension_id(&extension).unwrap_or_default();
+        let (icon, options) = match folders.get(&id) {
+            Some(folder) => manifest_details(folder, &id),
+            None => (None, None),
+        };
+        items.push(BrowserExtensionInfo {
+            id,
+            name: extension_name(&extension),
+            enabled: enabled.as_bool(),
+            icon,
+            options,
+        });
+    }
+    Ok(items)
+}
+
+/// Finds an installed extension and hands it to `action` once.
+fn with_extension<F>(app: &AppHandle, id: &str, action: F) -> Result<(), String>
+where
+    F: FnOnce(
+            ICoreWebView2BrowserExtension,
+            std::sync::mpsc::Sender<Result<(), String>>,
+        ) -> Result<(), String>
+        + Send
+        + 'static,
+{
+    let wanted = id.to_string();
+    profile_action(app, move |profile, tx| {
+        let done = tx.clone();
+        let handler = webview2_com::ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+            move |status, list| {
+                let result = (|| -> Result<(), String> {
+                    status.map_err(|error| error.message())?;
+                    let mut found = None;
+                    if let Some(list) = list {
+                        let mut count = 0u32;
+                        unsafe { list.Count(&mut count) }.map_err(|e| e.to_string())?;
+                        for index in 0..count {
+                            let extension =
+                                unsafe { list.GetValueAtIndex(index) }.map_err(|e| e.to_string())?;
+                            if extension_id(&extension).as_deref() == Some(wanted.as_str()) {
+                                found = Some(extension);
+                                break;
+                            }
+                        }
+                    }
+                    let extension =
+                        found.ok_or_else(|| "That extension is no longer installed.".to_string())?;
+                    action(extension, done.clone())
+                })();
+                if let Err(error) = result {
+                    let _ = done.send(Err(error));
+                }
+                Ok(())
+            },
+        ));
+        unsafe { profile.GetBrowserExtensions(&handler) }.map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn browser_extensions_list(app: AppHandle) -> Result<Vec<BrowserExtensionInfo>, String> {
+    let folders = load_registry(&app);
+    profile_action(&app, move |profile, tx| {
+        let done = tx.clone();
+        let folders = folders.clone();
+        let handler = webview2_com::ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+            move |status, list| {
+                let result = (|| -> Result<Vec<BrowserExtensionInfo>, String> {
+                    status.map_err(|error| error.message())?;
+                    read_extensions(list.as_ref(), &folders)
+                })();
+                let _ = done.send(result);
+                Ok(())
+            },
+        ));
+        unsafe { profile.GetBrowserExtensions(&handler) }.map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn browser_extensions_add(app: AppHandle, path: String) -> Result<(), String> {
+    let folder = prepare_extension(&app, &path)?;
+    let registry_app = app.clone();
+    let registry_folder = folder.to_string_lossy().to_string();
+    let cleanup = folder.clone();
+    let result = profile_action(&app, move |profile, tx| {
+        let done = tx.clone();
+        let registry_app = registry_app.clone();
+        let registry_folder = registry_folder.clone();
+        let handler = webview2_com::ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+            move |status, extension| {
+                let result = status.map_err(|error| error.message());
+                if result.is_ok() {
+                    if let Some(id) = extension.as_ref().and_then(extension_id) {
+                        let mut registry = load_registry(&registry_app);
+                        registry.insert(id, registry_folder.clone());
+                        save_registry(&registry_app, &registry);
+                    }
+                }
+                let _ = done.send(result);
+                Ok(())
+            },
+        ));
+        let folder = HSTRING::from(folder.as_path());
+        unsafe { profile.AddBrowserExtension(&folder, &handler) }.map_err(|e| e.to_string())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&cleanup);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crx_v3_header_is_skipped() {
+        let mut bytes = b"Cr24".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(b"hdr");
+        bytes.extend_from_slice(b"PK\x03\x04payload");
+        assert_eq!(crx_payload(bytes).unwrap(), b"PK\x03\x04payload");
+    }
+
+    #[test]
+    fn crx_v2_header_is_skipped() {
+        let mut bytes = b"Cr24".to_vec();
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(b"key");
+        bytes.extend_from_slice(b"sig");
+        bytes.extend_from_slice(b"zipdata");
+        assert_eq!(crx_payload(bytes).unwrap(), b"zipdata");
+    }
+
+    #[test]
+    fn crx_rejects_plain_zip() {
+        assert!(crx_payload(b"PK\x03\x04not-a-crx".to_vec()).is_err());
+    }
+
+    #[test]
+    fn zip_extracts_extension_files() {
+        use std::io::Write;
+
+        let archive_path = std::env::temp_dir().join(format!(
+            "vgallery-ext-test-{}.zip",
+            std::process::id()
+        ));
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("manifest.json", options).unwrap();
+            writer.write_all(b"{\"manifest_version\":3}").unwrap();
+            writer.start_file("js/content.js", options).unwrap();
+            writer.write_all(b"document.title = 'x';").unwrap();
+            writer.finish().unwrap();
+        }
+        let bytes = std::fs::read(&archive_path).unwrap();
+        let _ = std::fs::remove_file(&archive_path);
+        let dest = std::env::temp_dir().join(format!(
+            "vgallery-ext-test-out-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dest);
+        extract_zip(&bytes, &dest).unwrap();
+        assert!(dest.join("manifest.json").exists());
+        assert!(dest.join("js").join("content.js").exists());
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+}
+
+#[tauri::command]
+pub async fn browser_extensions_set_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    with_extension(&app, &id, move |extension, tx| {
+        let done = tx.clone();
+        let handler = webview2_com::BrowserExtensionEnableCompletedHandler::create(Box::new(
+            move |status| {
+                let _ = done.send(status.map_err(|error| error.message()));
+                Ok(())
+            },
+        ));
+        unsafe { extension.Enable(enabled, &handler) }.map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn browser_extensions_remove(app: AppHandle, id: String) -> Result<(), String> {
+    let folder = load_registry(&app).get(&id).cloned();
+    let result = with_extension(&app, &id, move |extension, tx| {
+        let done = tx.clone();
+        let handler = webview2_com::BrowserExtensionRemoveCompletedHandler::create(Box::new(
+            move |status| {
+                let _ = done.send(status.map_err(|error| error.message()));
+                Ok(())
+            },
+        ));
+        unsafe { extension.Remove(&handler) }.map_err(|e| e.to_string())
+    });
+    if result.is_ok() {
+        let mut registry = load_registry(&app);
+        if registry.remove(&id).is_some() {
+            save_registry(&app, &registry);
+        }
+        if let (Some(folder), Ok(root)) = (folder, extensions_root(&app)) {
+            let path = PathBuf::from(folder);
+            if path.starts_with(&root) {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Native popup windows
+// ---------------------------------------------------------------------------
+//
+// Chrome-style popup windows: on saved sites, a link that would open a new
+// context (or every link, depending on the mode) opens in a small resizable
+// window instead of a tab. The page script asks the host by navigating to
+// `vgallery-popup:<base64url>`; `on_navigation` cancels that navigation and
+// opens the real window.
+
+const POPUP_SCHEME: &str = "vgallery-popup";
+
+/// Runs inside popup windows: minimal scrollbars plus a slim, hover-only
+/// strip for dragging (the window is borderless) and closing it.
+const POPUP_CHROME_INJECT: &str = r#"
+(() => {
+  if (window.__vgPopupChrome) return;
+  window.__vgPopupChrome = true;
+
+  function invoke(command) {
+    try {
+      const internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === "function") {
+        const sent = internals.invoke(command, {});
+        if (sent && typeof sent.catch === "function") sent.catch(() => {});
+      }
+    } catch {
+      // No IPC; the window can still be moved with the keyboard.
+    }
+  }
+
+  function install() {
+    const root = document.documentElement;
+    if (!root || document.getElementById("vg-popup-chrome")) return;
+
+    const style = document.createElement("style");
+    style.id = "vg-popup-chrome-style";
+    style.textContent = `
+      ::-webkit-scrollbar { width: 4px; height: 4px; background: transparent; }
+      ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+      ::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.32); }
+      ::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 128, 0.6); }
+      #vg-popup-chrome {
+        position: fixed; top: 0; left: 0; right: 0; height: 18px;
+        z-index: 2147483647; pointer-events: none;
+        opacity: 0.3; transition: opacity 0.15s ease;
+      }
+      #vg-popup-chrome:hover { opacity: 1; }
+      #vg-popup-drag {
+        position: absolute; top: 4px; left: 8px;
+        width: 44px; height: 10px; cursor: move; pointer-events: auto;
+        background: rgba(20, 20, 20, 0.55);
+      }
+      #vg-popup-drag::after {
+        content: "";
+        position: absolute; inset: 4px 6px;
+        background: repeating-linear-gradient(90deg, rgba(255,255,255,0.55) 0 2px, transparent 2px 6px);
+      }
+      #vg-popup-close {
+        position: absolute; top: 2px; right: 6px;
+        display: grid; place-items: center;
+        width: 16px; height: 16px; padding: 0;
+        border: 0; border-radius: 0; cursor: pointer;
+        pointer-events: auto;
+        background: rgba(20, 20, 20, 0.55); color: rgba(255, 255, 255, 0.8);
+        font: 10px/1 system-ui, sans-serif;
+      }
+      #vg-popup-close:hover { background: rgba(190, 40, 40, 0.9); color: #fff; }
+      @media print { #vg-popup-chrome { display: none; } }
+    `;
+    (document.head || root).append(style);
+
+    const bar = document.createElement("div");
+    bar.id = "vg-popup-chrome";
+    bar.setAttribute("aria-hidden", "true");
+    const drag = document.createElement("div");
+    drag.id = "vg-popup-drag";
+    drag.title = "Drag to move";
+    drag.addEventListener("mousedown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      invoke("popup_drag_start");
+    });
+    const close = document.createElement("button");
+    close.id = "vg-popup-close";
+    close.type = "button";
+    close.title = "Close";
+    close.textContent = "\u00d7";
+    close.addEventListener("click", () => invoke("popup_close"));
+    bar.append(drag, close);
+    root.append(bar);
+  }
+
+  if (document.documentElement) install();
+  else document.addEventListener("DOMContentLoaded", install, { once: true });
+})();
+"#;
+
+/// Runs in every browser tab before the page scripts (all frames).
+const POPUP_INJECT: &str = r#"
+(() => {
+  if (window.__vgPopupHooked) return;
+  window.__vgPopupHooked = true;
+
+  const nativeOpen = window.open.bind(window);
+  let suppressUrl = "";
+  let suppressUntil = 0;
+
+  function config() {
+    try {
+      const root = document.documentElement;
+      const raw = root && root.getAttribute("data-vg-popup");
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function encode(text) {
+    const bytes = new TextEncoder().encode(text);
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function openPopup(href) {
+    try {
+      location.href = "vgallery-popup:" + encode(href);
+    } catch {
+      // The host scheme is unavailable; do nothing.
+    }
+  }
+
+  function recentlyHandled(url) {
+    return url === suppressUrl && Date.now() < suppressUntil;
+  }
+
+  function markHandled(url) {
+    suppressUrl = url;
+    suppressUntil = Date.now() + 700;
+  }
+
+  function hasHref(node) {
+    if (node.hasAttribute && node.hasAttribute("href")) return true;
+    return typeof node.href === "string" && node.href !== "";
+  }
+
+  function anchorFrom(event) {
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    for (const node of path) {
+      if (node && node.nodeType === 1 && node.localName === "a" && hasHref(node)) return node;
+    }
+    const target = event.target;
+    if (target && target.nodeType === 1 && typeof target.closest === "function") {
+      return target.closest("a[href]");
+    }
+    return null;
+  }
+
+  function linkHref(anchor) {
+    try {
+      if (typeof anchor.href === "string" && anchor.href) return new URL(anchor.href, location.href).href;
+      if (anchor.href && typeof anchor.href.baseVal === "string") {
+        return new URL(anchor.href.baseVal, location.href).href;
+      }
+      const attr = anchor.getAttribute && anchor.getAttribute("href");
+      if (!attr || attr.startsWith("javascript:")) return "";
+      return new URL(attr, location.href).href;
+    } catch {
+      return "";
+    }
+  }
+
+  function opensNewContext(anchor, event) {
+    if (event.button === 1 || event.metaKey || event.ctrlKey || event.shiftKey) return true;
+    const target = String(
+      (typeof anchor.target === "string" && anchor.target) ||
+        (anchor.getAttribute && anchor.getAttribute("target")) ||
+        ""
+    ).toLowerCase();
+    return target !== "" && target !== "_self" && target !== "_parent" && target !== "_top";
+  }
+
+  function isHashOnly(url) {
+    try {
+      const here = new URL(location.href);
+      return (
+        url.origin === here.origin &&
+        url.pathname === here.pathname &&
+        url.search === here.search &&
+        url.hash !== here.hash
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function wantsPopup(anchor, event) {
+    const cfg = config();
+    if (!cfg || !cfg.enabled || event.altKey || event.defaultPrevented) return false;
+    if (anchor.hasAttribute && anchor.hasAttribute("download")) return false;
+    if (anchor.closest && anchor.closest("[contenteditable='true']")) return false;
+    const href = linkHref(anchor);
+    if (!href) return false;
+    let url;
+    try {
+      url = new URL(href);
+    } catch {
+      return false;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (isHashOnly(url)) return false;
+    if (cfg.mode === "all") return true;
+    return opensNewContext(anchor, event);
+  }
+
+  function onActivate(event) {
+    if (event.type === "click" && event.button !== 0) return;
+    if (event.type === "auxclick" && event.button !== 1) return;
+    const anchor = anchorFrom(event);
+    if (!anchor || !wantsPopup(anchor, event)) return;
+    const href = linkHref(anchor);
+    if (!href || recentlyHandled(href)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    markHandled(href);
+    openPopup(href);
+  }
+
+  function onMouseDown(event) {
+    if (event.button !== 1) return;
+    const anchor = anchorFrom(event);
+    if (!anchor || !wantsPopup(anchor, event)) return;
+    event.preventDefault();
+  }
+
+  function mode() {
+    const cfg = config();
+    return cfg && cfg.mode === "all" ? "all" : "newtab";
+  }
+
+  document.addEventListener("mousedown", onMouseDown, true);
+  document.addEventListener("mouseup", onMouseDown, true);
+  document.addEventListener("click", (event) => { if (mode() === "all") onActivate(event); }, true);
+  document.addEventListener("auxclick", (event) => { if (mode() === "all") onActivate(event); }, true);
+  document.addEventListener("click", (event) => { if (mode() !== "all") onActivate(event); }, false);
+  document.addEventListener("auxclick", (event) => { if (mode() !== "all") onActivate(event); }, false);
+
+  window.open = function (url, target, features) {
+    let href = "";
+    try {
+      const parsed = url == null || url === "" ? null : new URL(String(url), location.href);
+      if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:")) href = parsed.href;
+    } catch {
+      href = "";
+    }
+    const cfg = config();
+    const name = String(target || "").toLowerCase();
+    const staysHere = name === "_self" || name === "_parent" || name === "_top";
+    if (!href || !cfg || !cfg.enabled || staysHere || recentlyHandled(href)) {
+      return nativeOpen(url, target, features);
+    }
+    markHandled(href);
+    openPopup(href);
+    return {
+      closed: false,
+      opener: window,
+      name,
+      focus() {},
+      blur() {},
+      close() { this.closed = true; },
+      postMessage() {},
+      location: {
+        href,
+        assign() {},
+        replace() {},
+        toString() { return href; },
+      },
+    };
+  };
+})();
+"#;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PopupBounds {
+    pub width: f64,
+    pub height: f64,
+    pub left: Option<f64>,
+    pub top: Option<f64>,
+}
+
+impl Default for PopupBounds {
+    fn default() -> Self {
+        Self { width: 980.0, height: 720.0, left: None, top: None }
+    }
+}
+
+fn normalize_popup_size(width: f64, height: f64) -> (f64, f64) {
+    let w = if width.is_finite() { width.round() } else { 980.0 };
+    let h = if height.is_finite() { height.round() } else { 720.0 };
+    (w.clamp(240.0, 2400.0), h.clamp(180.0, 1600.0))
+}
+
+#[derive(Default)]
+struct PopupStateInner {
+    /// Popup window label -> the URL it shows.
+    windows: HashMap<String, String>,
+    /// Last known bounds, mirrored to disk.
+    bounds: Option<PopupBounds>,
+    last_save: Option<std::time::Instant>,
+    seq: u64,
+}
+
+/// Popup windows and their remembered bounds.
+#[derive(Default)]
+pub struct PopupState {
+    inner: std::sync::Mutex<PopupStateInner>,
+}
+
+fn popup_bounds_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(crate::data_dir(app)?.join("popup_bounds.json"))
+}
+
+fn load_popup_bounds(app: &AppHandle) -> PopupBounds {
+    if let Some(state) = app.try_state::<PopupState>() {
+        if let Ok(inner) = state.inner.lock() {
+            if let Some(bounds) = &inner.bounds {
+                return bounds.clone();
+            }
+        }
+    }
+    popup_bounds_path(app)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_popup_bounds(app: &AppHandle, bounds: &PopupBounds) -> Result<(), String> {
+    let path = popup_bounds_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(bounds).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| e.to_string())
+}
+
+/// Remembers the window's client size and outer position (logical pixels).
+fn remember_popup_bounds(window: &tauri::WebviewWindow) {
+    let Ok(scale) = window.scale_factor() else {
+        return;
+    };
+    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+        return;
+    };
+    let (width, height) = normalize_popup_size(size.width as f64 / scale, size.height as f64 / scale);
+    let bounds = PopupBounds {
+        width,
+        height,
+        left: Some((pos.x as f64 / scale).round()),
+        top: Some((pos.y as f64 / scale).round()),
+    };
+    let app = window.app_handle().clone();
+    let Some(state) = app.try_state::<PopupState>() else {
+        return;
+    };
+    let Ok(mut inner) = state.inner.lock() else {
+        return;
+    };
+    inner.bounds = Some(bounds.clone());
+    let now = std::time::Instant::now();
+    let due = inner
+        .last_save
+        .map(|last| now.duration_since(last).as_millis() >= 400)
+        .unwrap_or(true);
+    if due {
+        inner.last_save = Some(now);
+        drop(inner);
+        let _ = save_popup_bounds(&app, &bounds);
+    }
+}
+
+fn popup_target(url: &Url) -> Result<String, String> {
+    use base64::Engine;
+
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(url.path())
+        .map_err(|e| format!("Bad popup request: {e}"))?;
+    String::from_utf8(bytes).map_err(|e| format!("Bad popup URL: {e}"))
+}
+
+/// Opens `raw` in a popup window, or focuses the popup already showing it.
+fn open_popup_window(app: &AppHandle, raw: &str) -> Result<(), String> {
+    let parsed = raw
+        .trim()
+        .parse::<Url>()
+        .map_err(|e| format!("Invalid popup URL: {e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Only http and https links open in popup windows.".to_string());
+    }
+    let href = parsed.to_string();
+
+    let state = app.state::<PopupState>();
+    let bounds = load_popup_bounds(app);
+    let (width, height) = normalize_popup_size(bounds.width, bounds.height);
+    let label = {
+        let mut inner = state.inner.lock().map_err(|e| e.to_string())?;
+        inner.seq += 1;
+        format!("vg-popup-{}", inner.seq)
+    };
+    let title = parsed.host_str().unwrap_or("Popup").to_string();
+
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        label.clone(),
+        WebviewUrl::External(parsed.clone()),
+    )
+    .title(&title)
+    .inner_size(width, height)
+    .min_inner_size(240.0, 180.0)
+    .decorations(false)
+    .shadow(true)
+    .initialization_script(POPUP_CHROME_INJECT)
+    // Must match the main window: same WebView2 data folder, same options.
+    .browser_extensions_enabled(true);
+
+    if let (Some(left), Some(top)) = (bounds.left, bounds.top) {
+        builder = builder.position(left, top);
+    } else if let Some(main) = app.get_window("main") {
+        if let (Ok(pos), Ok(size), Ok(scale)) =
+            (main.outer_position(), main.outer_size(), main.scale_factor())
+        {
+            let main_width = size.width as f64 / scale;
+            let main_height = size.height as f64 / scale;
+            let left = pos.x as f64 / scale + (main_width - width) / 2.0;
+            let top = pos.y as f64 / scale + ((main_height - height) / 2.0).max(24.0);
+            builder = builder.position(left.max(0.0), top.max(0.0));
+        }
+    }
+
+    let handle_download = app.clone();
+    builder = builder
+        .on_download(move |_webview, event| match event {
+            DownloadEvent::Requested { url, .. } => {
+                let _ = handle_download.emit("vgallery:browser-download", url.to_string());
+                // Hand off to the in-app Downloads manager instead of WebView2's saver.
+                false
+            }
+            _ => true,
+        })
+        .on_navigation(|url| !crate::adblock::is_blocked(url.as_str()))
+        .on_document_title_changed(|window, title| {
+            if !title.trim().is_empty() {
+                let _ = window.set_title(&title);
+            }
+        });
+
+    let popup = builder
+        .build()
+        .map_err(|e| format!("Could not open the popup window: {e}"))?;
+    crate::adblock::install(popup.as_ref());
+    {
+        let mut inner = state.inner.lock().map_err(|e| e.to_string())?;
+        inner.windows.insert(label.clone(), href);
+    }
+
+    let handle = popup.clone();
+    popup.on_window_event(move |event| match event {
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+            remember_popup_bounds(&handle);
+        }
+        tauri::WindowEvent::Destroyed => {
+            remember_popup_bounds(&handle);
+            let app = handle.app_handle().clone();
+            if let Some(state) = app.try_state::<PopupState>() {
+                if let Ok(mut inner) = state.inner.lock() {
+                    inner.windows.remove(handle.label());
+                    if let Some(bounds) = inner.bounds.clone() {
+                        drop(inner);
+                        let _ = save_popup_bounds(&app, &bounds);
+                    }
+                }
+            }
+        }
+        _ => {}
+    });
+
+    let _ = popup.set_focus();
+    Ok(())
+}
+
+/// Enables or disables link interception for one browser tab.
+#[tauri::command]
+pub async fn browser_popup_config(
+    app: AppHandle,
+    label: String,
+    enabled: bool,
+    mode: String,
+) -> Result<(), String> {
+    let webview = webview(&app, &label)?;
+    let mode = if mode == "all" { "all" } else { "newtab" };
+    let script = format!(
+        "try {{ document.documentElement.setAttribute('data-vg-popup', JSON.stringify({{ enabled: {enabled}, mode: '{mode}' }})); }} catch (error) {{}}"
+    );
+    webview.eval(script).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn popup_open(app: AppHandle, url: String) -> Result<(), String> {
+    open_popup_window(&app, &url)
+}
+
+/// Only popup windows may drive their own chrome (the commands are reachable
+/// from any webview, so the label check matters).
+fn popup_window(window: &tauri::Window) -> Result<(), String> {
+    if window.label().starts_with("vg-popup-") {
+        Ok(())
+    } else {
+        Err("Not a popup window.".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn popup_drag_start(window: tauri::Window) -> Result<(), String> {
+    popup_window(&window)?;
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn popup_close(window: tauri::Window) -> Result<(), String> {
+    popup_window(&window)?;
+    window.close().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn popup_bounds_get(app: AppHandle) -> Result<PopupBounds, String> {
+    Ok(load_popup_bounds(&app))
+}
+
+#[tauri::command]
+pub async fn popup_bounds_reset(app: AppHandle) -> Result<PopupBounds, String> {
+    let bounds = PopupBounds::default();
+    save_popup_bounds(&app, &bounds)?;
+    let state = app.state::<PopupState>();
+    if let Ok(mut inner) = state.inner.lock() {
+        inner.bounds = Some(bounds.clone());
+        inner.last_save = None;
+    }
+    Ok(bounds)
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    #[test]
+    fn popup_target_decodes_injected_payload() {
+        use base64::Engine;
+
+        let href = "https://example.com/a?b=1&c=2";
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(href);
+        let url = Url::parse(&format!("vgallery-popup:{payload}")).unwrap();
+        assert_eq!(popup_target(&url).unwrap(), href);
+    }
+
+    #[test]
+    fn popup_size_is_clamped() {
+        assert_eq!(normalize_popup_size(10.0, 5000.0), (240.0, 1600.0));
+        assert_eq!(normalize_popup_size(f64::NAN, 720.0), (980.0, 720.0));
+        assert_eq!(normalize_popup_size(1000.4, 700.6), (1000.0, 701.0));
+    }
 }

@@ -4,7 +4,7 @@
 [VGallery](../README.md), written in **Rust + Tauri** instead of Kotlin. Same idea, same
 black-and-violet look, much smaller footprint than a JVM app.
 
-> Status: **1.1.0.** Gallery, Browser hub, Downloads manager, tag folders, backup,
+> Status: **1.2.0.** Gallery, Browser hub, Downloads manager, tag folders, backup,
 > Trash and Settings. Native OS integration stays intentionally small.
 
 ## Why Rust + Tauri?
@@ -40,7 +40,12 @@ plain `std::fs`, and the UI is vanilla TypeScript — no React, no UI framework 
 - **Browser hub** — Chrome-style tab strip, omnibox and menu, NTP, bookmarks, history.
   Pages open embedded inside the app (WebView2), with a built-in ad/tracker blocker
   (`src-tauri/src/blocklist.txt`) and popup guard; “Download page” queues into the
-  Downloads tab.
+  Downloads tab. Browser menu › Extensions runs unpacked Chrome extensions (Manifest V3)
+  from a folder or a `.zip` / `.crx` file, with enable/disable and remove.
+- **Popup windows** (toolbar button with an ON badge) — on saved sites, links open in a
+  small resizable popup window instead of a tab, Chrome-style. Per-site rules with
+  subdomains, “new-tab links only” or “every link” mode, and the popup remembers its size
+  and position. Hold Alt while clicking to bypass.
 - **Downloads manager** — Android-parity queue: ALL / DOWNLOADING / FINISHED / ERROR,
   add link / clipboard / `.txt` import, gallery-album grab, MEGA file decrypt, multi-segment
   HTTP, pause/resume/retry/cancel, rename, schedule, SHA-256 verify, mark extracted,
@@ -188,6 +193,8 @@ windows/
 ## Where your data lives
 
 - Settings / tags / browser data: `localStorage` inside the app's WebView profile.
+- Browser extensions: `%LOCALAPPDATA%\me.mjunaid.vgallery\extensions` (managed from
+  Browser menu › Extensions)
 - Thumbnail cache: `%LOCALAPPDATA%\me.mjunaid.vgallery\cache\thumbs`
 - Trash: `%LOCALAPPDATA%\me.mjunaid.vgallery\data\trash` (plus `trash.json`)
 - Download queue: `%LOCALAPPDATA%\me.mjunaid.vgallery\data\downloads_queue.json`
@@ -198,7 +205,7 @@ windows/
 Nothing is copied out of your library folders except thumbnails and files you delete (which are
 moved, not copied, into the Trash folder). Downloads you start are written under Downloads\VGallery.
 
-## Not in 1.1.0 yet
+## Not in 1.2.0 yet
 
 - Browser media grabber (Android-only for now) and scriptable filter lists (the built-in
   blocklist is edited by hand).

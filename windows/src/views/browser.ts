@@ -1,4 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   browserBack,
   browserCapture,
@@ -11,8 +12,18 @@ import {
   browserSetBounds,
   browserSetVisible,
   downloadsAdd,
+  extensionsAdd,
+  extensionsList,
+  extensionsRemove,
+  extensionsSetEnabled,
   inTauri,
   openUrl,
+  popupBoundsGet,
+  popupBoundsReset,
+  popupOpen,
+  browserPopupConfig,
+  type BrowserExtensionInfo,
+  type PopupBounds,
 } from "../lib/api";
 import {
   addBookmark,
@@ -30,6 +41,17 @@ import {
   resolveOmnibox,
   type BrowserLink,
 } from "../lib/browser-store";
+import {
+  findPopupRule,
+  loadPopupSites,
+  loadPopupSettings,
+  parseSiteInput,
+  popupConfigFor,
+  popupHostOf,
+  savePopupSettings,
+  savePopupSites,
+  stripWww,
+} from "../lib/popup-store";
 import { askDialog, h, hasOverlay, openSheet, promptDialog, toast } from "../lib/dom";
 import { icon } from "../lib/icons";
 
@@ -47,6 +69,10 @@ const tabs = new Map<string, BrowserTab>();
 let activeId: string | null = null;
 let showSwitcher = false;
 let menuOpen = false;
+/** Installed extensions shown as toolbar icons; shared across browser mounts. */
+let extensionItems: BrowserExtensionInfo[] = [];
+/** Extension id whose Chrome-style menu is open, if any. */
+let extensionMenuId: string | null = null;
 let paintHook: (() => void) | null = null;
 
 // Embedded webview state: one native WebView2 per tab, so switching tabs
@@ -243,6 +269,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       tab.url = url;
       if (!tab.title || tab.title === "New tab") tab.title = hostOf(url);
       updateChipTitle(tab);
+      syncPopup(tab);
       if (id === visibleTabId && omniboxLive && document.activeElement !== omniboxLive) {
         omniboxLive.value = url;
       }
@@ -263,6 +290,12 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     listen<string>("vgallery:browser-popup", (event) => {
       const url = String(event.payload || "").trim();
       if (!url) return;
+      const active = visibleTabId ? tabs.get(visibleTabId) : undefined;
+      const cfg = popupConfigFor(active?.url ?? "");
+      if (cfg.enabled) {
+        void popupOpen(url).catch((error) => toast(String(error), "error"));
+        return;
+      }
       const id = uid();
       tabs.set(id, { id, url, title: hostOf(url) });
       activeId = id;
@@ -284,25 +317,35 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   // Close the ⋮ menu like Chrome: outside click, Escape, or a click into the
   // embedded page (which is a separate native webview and blurs this window).
   const onDocPointer = (event: PointerEvent) => {
-    if (!menuOpen) return;
+    if (!menuOpen && !extensionMenuId) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest(".browser-menu") || target?.closest(".browser-menu-btn")) return;
+    if (
+      target?.closest(".browser-menu") ||
+      target?.closest(".browser-menu-btn") ||
+      target?.closest(".ext-icon-btn") ||
+      target?.closest(".extension-menu")
+    ) {
+      return;
+    }
     menuOpen = false;
+    extensionMenuId = null;
     paint();
   };
   document.addEventListener("pointerdown", onDocPointer);
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || !menuOpen) return;
+    if (event.key !== "Escape" || (!menuOpen && !extensionMenuId)) return;
     event.preventDefault();
     menuOpen = false;
+    extensionMenuId = null;
     paint();
   };
   document.addEventListener("keydown", onKeyDown);
 
   const onWindowBlur = () => {
-    if (!menuOpen) return;
+    if (!menuOpen && !extensionMenuId) return;
     menuOpen = false;
+    extensionMenuId = null;
     paint();
   };
   window.addEventListener("blur", onWindowBlur);
@@ -446,6 +489,8 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       navBtn("forward", "Forward", () => void goForward()),
       navBtn("refresh", "Reload", () => void reload()),
       omniboxWrap,
+      renderExtensionIcons(),
+      popupButton(),
       h(
         "button",
         {
@@ -881,6 +926,8 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       menuItem("bookmark", "Bookmarks", () => showBookmarks()),
       menuItem("clock", "History", () => showHistory()),
       menuItem("download", "Downloads", () => ctx.onOpenDownloads?.()),
+      menuItem("puzzle", "Extensions", () => showExtensions()),
+      menuItem("expand", "Popup windows", () => showPopupSheet()),
       sep(),
       menuItem(
         "trash",
@@ -953,8 +1000,544 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     );
   }
 
-  function linkRow(link: BrowserLink, onRemove?: () => void, onOpen?: () => void): HTMLElement {
+  // --- extension toolbar icons --------------------------------------------
+
+  function refreshExtensions(): void {
+    extensionsList()
+      .then((items) => {
+        extensionItems = items;
+        if (extensionMenuId && !items.some((item) => item.id === extensionMenuId)) {
+          extensionMenuId = null;
+        }
+        paintHook?.();
+      })
+      .catch(() => undefined);
+  }
+
+  /** Chrome-style row of puzzle icons between the omnibox and the ⋮ button. */
+  function renderExtensionIcons(): HTMLElement | null {
+    if (extensionItems.length === 0) return null;
     return h(
+      "div",
+      { class: "ext-icons", role: "toolbar", "aria-label": "Extensions" },
+      ...extensionItems.map((item) => {
+        const button = h(
+          "button",
+          {
+            class: `ext-icon-btn ${extensionMenuId === item.id ? "active" : ""} ${
+              item.enabled ? "" : "disabled-ext"
+            }`.trim(),
+            type: "button",
+            title: item.name,
+            "aria-label": item.name,
+            onclick: (event: Event) => {
+              event.stopPropagation();
+              extensionMenuId = extensionMenuId === item.id ? null : item.id;
+              menuOpen = false;
+              paint();
+            },
+          },
+          item.icon
+            ? h("img", { class: "ext-icon", src: item.icon, alt: "" })
+            : icon("puzzle", 18),
+        );
+        const menu = extensionMenuId === item.id ? renderExtensionMenu(item) : null;
+        return h("div", { class: "ext-icon-wrap" }, button, menu);
+      }),
+    );
+  }
+
+  function extMenuRow(label: string, action: () => void, disabled = false): HTMLElement {
+    return h(
+      "button",
+      {
+        class: "browser-menu-item",
+        type: "button",
+        role: "menuitem",
+        disabled,
+        onclick: () => {
+          extensionMenuId = null;
+          paint();
+          action();
+        },
+      },
+      label,
+    );
+  }
+
+  /** Per-extension dropdown, like Chrome's right-click menu on a toolbar icon. */
+  function renderExtensionMenu(item: BrowserExtensionInfo): HTMLElement {
+    const sep = () => h("div", { class: "browser-menu-sep", role: "separator" });
+    return h(
+      "div",
+      { class: "browser-menu extension-menu", role: "menu" },
+      h(
+        "div",
+        { class: "extension-menu-head" },
+        h("strong", {}, item.name),
+        h("span", {}, item.enabled ? "Enabled" : "Disabled"),
+      ),
+      sep(),
+      extMenuRow("Options", () => showExtensionDetails(item), !item.enabled),
+      extMenuRow(item.enabled ? "Disable" : "Enable", () => {
+        extensionsSetEnabled(item.id, !item.enabled)
+          .then(refreshExtensions)
+          .catch((error) => toast(String(error), "error"));
+      }),
+      sep(),
+      extMenuRow("Remove from VGallery", () => {
+        void askDialog({
+          title: "Remove extension?",
+          body: h("p", {}, `${item.name} will be removed from the browser.`),
+          actions: [
+            { label: "Cancel", value: false },
+            { label: "Remove", value: true, danger: true, primary: true },
+          ],
+        }).then((ok) => {
+          if (!ok) return;
+          extensionsRemove(item.id)
+            .then(refreshExtensions)
+            .catch((error) => toast(String(error), "error"));
+        });
+      }),
+    );
+  }
+
+  /** Extension info (and its real options page, when the manifest has one). */
+  function showExtensionDetails(item: BrowserExtensionInfo): void {
+    openSheet(item.name, () =>
+      h(
+        "div",
+        { class: "sheet-body extension-details" },
+        h("p", { class: "sheet-note" }, `ID: ${item.id}`),
+        item.options
+          ? h(
+              "button",
+              {
+                class: "btn btn-primary",
+                type: "button",
+                onclick: () => openUrlInTab(item.options!),
+              },
+              icon("settings", 16),
+              "Open options page",
+            )
+          : h(
+              "p",
+              { class: "sheet-note" },
+              "This extension has no options page in its manifest.",
+            ),
+      ),
+    );
+  }
+
+  // --- popup windows -------------------------------------------------------
+
+  /** Pushes the popup rules for a tab's current URL into its webview. */
+  function syncPopup(tab?: BrowserTab): void {
+    if (!inTauri()) return;
+    const target = tab ?? ensureSeedTab();
+    if (!liveTabs.has(target.id)) return;
+    const cfg = popupConfigFor(target.url);
+    void browserPopupConfig(webviewLabel(target.id), cfg.enabled, cfg.mode).catch(() => undefined);
+  }
+
+  /** Toolbar button with the extension-style ON badge for the current site. */
+  function popupButton(): HTMLElement {
+    const tab = ensureSeedTab();
+    const cfg = popupConfigFor(tab.url);
+    return h(
+      "button",
+      {
+        class: `browser-nav-btn popup-btn ${cfg.enabled ? "active" : ""}`.trim(),
+        type: "button",
+        title: cfg.enabled ? `Popup windows on for ${cfg.host}` : "Popup windows",
+        "aria-label": "Popup windows",
+        onclick: () => {
+          void (async () => {
+            // Snapshot first so the page stays on screen behind the sheet.
+            await freezePage();
+            showPopupSheet();
+          })();
+        },
+      },
+      icon("expand", 18),
+      cfg.enabled ? h("span", { class: "popup-badge" }, "ON") : null,
+    );
+  }
+
+  /** Settings sheet: current site, mode, size and every saved site. */
+  function showPopupSheet(): void {
+    const body = h("div", { class: "sheet-body popup-sheet" });
+
+    const refresh = () => {
+      const tab = ensureSeedTab();
+      const hostname = popupHostOf(tab.url);
+      const sites = loadPopupSites();
+      const settings = loadPopupSettings();
+      const rule = hostname ? findPopupRule(sites, hostname) : null;
+
+      const sizeFigures = h("span", { class: "popup-size-figures" });
+      popupBoundsGet()
+        .then((bounds: PopupBounds) => {
+          sizeFigures.textContent = `${Math.round(bounds.width)} × ${Math.round(bounds.height)}`;
+        })
+        .catch(() => {
+          sizeFigures.textContent = `${settings.width} × ${settings.height}`;
+        });
+
+      const siteRows: HTMLElement[] =
+        sites.length > 0
+          ? sites.map((item) =>
+              h(
+                "div",
+                { class: "link-row popup-site-row" },
+                h(
+                  "div",
+                  { class: "link-row-main" },
+                  h("strong", {}, item.host),
+                  h(
+                    "label",
+                    { class: "popup-subdomains" },
+                    h("input", {
+                      type: "checkbox",
+                      checked: item.includeSubdomains,
+                      onchange: (event: Event) => {
+                        const checked = (event.target as HTMLInputElement).checked;
+                        savePopupSites(
+                          loadPopupSites().map((entry) =>
+                            entry.host === item.host
+                              ? { ...entry, includeSubdomains: checked }
+                              : entry,
+                          ),
+                        );
+                        syncPopup();
+                      },
+                    }),
+                    "Subdomains",
+                  ),
+                ),
+                h(
+                  "button",
+                  {
+                    class: "icon-btn",
+                    type: "button",
+                    title: "Remove",
+                    onclick: () => {
+                      savePopupSites(loadPopupSites().filter((entry) => entry.host !== item.host));
+                      syncPopup();
+                      refresh();
+                      paintHook?.();
+                    },
+                  },
+                  icon("close", 14),
+                ),
+              ),
+            )
+          : [h("p", { class: "sheet-note" }, "No sites yet. Turn on the site you are on, or add a domain below.")];
+
+      const addInput = h("input", {
+        class: "search-input",
+        type: "text",
+        placeholder: "example.com",
+        spellcheck: "false",
+        "aria-label": "Domain",
+      }) as HTMLInputElement;
+      const addError = h("p", { class: "sheet-note" });
+      const addSite = () => {
+        const parsed = parseSiteInput(addInput.value);
+        if ("error" in parsed) {
+          addError.textContent = parsed.error;
+          return;
+        }
+        if (loadPopupSites().some((entry) => entry.host === parsed.host)) {
+          addError.textContent = `${parsed.host} is already saved.`;
+          return;
+        }
+        const next = loadPopupSites();
+        next.push({ host: parsed.host, includeSubdomains: true, createdAt: Date.now() });
+        next.sort((a, b) => a.host.localeCompare(b.host));
+        savePopupSites(next);
+        addInput.value = "";
+        addError.textContent = "";
+        syncPopup();
+        refresh();
+        paintHook?.();
+      };
+
+      body.replaceChildren(
+        h(
+          "div",
+          { class: "popup-current" },
+          h(
+            "div",
+            { class: "link-row-main" },
+            h("strong", {}, hostname || "No page open"),
+            h("span", {}, rule ? "Links open in a popup window" : "Popup windows off on this site"),
+          ),
+          h(
+            "button",
+            {
+              class: `switch ${rule ? "on" : ""}`.trim(),
+              type: "button",
+              role: "switch",
+              "aria-checked": String(Boolean(rule)),
+              disabled: !hostname,
+              title: rule ? "Turn off for this site" : "Turn on for this site",
+              onclick: () => {
+                if (rule) {
+                  savePopupSites(loadPopupSites().filter((entry) => entry.host !== rule.host));
+                } else {
+                  const next = loadPopupSites();
+                  next.push({ host: stripWww(hostname), includeSubdomains: true, createdAt: Date.now() });
+                  next.sort((a, b) => a.host.localeCompare(b.host));
+                  savePopupSites(next);
+                }
+                syncPopup();
+                refresh();
+                paintHook?.();
+              },
+            },
+            "",
+          ),
+        ),
+        h("div", { class: "field-label" }, "Which clicks open a popup"),
+        h(
+          "div",
+          { class: "popup-mode" },
+          ...(
+            [
+              ["newtab", "New-tab links only"],
+              ["all", "Every link"],
+            ] as const
+          ).map(([value, label]) =>
+            h(
+              "button",
+              {
+                class: `popup-mode-btn ${settings.mode === value ? "active" : ""}`.trim(),
+                type: "button",
+                onclick: () => {
+                  savePopupSettings({ mode: value });
+                  syncPopup();
+                  refresh();
+                },
+              },
+              label,
+            ),
+          ),
+        ),
+        h(
+          "p",
+          { class: "sheet-note" },
+          "Hold Alt while clicking to let the page handle a link normally.",
+        ),
+        h(
+          "div",
+          { class: "popup-size" },
+          h("span", {}, "Popup size"),
+          sizeFigures,
+          h(
+            "button",
+            {
+              class: "text-btn",
+              type: "button",
+              onclick: () => {
+                void popupBoundsReset().then((bounds: PopupBounds) => {
+                  sizeFigures.textContent = `${Math.round(bounds.width)} × ${Math.round(bounds.height)}`;
+                });
+              },
+            },
+            "Reset",
+          ),
+          h(
+            "button",
+            {
+              class: "text-btn",
+              type: "button",
+              onclick: () => {
+                const url = ensureSeedTab().url;
+                if (!/^https?:/i.test(url)) {
+                  toast("Open a web page first");
+                  return;
+                }
+                void popupOpen(url).catch((error) => toast(String(error), "error"));
+              },
+            },
+            "Test popup",
+          ),
+        ),
+        h(
+          "p",
+          { class: "sheet-note" },
+          "Drag any edge or corner of the popup to resize. The next one opens at the size and place you left it.",
+        ),
+        h("div", { class: "field-label" }, "Saved sites"),
+        h("div", { class: "link-list" }, ...siteRows),
+        h(
+          "div",
+          { class: "popup-add" },
+          addInput,
+          h("button", { class: "btn btn-ghost", type: "button", onclick: addSite }, icon("plus", 16), "Add site"),
+        ),
+        addError,
+      );
+    };
+
+    refresh();
+    openSheet("Popup windows", () => body, { wide: true });
+  }
+
+  // --- extensions ----------------------------------------------------------
+
+  function showExtensions(): void {
+    openSheet(
+      "Extensions",
+      () => {
+        const body = h("div", { class: "sheet-body extensions-body" });
+        const list = h("div", { class: "link-list" });
+
+        const refresh = () => {
+          list.replaceChildren(h("p", { class: "sheet-note" }, "Loading extensions…"));
+          extensionsList()
+            .then((items) => {
+              extensionItems = items;
+              paintHook?.();
+              if (items.length === 0) {
+                list.replaceChildren(
+                  h(
+                    "p",
+                    { class: "sheet-note" },
+                    "No extensions installed. Add an unpacked extension folder or a .zip / .crx file.",
+                  ),
+                );
+                return;
+              }
+              list.replaceChildren(...items.map((item) => extensionRow(item, refresh)));
+            })
+            .catch((error) =>
+              list.replaceChildren(
+                h("p", { class: "sheet-note" }, error instanceof Error ? error.message : String(error)),
+              ),
+            );
+        };
+
+        const add = (path?: string) => {
+          if (!path) return;
+          extensionsAdd(path)
+            .then(() => {
+              toast("Extension added");
+              refresh();
+            })
+            .catch((error) => toast(String(error), "error"));
+        };
+
+        const pickFolder = () => {
+          void openDialog({ directory: true, multiple: false, title: "Pick an unpacked extension folder" })
+            .then((picked) => add(typeof picked === "string" ? picked : undefined))
+            .catch((error) => toast(String(error), "error"));
+        };
+
+        const pickArchive = () => {
+          void openDialog({
+            multiple: false,
+            title: "Pick a .zip or .crx extension",
+            filters: [{ name: "Chrome extension", extensions: ["zip", "crx"] }],
+          })
+            .then((picked) => add(typeof picked === "string" ? picked : undefined))
+            .catch((error) => toast(String(error), "error"));
+        };
+
+        body.append(
+          h(
+            "p",
+            { class: "sheet-note" },
+            "Runs unpacked Chrome extensions (Manifest V3) inside the VGallery browser. Icons appear in the toolbar; click one for Options, Enable/Disable or Remove. Action popups are not supported by WebView2, but options pages open as tabs.",
+          ),
+          h(
+            "div",
+            { class: "extensions-actions" },
+            h(
+              "button",
+              { class: "btn btn-primary", type: "button", onclick: pickFolder },
+              icon("folder", 16),
+              "Load unpacked",
+            ),
+            h(
+              "button",
+              { class: "btn btn-ghost", type: "button", onclick: pickArchive },
+              icon("download", 16),
+              "Install .zip / .crx",
+            ),
+          ),
+          list,
+        );
+        refresh();
+        return body;
+      },
+      { wide: true },
+    );
+  }
+
+  function extensionRow(item: BrowserExtensionInfo, onChange: () => void): HTMLElement {
+    const toggle = h(
+      "button",
+      {
+        class: `switch ${item.enabled ? "on" : ""}`.trim(),
+        type: "button",
+        role: "switch",
+        "aria-checked": String(item.enabled),
+        title: item.enabled ? "Disable" : "Enable",
+        onclick: () => {
+          extensionsSetEnabled(item.id, !item.enabled)
+            .then(onChange)
+            .catch((error) => toast(String(error), "error"));
+        },
+      },
+      "",
+    );
+    const remove = h(
+      "button",
+      {
+        class: "icon-btn",
+        type: "button",
+        title: "Remove",
+        onclick: () => {
+          void askDialog({
+            title: "Remove extension?",
+            body: h("p", {}, `${item.name} will be removed from the browser.`),
+            actions: [
+              { label: "Cancel", value: false },
+              { label: "Remove", value: true, danger: true, primary: true },
+            ],
+          }).then((ok) => {
+            if (!ok) return;
+            extensionsRemove(item.id)
+              .then(onChange)
+              .catch((error) => toast(String(error), "error"));
+          });
+        },
+      },
+      icon("close", 14),
+    );
+    return h(
+      "div",
+      { class: "link-row extension-row" },
+      h(
+        "span",
+        { class: "extension-icon" },
+        icon("puzzle", 18),
+      ),
+      h(
+        "div",
+        { class: "link-row-main" },
+        h("strong", {}, item.name || "Extension"),
+        h("span", {}, item.id),
+      ),
+      toggle,
+      remove,
+    );
+  }
+
+  function linkRow(link: BrowserLink, onRemove?: () => void, onOpen?: () => void): HTMLElement {    return h(
       "div",
       { class: "link-row" },
       favicon(link.url),
@@ -978,6 +1561,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   }
 
   paint();
+  refreshExtensions();
   return () => {
     window.clearInterval(overlayTimer);
     document.removeEventListener("pointerdown", onDocPointer);
@@ -989,6 +1573,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       paintHook = null;
       showSwitcher = false;
       menuOpen = false;
+      extensionMenuId = null;
       void hideVisibleTab();
     }
   };

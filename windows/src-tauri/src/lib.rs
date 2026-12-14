@@ -1340,6 +1340,7 @@ pub fn run() {
     builder
         .manage(AppState::default())
         .manage(download::DownloadState::default())
+        .manage(browser::PopupState::default())
         .manage(LaunchState {
             file: Mutex::new(launch_file),
         })
@@ -1400,6 +1401,16 @@ pub fn run() {
             browser::browser_close,
             browser::browser_capture,
             browser::browser_clear_data,
+            browser::browser_extensions_list,
+            browser::browser_extensions_add,
+            browser::browser_extensions_set_enabled,
+            browser::browser_extensions_remove,
+            browser::browser_popup_config,
+            browser::popup_open,
+            browser::popup_drag_start,
+            browser::popup_close,
+            browser::popup_bounds_get,
+            browser::popup_bounds_reset,
         ])
         .run(tauri::generate_context!())
         .expect("VGallery failed to start");

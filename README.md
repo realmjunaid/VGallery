@@ -7,7 +7,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
   <a href="https://github.com/realmjunaid/VGallery/releases/latest">
     <img src="https://img.shields.io/badge/Download-Android_APK-7C3AED?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK">
   </a>
-  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.1.0-windows">
+  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.2.0-windows">
     <img src="https://img.shields.io/badge/Download-Windows_Setup-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer">
   </a>
 </p>
@@ -70,11 +70,11 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 3. Install and allow photo access (and notifications if you want download progress in the shade). Requires **Android 9+**.
 
 ### Windows
-**Recommended:** Download the installer from the [Windows release](https://github.com/realmjunaid/VGallery/releases/tag/v1.1.0-windows)
+**Recommended:** Download the installer from the [Windows release](https://github.com/realmjunaid/VGallery/releases/tag/v1.2.0-windows)
 
-Download `VGallery_1.1.0_x64-setup.exe`, run it, and VGallery opens. Requires **Windows 10/11** with WebView2 (already on most systems).
+Download `VGallery_1.2.0_x64-setup.exe`, run it, and VGallery opens. Requires **Windows 10/11** with WebView2 (already on most systems).
 
-> **Note:** Windows is at version **1.1.0** — gallery, browser hub, downloads, tags and backup. Later updates install inside the app (Settings → Check for updates) and restart it. No separate setup to run.
+> **Note:** Windows is at version **1.2.0** — gallery, browser hub, extensions, popup windows, downloads, tags and backup. Later updates install inside the app (Settings → Check for updates) and restart it. No separate setup to run.
 
 If you prefer a portable build or the source, build it yourself (see below).
 
@@ -110,7 +110,7 @@ npm install
 npx tauri build
 ```
 The installer will be in:
-`windows\src-tauri\target\release\bundle\nsis\VGallery_1.1.0_x64-setup.exe`
+`windows\src-tauri\target\release\bundle\nsis\VGallery_1.2.0_x64-setup.exe`
 
 ### Android
 ```bash
