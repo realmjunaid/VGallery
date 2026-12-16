@@ -1359,13 +1359,15 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("tgstream", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let uri = request.uri().clone();
+            let method = request.method().as_str().to_string();
             let range = request
                 .headers()
                 .get("range")
                 .and_then(|value| value.to_str().ok())
                 .map(|value| value.to_string());
             tauri::async_runtime::spawn(async move {
-                let response = match telegram::scheme_response(&app, &uri, range.as_deref()).await {
+                let response =
+                    match telegram::scheme_response(&app, &uri, &method, range.as_deref()).await {
                     Ok(response) => response,
                     Err(error) => tauri::http::Response::builder()
                         .status(404)

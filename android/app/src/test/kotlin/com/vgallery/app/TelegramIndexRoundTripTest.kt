@@ -5,6 +5,8 @@ import com.vgallery.app.data.telegram.DriveFolder
 import com.vgallery.app.data.telegram.DriveIndex
 import com.vgallery.app.data.telegram.DrivePart
 import com.vgallery.app.data.telegram.DriveTag
+import com.vgallery.app.data.telegram.ID_SPACE_LEGACY
+import com.vgallery.app.data.telegram.ID_SPACE_SERVER
 import com.vgallery.app.data.telegram.mergeIndex
 import com.vgallery.app.data.telegram.pruneTombstones
 import org.junit.Assert.assertEquals
@@ -28,6 +30,8 @@ class TelegramIndexRoundTripTest {
         deleted: Boolean = false,
         parts: List<DrivePart> = emptyList(),
         size: Long = 0,
+        msgId: Long = 7,
+        thumbMsgId: Long? = 8,
     ) = DriveEntry(
         id = id,
         folder = "/trips/2026",
@@ -35,8 +39,8 @@ class TelegramIndexRoundTripTest {
         mime = "image/jpeg",
         kind = "image",
         size = size,
-        msgId = 7,
-        thumbMsgId = 8,
+        msgId = msgId,
+        thumbMsgId = thumbMsgId,
         createdAt = modified,
         modifiedAt = modified,
         deleted = deleted,
@@ -170,6 +174,71 @@ class TelegramIndexRoundTripTest {
         assertEquals(listOf("kept"), pruned.entries.map { it.id })
         assertEquals(1, pruned.tags.size)
         assertEquals(1, pruned.folders.size)
+    }
+
+    @Test
+    fun theIdSpaceMarkerSurvivesTheJsonRoundTrip() {
+        val server = DriveIndex(entries = listOf(entry("a", now)))
+
+        assertEquals(ID_SPACE_SERVER, DriveIndex.parse(server.toJson())?.idSpace)
+
+        // A legacy index (no marker) reads back as legacy, so it is checked for migration.
+        val legacy = server.copy(idSpace = ID_SPACE_LEGACY)
+        assertEquals(ID_SPACE_LEGACY, DriveIndex.parse(legacy.toJson())?.idSpace)
+    }
+
+    @Test
+    fun anUnmarkedIndexMigratesOnlyWhenEveryIdIsTdlibShaped() {
+        val mixed = DriveIndex(
+            entries = listOf(
+                entry(
+                    "m2097152", now, msgId = 2097152, thumbMsgId = null,
+                    parts = listOf(DrivePart(2097152, 10)),
+                ),
+                entry("m57", now, msgId = 57, thumbMsgId = null),
+            ),
+            idSpace = ID_SPACE_LEGACY,
+        )
+
+        val untouched = mixed.migrateIdSpace()
+
+        assertEquals(2097152L, untouched.entries[0].msgId)
+        assertEquals(listOf(DrivePart(2097152, 10)), untouched.entries[0].parts)
+        assertEquals(57L, untouched.entries[1].msgId)
+
+        val tdlibShaped = DriveIndex(
+            entries = listOf(
+                entry(
+                    "m2097152", now, msgId = 2097152, thumbMsgId = 3145728,
+                    parts = listOf(DrivePart(2097152, 10), DrivePart(4194304, 20)),
+                ),
+            ),
+            idSpace = ID_SPACE_LEGACY,
+        )
+
+        val migrated = tdlibShaped.migrateIdSpace()
+
+        val single = migrated.entries.single()
+        assertEquals(ID_SPACE_SERVER, migrated.idSpace)
+        assertEquals("m2", single.id)
+        assertEquals(2L, single.msgId)
+        assertEquals(3L, single.thumbMsgId)
+        assertEquals(listOf(DrivePart(2, 10), DrivePart(4, 20)), single.parts)
+    }
+
+    @Test
+    fun anEqualModifiedAtTombstoneWinsOverTheLiveCopy() {
+        val live = DriveIndex(entries = listOf(entry("x", now)))
+        val tombstone = DriveIndex(entries = listOf(entry("x", now, deleted = true)))
+
+        // Either merge order converges on the tombstone, so the devices cannot diverge.
+        assertTrue(mergeIndex(live, tombstone, nowMs = now).entries.single().deleted)
+        assertTrue(mergeIndex(tombstone, live, nowMs = now).entries.single().deleted)
+
+        // The same rule applies to tags (and folders), whose tombstones are kept forever.
+        val liveTag = DriveIndex(tags = listOf(DriveTag("t", "Name", createdAt = 1, modifiedAt = now)))
+        val deadTag = DriveIndex(tags = listOf(DriveTag("t", "Name", createdAt = 1, modifiedAt = now, deleted = true)))
+        assertTrue(mergeIndex(liveTag, deadTag, nowMs = now).tags.single().deleted)
     }
 
     @Test

@@ -19,7 +19,7 @@ import {
   type MediaItem,
 } from "./lib/api";
 import { folderStats, groupFolders, sortGroups, sortItems, type FolderGroup } from "./lib/albums";
-import { askDialog, clear, h, hasOverlay, iconButton, openSheet, toast } from "./lib/dom";
+import { askDialog, animateOut, clear, enterOnce, h, hasOverlay, iconButton, openSheet, toast } from "./lib/dom";
 import { formatBytes, formatDate, kindLabel, plural } from "./lib/format";
 import { icon, type IconName } from "./lib/icons";
 import { applySettings, loadSettings, resolveTheme, saveSettings, watchSystemTheme, type Settings } from "./lib/settings";
@@ -71,6 +71,10 @@ let downloadsCleanup: (() => void) | null = null;
 let browserCleanup: (() => void) | null = null;
 let teldriveCleanup: (() => void) | null = null;
 let viewToken = 0;
+/** Last rendered place, so a data refresh does not replay the view entrance. */
+let lastViewKey: string | null = null;
+/** Last dock tab, so only a real tab change pops the active item. */
+let lastDockTab: Tab | null = null;
 const scrollMemory = new Map<string, number>();
 
 type NavPlace =
@@ -84,7 +88,13 @@ let navIndex = 0;
 let navSilent = false;
 let suppressFeedHistory = false;
 const navStack: NavPlace[] = [{ name: "home", tab: "photos" }];
-let feedSession: { items: MediaItem[]; index: number; title: string } | null = null;
+let feedSession: {
+  items: MediaItem[];
+  index: number;
+  title: string;
+  /** Stream items replace the feed's external open; kept across restores. */
+  onOpen?: (item: MediaItem) => void;
+} | null = null;
 
 const SEEN_KEY = "vgallery.seen.v1";
 
@@ -165,7 +175,8 @@ function applyPlace(place: NavPlace | undefined): void {
       feedHandle = null;
     }
     if (target.name === "feed") {
-      if (!feedHandle && feedSession) openViewer(feedSession.items, feedSession.index, feedSession.title);
+      if (!feedHandle && feedSession)
+        openViewer(feedSession.items, feedSession.index, feedSession.title, feedSession.onOpen);
       return;
     }
     selected = new Set();
@@ -586,6 +597,9 @@ async function pickFolder(): Promise<void> {
 
 function render(): void {
   viewToken += 1;
+  const key = viewKey();
+  const viewChanged = key !== lastViewKey;
+  lastViewKey = key;
   disposeDownloads();
   disposeBrowser();
   disposeTeleDrive();
@@ -603,6 +617,15 @@ function render(): void {
     case "trash":
       void renderTrashPage();
       break;
+  }
+  if (viewChanged) {
+    const content = currentContent();
+    if (content) {
+      // The downloads view hosts a position:fixed FAB, which a transformed
+      // ancestor would re-anchor for the length of the animation.
+      const fadeOnly = state.name === "home" && !isLibraryTab(homeTab) && homeTab === "downloads";
+      content.classList.add(fadeOnly ? "view-enter-fade" : "view-enter");
+    }
   }
   restoreScroll();
 }
@@ -630,11 +653,13 @@ function rescanButton(): HTMLButtonElement {
 }
 
 function bottomDock(): HTMLElement {
+  const changed = lastDockTab !== homeTab;
+  lastDockTab = homeTab;
   const item = (name: Tab, label: string, iconName: IconName, active = homeTab === name): HTMLElement =>
     h(
       "button",
       {
-        class: `dock-item ${active ? "active" : ""}`.trim(),
+        class: `dock-item ${active ? "active" : ""} ${active && changed ? "just-active" : ""}`.trim(),
         type: "button",
         "aria-current": active ? "page" : "false",
         onclick: () => switchHomeTab(name),
@@ -689,7 +714,8 @@ function mountDownloads(content: HTMLElement): void {
 function mountTeleDrive(content: HTMLElement): void {
   const token = viewToken;
   void renderTeleDrive(content, {
-    onOpenMedia: (item) => openViewer([item], 0, item.name),
+    onOpenMedia: (items, startIndex, title, onOpen) =>
+      openViewer(items, startIndex, title, onOpen),
   }).then((cleanup) => {
     if (token !== viewToken) {
       cleanup();
@@ -742,6 +768,8 @@ function renderLibraryHome(content: HTMLElement, tab: LibraryTab): void {
   const folders = allFolders.filter((folder) => !owned.has(folder.name));
   const totalSize = folders.reduce((sum, folder) => sum + folderStats(folder).size, 0);
   const totalItems = folders.reduce((sum, folder) => sum + folder.items.length, 0);
+  // Stagger only the first screenful; the helper caps the delay at 8 slots.
+  let cardSlot = 0;
 
   const search = h("input", {
     class: "search-input",
@@ -820,7 +848,9 @@ function renderLibraryHome(content: HTMLElement, tab: LibraryTab): void {
   // Tags sit in the folder grid like any other folder.
   const tagGrid = h("div", { class: "folder-grid" });
   for (const card of tagCards) {
-    tagGrid.append(folderCard(card.folder, tab, { tagFolderCount: card.folderCount }));
+    tagGrid.append(
+      folderCard(card.folder, tab, { tagFolderCount: card.folderCount, slot: cardSlot++ }),
+    );
   }
 
   if (folders.length > 0) {
@@ -840,13 +870,13 @@ function renderLibraryHome(content: HTMLElement, tab: LibraryTab): void {
           );
         }
         const grid = h("div", { class: "folder-grid" });
-        for (const folder of group.folders) grid.append(folderCard(folder, tab));
+        for (const folder of group.folders) grid.append(folderCard(folder, tab, { slot: cardSlot++ }));
         wrapper.append(grid);
         groupsRoot.append(wrapper);
       }
     } else {
       for (const folder of allGroups.flatMap((group) => group.folders)) {
-        tagGrid.append(folderCard(folder, tab));
+        tagGrid.append(folderCard(folder, tab, { slot: cardSlot++ }));
       }
       groupsRoot.append(tagGrid);
     }
@@ -885,7 +915,7 @@ function filterHome(): void {
 function folderCard(
   folder: FolderEntry,
   tab: LibraryTab,
-  options: { tagFolderCount?: number } = {},
+  options: { tagFolderCount?: number; slot?: number } = {},
 ): HTMLElement {
   const stats = folderStats(folder);
   const cover = folderCover(folder);
@@ -970,7 +1000,7 @@ function folderCard(
       h("p", {}, meta),
     ),
   );
-  return card;
+  return enterOnce(card, `folder:${folder.path}`, options.slot ?? 0);
 }
 
 /** Sheet that files one folder inside a tag (or takes it back out). */
@@ -1299,7 +1329,8 @@ function renderTagFolder(tagId: string, folder: FolderEntry, items: MediaItem[],
 
   if (ownedFolders.length > 0) {
     const grid = h("div", { class: "folder-grid" });
-    for (const entry of ownedFolders) grid.append(folderCard(entry, tab));
+    let slot = 0;
+    for (const entry of ownedFolders) grid.append(folderCard(entry, tab, { slot: slot++ }));
     content.append(grid);
   }
 
@@ -1395,7 +1426,7 @@ function gridTile(item: MediaItem, index: number, items: MediaItem[]): HTMLEleme
     ),
   );
   tile.append(...tileBits);
-  return tile;
+  return enterOnce(tile, `tile:${item.path}`, index);
 }
 
 function listRow(item: MediaItem, index: number, items: MediaItem[]): HTMLElement {
@@ -1444,7 +1475,7 @@ function listRow(item: MediaItem, index: number, items: MediaItem[]): HTMLElemen
     h("span", { class: "list-size" }, formatBytes(item.size)),
     h("span", { class: "list-open" }, icon(item.kind === "video" ? "play" : "expand", 16)),
   );
-  return row;
+  return enterOnce(row, `row:${item.path}`, index);
 }
 
 function activateItem(item: MediaItem, index: number, items: MediaItem[]): void {
@@ -1639,6 +1670,12 @@ async function trashMediaItems(items: MediaItem[]): Promise<void> {
     } else {
       toast(`${moved} ${plural(moved, "item")} moved to Trash`);
     }
+    // Let the removed tiles play their exit before the list is rebuilt.
+    const goneIds = new Set(items.map((item) => item.id));
+    const goneNodes = [...document.querySelectorAll<HTMLElement>("#main-content [data-id]")].filter(
+      (node) => goneIds.has(node.dataset.id ?? ""),
+    );
+    if (goneNodes.length > 0) await Promise.all(goneNodes.map((node) => animateOut(node)));
     selected = new Set();
     await refreshLibrary({ silent: true });
     if (state.name === "folder" && !folderByPath(state.folder.path)) {
@@ -1753,10 +1790,15 @@ function showFolderDetails(folder: FolderEntry): void {
   );
 }
 
-function showDetails(items: MediaItem[]): void {
+function showDetails(items: MediaItem[], onOpen?: (item: MediaItem) => void): void {
   if (items.length === 0) return;
   const single = items.length === 1 ? items[0] : null;
   const totalSize = items.reduce((sum, item) => sum + item.size, 0);
+  const openItem = onOpen ?? ((item: MediaItem) => openFile(item.path));
+  // A streamed item has a URL where a local file would have a path: there is
+  // nothing to reveal in Explorer, and Open must go through the stream's own
+  // handler (cache, then shell-open), not open the URL.
+  const streamOnly = /^(https?|data|blob):/i.test((single ?? items[0]).path);
 
   openSheet(
     single ? "Details" : `${items.length} items`,
@@ -1805,18 +1847,20 @@ function showDetails(items: MediaItem[]): void {
           "div",
           { class: "sheet-actions spread" },
           single
-            ? h("button", { class: "btn btn-ghost", type: "button", onclick: () => { openFile(single.path); } }, icon("external", 17), "Open")
+            ? h("button", { class: "btn btn-ghost", type: "button", onclick: () => { openItem(single); } }, icon("external", 17), "Open")
             : null,
-          h(
-            "button",
-            {
-              class: "btn btn-ghost",
-              type: "button",
-              onclick: () => void revealInExplorer((single ?? items[0]).path).catch((error) => toast(String(error), "error")),
-            },
-            icon("folder", 17),
-            "Reveal",
-          ),
+          streamOnly
+            ? null
+            : h(
+                "button",
+                {
+                  class: "btn btn-ghost",
+                  type: "button",
+                  onclick: () => void revealInExplorer((single ?? items[0]).path).catch((error) => toast(String(error), "error")),
+                },
+                icon("folder", 17),
+                "Reveal",
+              ),
           h(
             "button",
             {
@@ -1846,8 +1890,14 @@ function detailRow(label: string, value: string): HTMLElement {
 // Feed
 // ---------------------------------------------------------------------------
 
-function openViewer(items: MediaItem[], startIndex: number, title: string): void {
+function openViewer(
+  items: MediaItem[],
+  startIndex: number,
+  title: string,
+  externalOpen?: (item: MediaItem) => void,
+): void {
   if (feedHandle) return;
+  const openItem = externalOpen ?? ((item: MediaItem) => openFile(item.path));
   feedHandle = openFeed({
     items,
     startIndex,
@@ -1861,10 +1911,10 @@ function openViewer(items: MediaItem[], startIndex: number, title: string): void
         history.back();
       }
     },
-    onInfo: (item) => showDetails([item]),
-    onOpen: (item) => openFile(item.path),
+    onInfo: (item) => showDetails([item], externalOpen),
+    onOpen: openItem,
   });
-  feedSession = { items, index: startIndex, title };
+  feedSession = { items, index: startIndex, title, onOpen: externalOpen };
   pushNav({ name: "feed" });
 }
 

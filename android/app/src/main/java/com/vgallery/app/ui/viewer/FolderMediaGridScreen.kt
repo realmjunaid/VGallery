@@ -4,6 +4,7 @@ import androidx.compose.material.icons.outlined.*
 import com.vgallery.app.ui.theme.OutlinedButton
 import com.vgallery.app.ui.theme.IconButton
 import android.net.Uri
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -42,7 +43,6 @@ import com.vgallery.app.ui.common.PropertiesSheet
 import com.vgallery.app.ui.common.shareUris
 import com.vgallery.app.ui.theme.*
 import com.vgallery.app.util.thumbnail.videoThumbnailRequest
-
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -139,11 +139,17 @@ fun FolderMediaGridScreen(
                     IconButton(
                         onClick = { viewModel.toggleLandscapeMode() }
                     ) {
-                        Icon(
-                            imageVector = if (isLandscapeMode) Icons.Outlined.StayCurrentLandscape else Icons.Outlined.StayCurrentPortrait,
-                            contentDescription = if (isLandscapeMode) "Switch to Reels Mode" else "Switch to Landscape Mode",
-                            tint = if (isLandscapeMode) Violet400 else Color.White
-                        )
+                        Crossfade(
+                            targetState = isLandscapeMode,
+                            animationSpec = motionSpec(Motion.Fast),
+                            label = "landscapeToggleIcon",
+                        ) { landscape ->
+                            Icon(
+                                imageVector = if (landscape) Icons.Outlined.StayCurrentLandscape else Icons.Outlined.StayCurrentPortrait,
+                                contentDescription = if (landscape) "Switch to Reels Mode" else "Switch to Landscape Mode",
+                                tint = if (landscape) Violet400 else Color.White
+                            )
+                        }
                     }
                 },
                 windowInsets = WindowInsets.statusBars,
@@ -193,9 +199,11 @@ fun FolderMediaGridScreen(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                itemsIndexed(displayedItems) { index, item ->
+                // Keyed by URI, so switching Reels/Landscape animates items out and in
+                // instead of swapping the whole grid in one frame.
+                itemsIndexed(displayedItems, key = { _, item -> item.uri }) { index, item ->
                     Box(
-                        modifier = Modifier
+                        modifier = motionAnimateItem()
                             .aspectRatio(1f)
                             .background(Color.DarkGray)
                             .combinedClickable(
@@ -260,7 +268,10 @@ fun FolderMediaGridScreen(
                     .padding(paddingValues),
                 contentAlignment = Alignment.Center
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(24.dp).animateEntrance(),
+                ) {
                     Text(
                         text = if (isLandscapeMode) "No videos found in this folder." else "No media found in this folder.",
                         color = Color.White,

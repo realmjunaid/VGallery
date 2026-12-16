@@ -69,6 +69,9 @@ class TeleDriveRepository @Inject constructor(
     private val thumbDir = File(context.cacheDir, "teldrive-thumbs")
     private val thumbLocks = ConcurrentHashMap<String, Mutex>()
 
+    /** Index message ids already merged into the local index this session (never re-downloaded). */
+    private val mergedIndexMessages = ConcurrentHashMap.newKeySet<Long>()
+
     @Volatile
     private var chatId: Long? = null
 
@@ -114,6 +117,7 @@ class TeleDriveRepository @Inject constructor(
                     -> {
                         chatId = null
                         indexMessageId = null
+                        mergedIndexMessages.clear()
                         _channelTitle.value = null
                     }
                     else -> Unit
@@ -151,7 +155,8 @@ class TeleDriveRepository @Inject constructor(
         // Serialized: concurrent thumbnails must not each create their own channel.
         return channelMutex.withLock {
             chatId?.let { return@withLock it }
-            val chat = client.findChannel(CHANNEL_TITLE) ?: client.createChannel(CHANNEL_TITLE, CHANNEL_ABOUT)
+            val chat = client.findChannel(CHANNEL_TITLE, INDEX_FILE_NAME)
+                ?: client.createChannel(CHANNEL_TITLE, CHANNEL_ABOUT)
             chatId = chat.id
             _channelTitle.value = chat.title
             chat.id
@@ -221,21 +226,31 @@ class TeleDriveRepository @Inject constructor(
     }.conflate()
 
     /**
-     * Merges the channel's copy, bumps the revision, uploads and pins the index. Pinning is
-     * what makes [loadIndex] find it instantly on a fresh install, so it is retried and also
-     * checked afterwards; the upload itself is what must not be lost.
+     * Merges the channel's recent copies, bumps the revision, uploads and pins the index.
+     * Every recent copy is merged, not only the newest: an upload from another device that a
+     * later one superseded still holds changes this device has not seen.
+     *
+     * Pinning is what makes [loadIndex] find it instantly on a fresh install, so it is retried
+     * and verified; older index messages are deleted only once the new pin is confirmed, so a
+     * failed pin never loses a copy whose content was not merged.
      */
     suspend fun saveIndex(index: DriveIndex): DriveIndex = indexMutex.withLock {
         val chat = ensureChannel()
         var next = index
-        // Merge whatever another device uploaded since our last sync, so nobody's change is
-        // clobbered. It runs on every save: a stale indexMessageId (another device saved in
-        // between) must not make us upload an older library.
-        val newest = client.newestIndexMessage(chat, INDEX_FILE_NAME)
-        downloadIndex(newest)?.let { remote -> next = mergeIndex(next, remote) }
+        var mergedRev = 0L
+        for (message in client.indexMessages(chat, INDEX_FILE_NAME, INDEX_MESSAGES_TO_MERGE)) {
+            // Its content is already in the local index: download it only once per session.
+            if (message.id in mergedIndexMessages) continue
+            val remote = downloadIndex(message) ?: continue
+            mergedIndexMessages += message.id
+            mergedRev = maxOf(mergedRev, remote.rev)
+            next = mergeIndex(next, remote)
+        }
+        // The revision is one past the merged maximum, so every device sees a new number.
+        val revision = maxOf(next.rev, mergedRev) + 1
         next = next.pruneTombstones().copy(
             version = next.version.coerceAtLeast(1),
-            rev = next.rev + 1,
+            rev = revision,
             updatedAt = System.currentTimeMillis(),
         )
         val temp = withContext(Dispatchers.IO) {
@@ -251,38 +266,54 @@ class TeleDriveRepository @Inject constructor(
         } finally {
             withContext(Dispatchers.IO) { temp.delete() }
         }
-        pinIndex(chat, message.id)
+        val pinned = pinIndex(chat, message.id)
         val previous = indexMessageId
         indexMessageId = message.id
-        if (previous != null && previous != message.id) {
-            runCatching { client.deleteMessages(chat, longArrayOf(previous)) }
+        if (pinned) {
+            // The new copy is pinned and verified: every older merged copy is redundant now.
+            val toDelete = (mergedIndexMessages + listOfNotNull(previous))
+                .filter { it != message.id }
+                .distinct()
+            if (toDelete.isNotEmpty()) {
+                val deleted = runCatching {
+                    client.deleteMessages(chat, toDelete.toLongArray())
+                }.isSuccess
+                // Only forget them once they are gone; otherwise the next save retries.
+                if (deleted) mergedIndexMessages.removeAll(toDelete.toSet())
+            }
         }
         next
     }
 
     /**
      * Pins the index message and verifies it (GetChatPinnedMessage), retrying a few times.
-     * An unverified pin is reported in [indexWarning]: the index itself is safe, but a fresh
-     * install would have to scan the whole channel history to find it.
+     * Returns whether the pin is confirmed. An unverified pin is reported in [indexWarning]:
+     * the index itself is safe, but a fresh install would have to scan the whole channel
+     * history to find it.
      */
-    private suspend fun pinIndex(chatId: Long, messageId: Long) {
+    private suspend fun pinIndex(chatId: Long, messageId: Long): Boolean {
         repeat(PIN_ATTEMPTS) { attempt ->
             val sent = runCatching { client.pinMessage(chatId, messageId) }.isSuccess
-            if (sent && client.pinnedMessage(chatId)?.id == messageId) return
+            if (sent && client.pinnedMessage(chatId)?.id == messageId) return true
             if (attempt < PIN_ATTEMPTS - 1) delay(PIN_RETRY_MS)
         }
         _indexWarning.value =
             "The index was saved, but Telegram did not confirm pinning it. " +
                 "A new install may not find the library until it is pinned again."
+        return false
     }
 
     private suspend fun downloadIndex(message: TdApi.Message?): DriveIndex? {
         if (message == null) return null
         val file = (message.content as? TdApi.MessageDocument)?.document?.document ?: return null
         val local = client.download(file) ?: return null
-        return withContext(Dispatchers.IO) {
-            DriveIndex.parse(local.readText())?.migrateIdSpace()
+        val parsed = withContext(Dispatchers.IO) { DriveIndex.parse(local.readText()) }
+        if (parsed == null) {
+            // One banner, not one per poll: a StateFlow only emits when the value changes.
+            _indexWarning.value = "A TeleDrive index from another device could not be read."
+            return null
         }
+        return parsed.migrateIdSpace()
     }
 
     // ── Browsing ──────────────────────────────────────────────────────────────────────────
@@ -855,7 +886,10 @@ class TeleDriveRepository @Inject constructor(
             "VGallery TeleDrive storage. Do not delete messages here. #vgallery-teledrive-v1"
         const val INDEX_FILE_NAME = "vgallery-indice.json"
         const val INDEX_CAPTION = "#vgallery-teledrive-v1 index"
-        const val POLL_INTERVAL_MS = 12_000L
+        const val POLL_INTERVAL_MS = 6_000L
+
+        /** How many recent index copies a save merges before uploading its own. */
+        private const val INDEX_MESSAGES_TO_MERGE = 10
 
         /** Telegram refuses files over 2 GB; each part stays under 1.9 GB. */
         const val MAX_PART_BYTES = 1900L * 1024 * 1024

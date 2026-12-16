@@ -20,16 +20,21 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
@@ -202,6 +207,12 @@ import com.vgallery.app.ui.theme.Violet400
 import com.vgallery.app.ui.theme.Violet500
 import com.vgallery.app.ui.theme.DarkViewerTheme
 import com.vgallery.app.ui.theme.ViewerBackdrop
+import com.vgallery.app.ui.theme.Motion
+import com.vgallery.app.ui.theme.animateEntrance
+import com.vgallery.app.ui.theme.motionEnter
+import com.vgallery.app.ui.theme.motionExit
+import com.vgallery.app.ui.theme.motionSpec
+import com.vgallery.app.ui.theme.pressScale
 
 /**
  * Auto device gallery (Google Photos style): no manual folder pick.
@@ -617,31 +628,37 @@ fun DeviceGalleryScreen(
                             )
                         } else {
                             if (showHomeSearch) {
-                                OutlinedTextField(
-                                    value = homeQuery,
-                                    onValueChange = { homeQuery = it },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    placeholder = {
-                                        Text(
-                                            text = "Search folders",
-                                            color = TextMuted
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(Icons.Outlined.Search, contentDescription = null, tint = TextMuted)
-                                    },
-                                    trailingIcon = {
-                                        if (homeQuery.isNotEmpty()) {
-                                            IconButton(onClick = { homeQuery = "" }) {
-                                                Icon(Icons.Outlined.Clear, contentDescription = "Clear", tint = TextMuted)
+                                AnimatedVisibility(
+                                    visible = true,
+                                    enter = motionEnter(expandVertically = true),
+                                    exit = motionExit(shrinkVertically = true),
+                                ) {
+                                    OutlinedTextField(
+                                        value = homeQuery,
+                                        onValueChange = { homeQuery = it },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        placeholder = {
+                                            Text(
+                                                text = "Search folders",
+                                                color = TextMuted
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(Icons.Outlined.Search, contentDescription = null, tint = TextMuted)
+                                        },
+                                        trailingIcon = {
+                                            if (homeQuery.isNotEmpty()) {
+                                                IconButton(onClick = { homeQuery = "" }) {
+                                                    Icon(Icons.Outlined.Clear, contentDescription = "Clear", tint = TextMuted)
+                                                }
                                             }
-                                        }
-                                    },
-                                    singleLine = true,
-                                    shape = RectangleShape
-                                )
+                                        },
+                                        singleLine = true,
+                                        shape = RectangleShape
+                                    )
+                                }
                             }
                             if (homeQuery.isBlank()) {
                                 AlbumGrid(
@@ -1149,7 +1166,10 @@ internal fun StaticGalleryImage(
 @Composable
 internal fun EmptyState(message: String) {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.animateEntrance(),
+        ) {
             Icon(
                 imageVector = Icons.Outlined.Image,
                 contentDescription = null,
@@ -1187,12 +1207,19 @@ internal fun HomeTabs(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
     ) {
         HomeTab.entries.forEach { tab ->
             val isSelected = tab == selected
+            // The indicator already glides; the label and icon follow it in colour.
+            val contentColor by animateColorAsState(
+                targetValue = if (isSelected) Violet400 else TextMuted,
+                animationSpec = motionSpec(Motion.Fast),
+                label = "homeTabColor",
+            )
             Tab(
                 selected = isSelected,
                 onClick = { onSelect(tab) },
                 text = {
                     Text(
                         text = tab.label,
+                        color = contentColor,
                         fontSize = 14.sp,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
                     )
@@ -1201,6 +1228,7 @@ internal fun HomeTabs(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
                     Icon(
                         imageVector = tab.icon,
                         contentDescription = null,
+                        tint = contentColor,
                         modifier = Modifier.size(18.dp)
                     )
                 },
@@ -1401,15 +1429,30 @@ private fun AlbumCard(
     onAlbumLongClick: (DeviceAlbum) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    // Selection is a state change, so the ring eases in instead of snapping.
+    val borderWidth by animateDpAsState(
+        targetValue = if (isSelected) 2.dp else 1.dp,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "albumBorderWidth",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isSelected) Violet500 else TextPrimary.copy(alpha = 0.08f),
+        animationSpec = motionSpec(Motion.Standard),
+        label = "albumBorderColor",
+    )
     Column(
         modifier = modifier
             .clip(RectangleShape)
+            .pressScale(interactionSource, pressedScale = 0.97f)
             .border(
-                width = if (isSelected) 2.dp else 1.dp,
-                color = if (isSelected) Violet500 else TextPrimary.copy(alpha = 0.08f),
+                width = borderWidth,
+                color = borderColor,
                 shape = RectangleShape,
             )
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
                 onClick = { onAlbumClick(album) },
                 onLongClick = { onAlbumLongClick(album) }
             )
@@ -1491,15 +1534,24 @@ internal fun PhotoGrid(
         items(photos.size, key = { photos[it].id }) { index ->
             val photo = photos[index]
             val isSelected = photo.id in selectedIds
+            val interactionSource = remember { MutableInteractionSource() }
+            val selectionBorder by animateDpAsState(
+                targetValue = if (isSelected) 2.dp else 0.dp,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "photoSelectionBorder",
+            )
             Box(
                 modifier = Modifier
                     .animateItem()
                     .aspectRatio(1f)
                     .background(SurfaceVariant)
+                    .pressScale(interactionSource, pressedScale = 0.96f)
                     .then(
-                        if (isSelected) Modifier.border(2.dp, Violet500) else Modifier
+                        if (selectionBorder > 0.dp) Modifier.border(selectionBorder, Violet500) else Modifier
                     )
                     .combinedClickable(
+                        interactionSource = interactionSource,
+                        indication = LocalIndication.current,
                         onClick = { onPhotoClick(index) },
                         onLongClick = { onPhotoLongClick(index) }
                     )
@@ -1593,11 +1645,20 @@ internal fun MediaList(
     LazyColumn(state = state, modifier = Modifier.fillMaxSize()) {
         itemsIndexed(photos, key = { _, photo -> photo.id }) { index, photo ->
             val isSelected = photo.id in selectedIds
+            val interactionSource = remember { MutableInteractionSource() }
+            val rowBackground by animateColorAsState(
+                targetValue = if (isSelected) Violet500.copy(alpha = 0.18f) else Color.Transparent,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "listSelectionBackground",
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(if (isSelected) Violet500.copy(alpha = 0.18f) else Color.Transparent)
+                    .background(rowBackground)
+                    .pressScale(interactionSource, pressedScale = 0.98f)
                     .combinedClickable(
+                        interactionSource = interactionSource,
+                        indication = LocalIndication.current,
                         onClick = { onPhotoClick(index) },
                         onLongClick = { onPhotoLongClick(index) }
                     )
@@ -2488,8 +2549,8 @@ private fun DevicePhotoViewer(
             // The current item's name, bottom centre; it fades with the chrome.
             AnimatedVisibility(
                 visible = uiVisible,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = motionEnter(durationMillis = Motion.Standard),
+                exit = motionExit(),
                 modifier = Modifier.align(Alignment.BottomCenter)
             ) {
                 photos.getOrNull(currentIndex)?.let { current ->
@@ -2540,8 +2601,8 @@ internal fun ViewerTopBar(
 ) {
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(),
-        exit = fadeOut()
+        enter = motionEnter(durationMillis = Motion.Standard),
+        exit = motionExit()
     ) {
         TopAppBar(
             title = {
@@ -2617,14 +2678,20 @@ internal fun ViewerTopBar(
 /** The feed's `23 / 100` marker: plain text, no background, readable over any photo. */
 @Composable
 internal fun ViewerCounter(currentIndex: Int, total: Int, modifier: Modifier = Modifier) {
-    Text(
-        text = "${(currentIndex + 1).coerceAtMost(total)} / $total",
-        color = Color.White.copy(alpha = 0.9f),
-        fontSize = 9.sp,
-        fontWeight = FontWeight.Medium,
-        style = MaterialTheme.typography.labelSmall.copy(shadow = VIEWER_TEXT_SHADOW),
-        modifier = modifier.padding(end = 6.dp)
-    )
+    Crossfade(
+        targetState = (currentIndex + 1).coerceAtMost(total),
+        animationSpec = motionSpec(Motion.Fast),
+        modifier = modifier.padding(end = 6.dp),
+        label = "viewerCounter",
+    ) { shown ->
+        Text(
+            text = "$shown / $total",
+            color = Color.White.copy(alpha = 0.9f),
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Medium,
+            style = MaterialTheme.typography.labelSmall.copy(shadow = VIEWER_TEXT_SHADOW),
+        )
+    }
 }
 
 /** The name of the item on screen, bottom centre. */

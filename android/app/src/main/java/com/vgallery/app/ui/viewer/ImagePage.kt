@@ -161,8 +161,8 @@ fun ImagePage(
         // Image type indicator (top-left area, below status bar) — hides in immersive
         AnimatedVisibility(
             visible = showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()
@@ -196,8 +196,8 @@ fun ImagePage(
         // Aspect Ratio Quick-Toggle Button (Fit / Fill)
         AnimatedVisibility(
             visible = showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
@@ -210,20 +210,27 @@ fun ImagePage(
                     .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
-                Icon(
-                    imageVector = if (shouldZoom) Icons.Outlined.FitScreen else Icons.Outlined.Fullscreen,
-                    contentDescription = if (shouldZoom) "Fit to Screen" else "Fill Screen",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
-                )
+                // Fit ↔ fill: the glyph crossfades instead of snapping.
+                Crossfade(
+                    targetState = shouldZoom,
+                    animationSpec = motionSpec(Motion.Fast),
+                    label = "imageFitFillIcon",
+                ) { zoom ->
+                    Icon(
+                        imageVector = if (zoom) Icons.Outlined.FitScreen else Icons.Outlined.Fullscreen,
+                        contentDescription = if (zoom) "Fit to Screen" else "Fill Screen",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
 
         // Bottom info — hides in immersive
         AnimatedVisibility(
             visible = showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .navigationBarsPadding()

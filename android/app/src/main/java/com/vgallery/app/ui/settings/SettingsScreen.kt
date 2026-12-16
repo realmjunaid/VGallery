@@ -9,9 +9,27 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +94,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -125,6 +144,7 @@ import com.vgallery.app.ui.theme.Black
 import com.vgallery.app.ui.theme.Button
 import com.vgallery.app.ui.theme.ErrorRed
 import com.vgallery.app.ui.theme.LocalGalleryColors
+import com.vgallery.app.ui.theme.Motion
 import com.vgallery.app.ui.theme.OnAccent
 import com.vgallery.app.ui.theme.SurfaceElevated
 import com.vgallery.app.ui.theme.SurfaceVariant
@@ -134,7 +154,12 @@ import com.vgallery.app.ui.theme.TextPrimary
 import com.vgallery.app.ui.theme.TextSecondary
 import com.vgallery.app.ui.theme.Violet400
 import com.vgallery.app.ui.theme.Violet500
+import com.vgallery.app.ui.theme.animateEntrance
 import com.vgallery.app.ui.theme.galleryColors
+import com.vgallery.app.ui.theme.motionEnter
+import com.vgallery.app.ui.theme.motionExit
+import com.vgallery.app.ui.theme.motionSpec
+import com.vgallery.app.ui.theme.pressScale
 
 /** Which About page Settings is currently showing. */
 private enum class AboutPage { APP, DEVELOPER }
@@ -285,15 +310,22 @@ fun SettingsScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        text = when (page) {
-                            null -> "Settings"
-                            AboutPage.APP -> "About"
-                            AboutPage.DEVELOPER -> "About Developer"
-                        },
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary
-                    )
+                    // The title swaps with the page, so the name never lags behind it.
+                    Crossfade(
+                        targetState = page,
+                        animationSpec = motionSpec(Motion.Fast),
+                        label = "settingsTitle",
+                    ) { current ->
+                        Text(
+                            text = when (current) {
+                                null -> "Settings"
+                                AboutPage.APP -> "About"
+                                AboutPage.DEVELOPER -> "About Developer"
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                    }
                 },
                 navigationIcon = {
                     IconButton(onClick = { if (page == null) onBack() else page = null }) {
@@ -316,30 +348,36 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
         ) {
-            when (page) {
-                null -> SettingsMenu(
-                    updateSummary = updateSummary,
-                    autoCheckEnabled = autoCheckEnabled,
-                    onCheckNow = onCheckNow,
-                    onAutoCheckChange = onAutoCheckChange,
-                    onOpen = { page = it },
-                    appearance = appearance,
-                    onThemeModeChange = onThemeModeChange,
-                    onAccentChange = onAccentChange,
-                    onAmoledChange = onAmoledChange,
-                    onTrashClick = onTrashClick,
-                    groupSimilarFolders = groupSimilarFolders,
-                    onGroupSimilarFoldersChange = onGroupSimilarFoldersChange,
-                    autoplaySeconds = autoplaySeconds,
-                    onAutoplaySecondsChange = onAutoplaySecondsChange,
-                    videoSeekSkipSeconds = videoSeekSkipSeconds,
-                    onVideoSeekSkipSecondsChange = onVideoSeekSkipSecondsChange,
-                    onExportBackup = onExportBackup,
-                    onImportBackup = onImportBackup,
-                    onOpenTeleDrive = { teleDriveOpen = true },
-                )
-                AboutPage.APP -> AboutAppPage()
-                AboutPage.DEVELOPER -> AboutDeveloperPage(onOpenLink = onOpenLink)
+            // Each page fades and lifts into place; keyed on the page, so it replays only
+            // when the page actually changes, never on a preference refresh.
+            key(page) {
+                androidx.compose.foundation.layout.Box(Modifier.animateEntrance()) {
+                    when (page) {
+                        null -> SettingsMenu(
+                            updateSummary = updateSummary,
+                            autoCheckEnabled = autoCheckEnabled,
+                            onCheckNow = onCheckNow,
+                            onAutoCheckChange = onAutoCheckChange,
+                            onOpen = { page = it },
+                            appearance = appearance,
+                            onThemeModeChange = onThemeModeChange,
+                            onAccentChange = onAccentChange,
+                            onAmoledChange = onAmoledChange,
+                            onTrashClick = onTrashClick,
+                            groupSimilarFolders = groupSimilarFolders,
+                            onGroupSimilarFoldersChange = onGroupSimilarFoldersChange,
+                            autoplaySeconds = autoplaySeconds,
+                            onAutoplaySecondsChange = onAutoplaySecondsChange,
+                            videoSeekSkipSeconds = videoSeekSkipSeconds,
+                            onVideoSeekSkipSecondsChange = onVideoSeekSkipSecondsChange,
+                            onExportBackup = onExportBackup,
+                            onImportBackup = onImportBackup,
+                            onOpenTeleDrive = { teleDriveOpen = true },
+                        )
+                        AboutPage.APP -> AboutAppPage()
+                        AboutPage.DEVELOPER -> AboutDeveloperPage(onOpenLink = onOpenLink)
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(32.dp))
@@ -416,16 +454,23 @@ private fun SettingsMenu(
         }
 
         // Meaningless on a light background, so it is only offered where it does something.
-        if (appearance.mode != ThemeMode.LIGHT) {
-            HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+        // It slides in/out with the mode instead of appearing between two frames.
+        AnimatedVisibility(
+            visible = appearance.mode != ThemeMode.LIGHT,
+            enter = motionEnter(expandVertically = true),
+            exit = motionExit(shrinkVertically = true),
+        ) {
+            Column {
+                HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
 
-            SettingsSwitchItem(
-                icon = Icons.Outlined.DarkMode,
-                title = "Pure black",
-                subtitle = "AMOLED: the darkest background the screen can draw",
-                checked = appearance.amoledBlack,
-                onCheckedChange = onAmoledChange
-            )
+                SettingsSwitchItem(
+                    icon = Icons.Outlined.DarkMode,
+                    title = "Pure black",
+                    subtitle = "AMOLED: the darkest background the screen can draw",
+                    checked = appearance.amoledBlack,
+                    onCheckedChange = onAmoledChange
+                )
+            }
         }
     }
 
@@ -594,12 +639,27 @@ private fun ThemeModeRow(selected: ThemeMode, onSelect: (ThemeMode) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         ThemeMode.entries.forEach { mode ->
             val active = mode == selected
+            val interactionSource = remember { MutableInteractionSource() }
+            val background by animateColorAsState(
+                targetValue = if (active) Violet500 else SurfaceElevated,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "themeModeBackground",
+            )
+            val textColor by animateColorAsState(
+                targetValue = if (active) OnAccent else TextSecondary,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "themeModeText",
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RectangleShape)
-                    .background(if (active) Violet500 else SurfaceElevated)
-                    .clickable { onSelect(mode) }
+                    .pressScale(interactionSource, pressedScale = 0.97f)
+                    .background(background)
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = LocalIndication.current,
+                    ) { onSelect(mode) }
                     .semantics(mergeDescendants = true) {
                         contentDescription = "${mode.label()} theme"
                         this.selected = active
@@ -610,7 +670,7 @@ private fun ThemeModeRow(selected: ThemeMode, onSelect: (ThemeMode) -> Unit) {
                 Text(
                     text = mode.label(),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (active) OnAccent else TextSecondary,
+                    color = textColor,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
                 )
             }
@@ -629,24 +689,51 @@ private fun AccentRow(selected: AccentChoice, onSelect: (AccentChoice) -> Unit) 
         AccentChoice.entries.forEach { choice ->
             val palette = galleryColors(dark = dark, amoled = true, accent = choice)
             val active = choice == selected
+            val interactionSource = remember { MutableInteractionSource() }
+            // The selected dot grows its ring and the tick pops in - colour alone is not
+            // enough on a dot that is already the accent colour.
+            val borderWidth by animateDpAsState(
+                targetValue = if (active) 2.dp else 1.dp,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "accentRingWidth",
+            )
+            val borderColor by animateColorAsState(
+                targetValue = if (active) TextPrimary else TextDisabled,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "accentRingColor",
+            )
             Box(
                 modifier = Modifier
                     .size(30.dp)
+                    .pressScale(interactionSource, pressedScale = 0.9f)
                     .clip(RectangleShape)
                     .background(palette.accent)
                     .border(
-                        width = if (active) 2.dp else 1.dp,
-                        color = if (active) TextPrimary else TextDisabled,
+                        width = borderWidth,
+                        color = borderColor,
                         shape = RectangleShape
                     )
-                    .clickable { onSelect(choice) }
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = LocalIndication.current,
+                    ) { onSelect(choice) }
                     .semantics(mergeDescendants = true) {
                         contentDescription = "${choice.label()} accent"
                         this.selected = active
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (active) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = active,
+                    enter = fadeIn(motionSpec(Motion.Fast)) + scaleIn(
+                        initialScale = 0.6f,
+                        animationSpec = motionSpec(Motion.Fast),
+                    ),
+                    exit = fadeOut(motionSpec(Motion.Fast)) + scaleOut(
+                        targetScale = 0.6f,
+                        animationSpec = motionSpec(Motion.Fast),
+                    ),
+                ) {
                     Icon(
                         imageVector = Icons.Filled.Check,
                         contentDescription = null,
@@ -888,10 +975,21 @@ private fun SettingsSwitchItem(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressedBackground by animateColorAsState(
+        targetValue = if (pressed) SurfaceElevated.copy(alpha = 0.55f) else Color.Transparent,
+        animationSpec = motionSpec(Motion.Fast),
+        label = "rowPressedBackground",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .background(pressedBackground)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+            ) { onCheckedChange(!checked) }
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -973,14 +1071,16 @@ private fun SettingsStepperItem(
                 modifier = Modifier.size(20.dp)
             )
         }
-        Text(
-            text = value,
-            fontSize = 14.sp, lineHeight = 18.sp,
-            color = TextPrimary,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.widthIn(min = 34.dp)
-        )
+        Crossfade(targetState = value, animationSpec = motionSpec(Motion.Standard), label = "stepperValue") { text ->
+            Text(
+                text = text,
+                fontSize = 14.sp, lineHeight = 18.sp,
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(min = 34.dp)
+            )
+        }
         IconButton(
             onClick = onIncrease,
             enabled = canIncrease,
@@ -1003,11 +1103,29 @@ private fun SettingsClickItem(
     subtitle: String,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressedBackground by animateColorAsState(
+        targetValue = if (pressed) SurfaceElevated.copy(alpha = 0.55f) else Color.Transparent,
+        animationSpec = motionSpec(Motion.Fast),
+        label = "rowPressedBackground",
+    )
+    // The chevron leans into the tap, the way a real affordance would.
+    val chevronShift by animateDpAsState(
+        targetValue = if (pressed) 3.dp else 0.dp,
+        animationSpec = motionSpec(Motion.Fast),
+        label = "chevronShift",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RectangleShape)
-            .clickable(onClick = onClick)
+            .background(pressedBackground)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1034,7 +1152,9 @@ private fun SettingsClickItem(
             imageVector = Icons.Outlined.ChevronRight,
             contentDescription = null,
             tint = TextDisabled,
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier
+                .offset(x = chevronShift)
+                .size(20.dp)
         )
     }
 }
@@ -1062,59 +1182,65 @@ private fun TagFoldersSettingsSection(
                 showCreate = true
             },
         )
-        if (tags.isNotEmpty()) {
-            HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
-            tags.forEachIndexed { index, tag ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Label,
-                        contentDescription = null,
-                        tint = Violet400,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = tag.name,
-                            fontSize = 14.sp, lineHeight = 18.sp,
-                            color = TextPrimary,
+        AnimatedVisibility(
+            visible = tags.isNotEmpty(),
+            enter = motionEnter(expandVertically = true),
+            exit = motionExit(shrinkVertically = true),
+        ) {
+            Column {
+                HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
+                tags.forEachIndexed { index, tag ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Label,
+                            contentDescription = null,
+                            tint = Violet400,
+                            modifier = Modifier.size(22.dp),
                         )
-                        Text(
-                            text = when {
-                                tag.isEmpty -> "Empty — add media from Gallery"
-                                else -> {
-                                    val parts = buildList {
-                                        if (tag.folderNames.isNotEmpty()) {
-                                            add("${tag.folderNames.size} folder${if (tag.folderNames.size == 1) "" else "s"}")
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tag.name,
+                                fontSize = 14.sp, lineHeight = 18.sp,
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = when {
+                                    tag.isEmpty -> "Empty — add media from Gallery"
+                                    else -> {
+                                        val parts = buildList {
+                                            if (tag.folderNames.isNotEmpty()) {
+                                                add("${tag.folderNames.size} folder${if (tag.folderNames.size == 1) "" else "s"}")
+                                            }
+                                            if (tag.mediaUris.isNotEmpty()) {
+                                                add("${tag.mediaUris.size} item${if (tag.mediaUris.size == 1) "" else "s"}")
+                                            }
                                         }
-                                        if (tag.mediaUris.isNotEmpty()) {
-                                            add("${tag.mediaUris.size} item${if (tag.mediaUris.size == 1) "" else "s"}")
-                                        }
+                                        parts.joinToString(" · ")
                                     }
-                                    parts.joinToString(" · ")
-                                }
-                            },
-                            fontSize = 11.sp, lineHeight = 15.sp,
-                            color = TextMuted,
-                        )
+                                },
+                                fontSize = 11.sp, lineHeight = 15.sp,
+                                color = TextMuted,
+                            )
+                        }
+                        IconButton(onClick = {
+                            draftName = tag.name
+                            renameTarget = tag
+                        }) {
+                            Icon(Icons.Outlined.Edit, contentDescription = "Rename", tint = TextSecondary)
+                        }
+                        IconButton(onClick = { deleteTarget = tag }) {
+                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete", tint = TextSecondary)
+                        }
                     }
-                    IconButton(onClick = {
-                        draftName = tag.name
-                        renameTarget = tag
-                    }) {
-                        Icon(Icons.Outlined.Edit, contentDescription = "Rename", tint = TextSecondary)
+                    if (index < tags.lastIndex) {
+                        HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
                     }
-                    IconButton(onClick = { deleteTarget = tag }) {
-                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete", tint = TextSecondary)
-                    }
-                }
-                if (index < tags.lastIndex) {
-                    HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)
                 }
             }
         }

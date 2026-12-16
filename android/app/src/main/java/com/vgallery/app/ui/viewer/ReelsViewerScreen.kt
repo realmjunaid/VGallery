@@ -119,8 +119,8 @@ fun ReelsViewerScreen(
         // Back button (hide in immersive)
         AnimatedVisibility(
             visible = uiState.showControls,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = motionEnter(),
+            exit = motionExit(),
             modifier = Modifier
                 .statusBarsPadding()
                 .padding(top = 8.dp, start = 4.dp)
@@ -146,7 +146,7 @@ private fun LoadingContent() {
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.animateEntrance()) {
             CircularProgressIndicator(
                 color = Violet500,
                 strokeWidth = 3.dp,
@@ -177,7 +177,7 @@ private fun ErrorContent(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.animateEntrance()) {
             Icon(
                 imageVector = Icons.Outlined.ErrorOutline,
                 contentDescription = null,
@@ -283,8 +283,8 @@ private fun ReelsContent(
         // Media counter (hide in immersive)
         AnimatedVisibility(
             visible = uiState.showControls,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = motionEnter(),
+            exit = motionExit(),
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
@@ -295,13 +295,19 @@ private fun ReelsContent(
                     shape = MaterialTheme.shapes.small,
                     color = Color.Black.copy(alpha = 0.5f)
                 ) {
-                    Text(
-                        text = "${uiState.currentIndex + 1} / ${uiState.mediaItems.size}",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                    Crossfade(
+                        targetState = uiState.currentIndex,
+                        animationSpec = motionSpec(Motion.Fast),
+                        label = "reelsCounter",
+                    ) { index ->
+                        Text(
+                            text = "${index + 1} / ${uiState.mediaItems.size}",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }

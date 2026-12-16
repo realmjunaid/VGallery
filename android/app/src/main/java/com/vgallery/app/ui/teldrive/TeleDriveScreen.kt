@@ -8,11 +8,25 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,6 +86,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -91,6 +106,7 @@ import com.vgallery.app.ui.theme.Black
 import com.vgallery.app.ui.theme.Button
 import com.vgallery.app.ui.theme.ErrorRed
 import com.vgallery.app.ui.theme.IconButton
+import com.vgallery.app.ui.theme.Motion
 import com.vgallery.app.ui.theme.OnAccent
 import com.vgallery.app.ui.theme.SurfaceElevated
 import com.vgallery.app.ui.theme.SurfaceVariant
@@ -101,14 +117,33 @@ import com.vgallery.app.ui.theme.TextPrimary
 import com.vgallery.app.ui.theme.TextSecondary
 import com.vgallery.app.ui.theme.Violet400
 import com.vgallery.app.ui.theme.Violet500
+import com.vgallery.app.ui.theme.animateEntrance
+import com.vgallery.app.ui.theme.motionAnimateItem
+import com.vgallery.app.ui.theme.motionEnabled
+import com.vgallery.app.ui.theme.motionEnter
+import com.vgallery.app.ui.theme.motionExit
+import com.vgallery.app.ui.theme.motionSpec
+import com.vgallery.app.ui.theme.pressScale
+import com.vgallery.app.ui.theme.rememberLastNonNull
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 
 private enum class TeleDriveTab(val label: String, val kind: String) {
     PHOTOS("Photos", "image"),
     VIDEOS("Videos", "video"),
+}
+
+/** The grid's identity - what is shown, and how deep, which decides the transition direction. */
+private data class DriveLocation(
+    val tab: TeleDriveTab,
+    val folder: String,
+    val tagId: String?,
+) {
+    /** Deeper folders and later tabs are "forward": going there slides in from the right. */
+    val depth: Int get() = folder.count { it == '/' } * TeleDriveTab.entries.size + tab.ordinal
 }
 
 /**
@@ -140,6 +175,9 @@ fun TeleDriveScreen(
     var tagId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<DriveEntry?>(null) }
     var confirmClearCache by remember { mutableStateOf(false) }
+    // The in-app viewer overlay: the tapped entry's id (so a reshuffled list or a restored
+    // process still opens that entry), or null when closed. Saved across rotations.
+    var viewerEntryId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) viewModel.uploadUris(uris, folder)
@@ -149,6 +187,10 @@ fun TeleDriveScreen(
     }
 
     LaunchedEffect(Unit) { viewModel.start() }
+
+    // Polling lives with the composition: it stops when the screen leaves, while the index
+    // itself stays live from the repository (an upload or delete shows up immediately).
+    LaunchedEffect(Unit) { viewModel.pollIndex().collect {} }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -233,12 +275,29 @@ fun TeleDriveScreen(
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             // Banners first: after the full-size grid (or connect card) they would be laid
-            // out in zero remaining height and never seen.
-            error?.let { message ->
-                ErrorBanner(message = message, onDismiss = viewModel::clearError)
+            // out in zero remaining height and never seen. They expand in and shrink away
+            // instead of popping; the last message is kept so the exit still has text.
+            val lastError = rememberLastNonNull(error)
+            val errorMessage = error ?: lastError
+            AnimatedVisibility(
+                visible = error != null,
+                enter = motionEnter(expandVertically = true),
+                exit = motionExit(shrinkVertically = true),
+            ) {
+                errorMessage?.let { message ->
+                    ErrorBanner(message = message, onDismiss = viewModel::clearError)
+                }
             }
-            indexWarning?.let { message ->
-                ErrorBanner(message = message, onDismiss = viewModel::clearIndexWarning)
+            val lastWarning = rememberLastNonNull(indexWarning)
+            val warningMessage = indexWarning ?: lastWarning
+            AnimatedVisibility(
+                visible = indexWarning != null,
+                enter = motionEnter(expandVertically = true),
+                exit = motionExit(shrinkVertically = true),
+            ) {
+                warningMessage?.let { message ->
+                    ErrorBanner(message = message, onDismiss = viewModel::clearIndexWarning)
+                }
             }
             if (auth !is TelegramClient.AuthState.Ready) {
                 ConnectCard(
@@ -268,50 +327,88 @@ fun TeleDriveScreen(
                     onSelect = { tagId = it },
                 )
                 Spacer(Modifier.height(4.dp))
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 104.dp),
+                // The grid follows folder, tab and tag as one animated surface: a folder opens
+                // with a small forward slide, going back reverses it. Keyed on those three only,
+                // so the index poll never replays the transition.
+                val motion = motionEnabled()
+                val enterSpec: FiniteAnimationSpec<Float> = if (motion) Motion.enter() else snap()
+                val exitSpec: FiniteAnimationSpec<Float> = if (motion) Motion.exit() else snap()
+                val enterOffsetSpec: FiniteAnimationSpec<IntOffset> = if (motion) Motion.enter() else snap()
+                val exitOffsetSpec: FiniteAnimationSpec<IntOffset> = if (motion) Motion.exit() else snap()
+                AnimatedContent(
+                    targetState = DriveLocation(tab = tab, folder = folder, tagId = tagId),
+                    transitionSpec = {
+                        val forward = targetState.depth >= initialState.depth
+                        val enter = fadeIn(enterSpec) +
+                            slideInHorizontally(enterOffsetSpec) { if (forward) it / 10 else -it / 10 }
+                        val exit = fadeOut(exitSpec) +
+                            slideOutHorizontally(exitOffsetSpec) { if (forward) -it / 10 else it / 10 }
+                        (enter togetherWith exit).using(SizeTransform(clip = false))
+                    },
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    val subfolders = folderChildren(index, folder)
-                    val entries = viewModel.entries(folder, tab.kind, tagId)
-                    if (folder != "/") {
-                        item(key = "up") {
-                            FolderTile(name = "Up", icon = Icons.AutoMirrored.Outlined.ArrowBack) {
-                                folder = parentFolder(folder)
+                    label = "driveGrid",
+                ) { location ->
+                    // One list, read once: the grid and the viewer must show exactly the same
+                    // items (same folder, tab kind and tag filter, same order).
+                    val subfolders = folderChildren(index, location.folder)
+                    val entries = viewModel.entries(location.folder, location.tab.kind, location.tagId)
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 104.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (location.folder != "/") {
+                            item(key = "up") {
+                                FolderTile(
+                                    name = "Up",
+                                    icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                                    modifier = motionAnimateItem(),
+                                ) {
+                                    folder = parentFolder(location.folder)
+                                }
                             }
                         }
-                    }
-                    items(subfolders, key = { "folder:$it" }) { path ->
-                        FolderTile(
-                            name = folderParts(path).lastOrNull() ?: path,
-                            cover = { viewModel.folderCover(path) },
-                            cacheGeneration = cacheGeneration,
-                        ) { folder = path }
-                    }
-                    items(entries, key = { it.id }) { entry ->
-                        MediaTile(
-                            entry = entry,
-                            cacheGeneration = cacheGeneration,
-                            thumbnail = { viewModel.thumbnail(entry) },
-                            onOpen = { viewModel.open(entry) },
-                            onDelete = { deleteTarget = entry },
-                        )
-                    }
-                    if (subfolders.isEmpty() && entries.isEmpty()) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            EmptyLibrary()
+                        items(subfolders, key = { "folder:$it" }) { path ->
+                            FolderTile(
+                                name = folderParts(path).lastOrNull() ?: path,
+                                cover = { viewModel.folderCover(path) },
+                                cacheGeneration = cacheGeneration,
+                                modifier = motionAnimateItem(),
+                            ) { folder = path }
                         }
-                    }
-                    // Captured: the item content composes in a later frame, when `progress`
-                    // may already be null again (the transfer finished) - `progress!!` there
-                    // would crash. The snapshot value is what this item was built for.
-                    val currentProgress = progress
-                    if (currentProgress != null) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            ProgressBar(currentProgress)
+                        items(entries, key = { it.id }) { entry ->
+                            MediaTile(
+                                entry = entry,
+                                cacheGeneration = cacheGeneration,
+                                thumbnail = { viewModel.thumbnail(entry) },
+                                modifier = motionAnimateItem(),
+                                onOpen = {
+                                    // Photos and videos open the in-app viewer over the grid;
+                                    // everything else keeps the download + system chooser path.
+                                    if (entry.kind == "image" || entry.kind == "video") {
+                                        viewerEntryId = entry.id
+                                    } else {
+                                        viewModel.open(entry)
+                                    }
+                                },
+                                onDelete = { deleteTarget = entry },
+                            )
+                        }
+                        if (subfolders.isEmpty() && entries.isEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                EmptyLibrary()
+                            }
+                        }
+                        // Captured: the item content composes in a later frame, when `progress`
+                        // may already be null again (the transfer finished) - `progress!!` there
+                        // would crash. The snapshot value is what this item was built for.
+                        val currentProgress = progress
+                        if (currentProgress != null) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                ProgressBar(currentProgress)
+                            }
                         }
                     }
                 }
@@ -371,6 +468,19 @@ fun TeleDriveScreen(
                     Text("Cancel", color = TextSecondary)
                 }
             },
+        )
+    }
+
+    // The in-app viewer over the grid: exactly the list the grid shows (current folder, tab
+    // kind and tag filter, in grid order), starting at the tapped entry. An entry that is gone
+    // from the index opens an empty viewer that reports it and closes.
+    viewerEntryId?.let { entryId ->
+        val viewerEntries = viewModel.entries(folder, tab.kind, tagId)
+        val start = viewerEntries.indexOfFirst { it.id == entryId }
+        TeleDriveViewer(
+            entries = if (start >= 0) viewerEntries else emptyList(),
+            startIndex = start.coerceAtLeast(0),
+            onDismiss = { viewerEntryId = null },
         )
     }
 }
@@ -476,17 +586,32 @@ private fun ConnectCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TeleDriveLoginMode.entries.forEach { option ->
                     val active = option == mode
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val background by animateColorAsState(
+                        targetValue = if (active) Violet500 else SurfaceElevated,
+                        animationSpec = motionSpec(Motion.Standard),
+                        label = "loginModeBackground",
+                    )
+                    val textColor by animateColorAsState(
+                        targetValue = if (active) OnAccent else TextSecondary,
+                        animationSpec = motionSpec(Motion.Standard),
+                        label = "loginModeText",
+                    )
                     Box(
                         modifier = Modifier
                             .width(96.dp)
-                            .background(if (active) Violet500 else SurfaceElevated)
-                            .clickable { mode = option }
+                            .pressScale(interactionSource, pressedScale = 0.96f)
+                            .background(background)
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = LocalIndication.current,
+                            ) { mode = option }
                             .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = if (option == TeleDriveLoginMode.PHONE) "Phone" else "QR code",
-                            color = if (active) OnAccent else TextSecondary,
+                            color = textColor,
                             fontSize = 12.sp,
                         )
                     }
@@ -602,17 +727,32 @@ private fun TabRow(selected: TeleDriveTab, onSelect: (TeleDriveTab) -> Unit) {
     ) {
         TeleDriveTab.entries.forEach { tab ->
             val active = tab == selected
+            val interactionSource = remember { MutableInteractionSource() }
+            val background by animateColorAsState(
+                targetValue = if (active) Violet500 else SurfaceElevated,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "tabBackground",
+            )
+            val textColor by animateColorAsState(
+                targetValue = if (active) OnAccent else TextSecondary,
+                animationSpec = motionSpec(Motion.Standard),
+                label = "tabText",
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .background(if (active) Violet500 else SurfaceElevated)
-                    .clickable { onSelect(tab) }
+                    .pressScale(interactionSource, pressedScale = 0.97f)
+                    .background(background)
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = LocalIndication.current,
+                    ) { onSelect(tab) }
                     .padding(vertical = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = tab.label,
-                    color = if (active) OnAccent else TextSecondary,
+                    color = textColor,
                     fontSize = 13.sp,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                 )
@@ -672,16 +812,37 @@ private fun TagChips(tags: List<DriveTag>, selected: String?, onSelect: (String?
 
 @Composable
 private fun Chip(label: String, active: Boolean, onClick: () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val background by animateColorAsState(
+        targetValue = if (active) Violet500 else Color.Transparent,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "chipBackground",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (active) Violet500 else SurfaceElevated,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "chipBorder",
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (active) OnAccent else TextSecondary,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "chipText",
+    )
     Box(
         modifier = Modifier
-            .background(if (active) Violet500 else Color.Transparent)
-            .border(1.dp, if (active) Violet500 else SurfaceElevated)
-            .clickable(onClick = onClick)
+            .pressScale(interactionSource, pressedScale = 0.95f)
+            .background(background)
+            .border(1.dp, borderColor)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         Text(
             text = label,
-            color = if (active) OnAccent else TextSecondary,
+            color = textColor,
             fontSize = 11.sp,
         )
     }
@@ -694,6 +855,7 @@ private fun MediaTile(
     thumbnail: suspend () -> File?,
     onOpen: () -> Unit,
     onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     // Keyed on the cache generation too: after Clear cache every tile downloads again.
     val thumb by produceState<File?>(
@@ -701,8 +863,15 @@ private fun MediaTile(
         entry.id,
         cacheGeneration,
     ) { value = thumbnail() }
-    Column(Modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().aspectRatio(1f).background(SurfaceVariant)) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Column(modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .pressScale(interactionSource, pressedScale = 0.97f)
+                .background(SurfaceVariant)
+        ) {
             val local = thumb
             if (local != null) {
                 AsyncImage(
@@ -719,7 +888,13 @@ private fun MediaTile(
                     modifier = Modifier.align(Alignment.Center).size(30.dp),
                 )
             }
-            Box(Modifier.matchParentSize().clickable(onClick = onOpen))
+            Box(
+                Modifier.matchParentSize().clickable(
+                    interactionSource = interactionSource,
+                    indication = LocalIndication.current,
+                    onClick = onOpen,
+                )
+            )
             if (entry.kind == "video") {
                 Box(
                     Modifier
@@ -762,6 +937,7 @@ private fun FolderTile(
     icon: androidx.compose.ui.graphics.vector.ImageVector = Icons.Outlined.Folder,
     cover: (suspend () -> File?)? = null,
     cacheGeneration: Int = 0,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val coverFile by produceState<File?>(
@@ -769,7 +945,17 @@ private fun FolderTile(
         name,
         cacheGeneration,
     ) { value = cover?.invoke() }
-    Column(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Column(
+        modifier
+            .fillMaxWidth()
+            .pressScale(interactionSource, pressedScale = 0.97f)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
+    ) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(1f).background(SurfaceVariant),
             contentAlignment = Alignment.Center,
@@ -810,7 +996,10 @@ private fun FolderTile(
 @Composable
 private fun EmptyLibrary() {
     Column(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateEntrance()
+            .padding(vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text("Nothing here yet.", color = TextSecondary, fontSize = 13.sp)
@@ -845,8 +1034,15 @@ private fun ProgressBar(progress: com.vgallery.app.data.telegram.TeleDriveProgre
             }
         }
         Spacer(Modifier.height(4.dp))
+        // The bar glides between transfer ticks instead of jumping: a quick tween, far
+        // shorter than the gaps between updates, so it never lags behind.
+        val animatedFraction by animateFloatAsState(
+            targetValue = fraction,
+            animationSpec = motionSpec(Motion.Fast),
+            label = "driveProgress",
+        )
         LinearProgressIndicator(
-            progress = { fraction },
+            progress = { animatedFraction },
             color = Violet500,
             trackColor = SurfaceElevated,
             modifier = Modifier.fillMaxWidth().height(3.dp),

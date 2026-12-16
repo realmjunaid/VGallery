@@ -2,7 +2,6 @@ package com.vgallery.app.navigation
 
 import android.net.Uri
 import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -15,6 +14,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.vgallery.app.ui.main.MainScaffold
 import com.vgallery.app.ui.settings.SettingsScreen
+import com.vgallery.app.ui.theme.Motion
 import com.vgallery.app.ui.trash.TrashScreen
 import com.vgallery.app.ui.viewer.FolderMediaGridScreen
 import com.vgallery.app.ui.viewer.ReelsViewerScreen
@@ -166,10 +166,21 @@ fun VGalleryNavGraph(
     NavHost(
         navController = navController,
         startDestination = Routes.HOME,
-        enterTransition = { fadeIn(animationSpec = tween(300)) + slideInHorizontally(initialOffsetX = { it / 4 }) },
-        exitTransition = { fadeOut(animationSpec = tween(300)) },
-        popEnterTransition = { fadeIn(animationSpec = tween(300)) + slideInHorizontally(initialOffsetX = { -it / 4 }) },
-        popExitTransition = { fadeOut(animationSpec = tween(300)) + slideOutHorizontally(targetOffsetX = { it / 4 }) }
+        // Same motion language as the rest of the app: a soft fade with a short slide,
+        // slightly slower than an in-screen change because a whole destination moves.
+        enterTransition = {
+            fadeIn(animationSpec = Motion.enter(Motion.Slow)) +
+                slideInHorizontally(animationSpec = Motion.enter(Motion.Slow), initialOffsetX = { it / 4 })
+        },
+        exitTransition = { fadeOut(animationSpec = Motion.exit(Motion.Standard)) },
+        popEnterTransition = {
+            fadeIn(animationSpec = Motion.enter(Motion.Slow)) +
+                slideInHorizontally(animationSpec = Motion.enter(Motion.Slow), initialOffsetX = { -it / 4 })
+        },
+        popExitTransition = {
+            fadeOut(animationSpec = Motion.exit(Motion.Standard)) +
+                slideOutHorizontally(animationSpec = Motion.exit(Motion.Standard), targetOffsetX = { it / 4 })
+        }
     ) {
         composable(Routes.HOME) { entry ->
             screens.Home(

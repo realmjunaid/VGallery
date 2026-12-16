@@ -7,7 +7,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
   <a href="https://github.com/realmjunaid/VGallery/releases/latest">
     <img src="https://img.shields.io/badge/Download-Android_APK-7C3AED?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK">
   </a>
-  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.3.2-windows">
+  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.4.0">
     <img src="https://img.shields.io/badge/Download-Windows_Setup-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer">
   </a>
 </p>
@@ -15,7 +15,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 <p>
   <img src="https://img.shields.io/badge/Android-9.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 9.0+">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/Android-1.2.13-7C3AED" alt="Android 1.2.13">
+  <img src="https://img.shields.io/badge/Android-1.4.0-7C3AED" alt="Android 1.4.0">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License">
   <img src="https://img.shields.io/badge/Offline-First-22c55e" alt="Offline First">
 </p>
@@ -34,7 +34,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 - **Themes** — System / Dark / Light + accent colours + pure black AMOLED.
 - **Private by design** — nothing leaves your device. No ads, no analytics.
 
-## 📱 Android highlights (1.2.13)
+## 📱 Android highlights (1.4.0)
 
 ### Gallery
 - Edge-to-edge glass chrome (no double status-bar gap)
@@ -65,16 +65,16 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 ## 📥 Download & Install
 
 ### Android
-1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.2.13**)
-2. Download `vgallery_v1.2.13-release.apk`
+1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.4.0**)
+2. Download `vgallery_v1.4.0-arm64-v8a-release.apk` (or the `armeabi-v7a` one for older phones)
 3. Install and allow photo access (and notifications if you want download progress in the shade). Requires **Android 9+**.
 
 ### Windows
-**Recommended:** Download the installer from the [Windows release](https://github.com/realmjunaid/VGallery/releases/tag/v1.3.2-windows)
+**Recommended:** Download the installer from the [latest release](https://github.com/realmjunaid/VGallery/releases/latest)
 
-Download `VGallery_1.3.2_x64-setup.exe`, run it, and VGallery opens. Requires **Windows 10/11** with WebView2 (already on most systems).
+Download `VGallery_1.4.0_x64-setup.exe`, run it, and VGallery opens. Requires **Windows 10/11** with WebView2 (already on most systems).
 
-> **Note:** Windows is at version **1.3.2** — gallery, browser hub, extensions, popup windows, TeleDrive (Telegram library), downloads, tags and backup. Later updates install inside the app (Settings → Check for updates) and restart it. No separate setup to run.
+> **Note:** Both platforms are at version **1.4.0** — TeleDrive now opens media in the same viewer/player as local files (vertical feed, streaming, controls), the PC ↔ phone index sync is reliable and near-real-time, and the whole UI has a consistent motion system.
 
 If you prefer a portable build or the source, build it yourself (see below).
 
@@ -110,14 +110,14 @@ npm install
 npx tauri build
 ```
 The installer will be in:
-`windows\src-tauri\target\release\bundle\nsis\VGallery_1.3.2_x64-setup.exe`
+`windows\src-tauri\target\release\bundle\nsis\VGallery_1.4.0_x64-setup.exe`
 
 ### Android
 ```bash
 cd android
 ./gradlew :app:assembleRelease
 ```
-APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.2.13-release.apk`).
+APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.4.0-arm64-v8a-release.apk`).
 
 ## 📄 License
 

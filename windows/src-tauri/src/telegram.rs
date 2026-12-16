@@ -43,8 +43,13 @@ const RETRY_ATTEMPTS: usize = 4;
 const FLOOD_WAIT_CAP_SECS: u64 = 60;
 /// Leftover upload part files older than this are removed on the next upload.
 const UPLOAD_PART_TTL_SECS: u64 = 60 * 60;
-const STREAM_CHUNK: i32 = 1024 * 1024;
+/// grammers-client asserts chunk sizes in `MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE` (512 KiB), so
+/// asking for more would panic inside the stream handler at runtime.
+const STREAM_CHUNK: i32 = 512 * 1024;
 const STREAM_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// A plain GET of an image (an `<img>` sends no Range) is served whole when the
+/// indexed file fits: a windowed 206 response would truncate the picture.
+const IMAGE_FULL_MAX_BYTES: u64 = 40 * 1024 * 1024;
 const CACHE_THUMB_DIR: &str = "teldrive-thumbs";
 const CACHE_MEDIA_DIR: &str = "teldrive-media";
 
@@ -246,6 +251,9 @@ struct TgInner {
 #[derive(Default)]
 pub struct TelegramState {
     inner: tokio::sync::Mutex<TgInner>,
+    /// Serializes index read-merge-write cycles (poll, save, upload, delete) so
+    /// two commands cannot merge the same remote copy and overwrite each other.
+    index_lock: tokio::sync::Mutex<()>,
 }
 
 fn valid_api_hash(hash: &str) -> bool {
@@ -792,29 +800,23 @@ async fn channel_candidates(client: &Client) -> Result<Vec<(i64, i64)>, String> 
     Ok(found)
 }
 
-/// True when the channel's newest messages already contain an index upload.
-async fn channel_has_index(client: &Client, peer: PeerRef) -> bool {
-    let mut messages = client.iter_messages(peer).limit(20);
-    while let Ok(Some(message)) = messages.next().await {
-        if let Some(grammers_client::media::Media::Document(document)) = message.media() {
-            if document.name() == Some(INDEX_FILE_NAME) {
-                return true;
+/// Finds the storage channel: the one whose newest index upload is the newest
+/// (so devices that see several "VGallery Drive" channels agree on one), then
+/// any with that title, so connecting never creates a duplicate while one exists.
+async fn find_channel(client: &Client) -> Result<Option<(i64, i64, String)>, String> {
+    let candidates = channel_candidates(client).await?;
+    let mut best: Option<(i32, i64, i64)> = None;
+    for (id, hash) in &candidates {
+        if let Ok(peer) = peer_of_channel(*id, *hash) {
+            if let Ok(Some(message)) = newest_index_message(client, peer).await {
+                if best.map_or(true, |(newest, _, _)| message.id() > newest) {
+                    best = Some((message.id(), *id, *hash));
+                }
             }
         }
     }
-    false
-}
-
-/// Finds the storage channel: one holding the index first, then any with that
-/// title, so connecting never creates a duplicate while one exists.
-async fn find_channel(client: &Client) -> Result<Option<(i64, i64, String)>, String> {
-    let candidates = channel_candidates(client).await?;
-    for (id, hash) in &candidates {
-        if let Ok(peer) = peer_of_channel(*id, *hash) {
-            if channel_has_index(client, peer).await {
-                return Ok(Some((*id, *hash, CHANNEL_TITLE.to_string())));
-            }
-        }
+    if let Some((_, id, hash)) = best {
+        return Ok(Some((id, hash, CHANNEL_TITLE.to_string())));
     }
     Ok(candidates
         .last()
@@ -1103,6 +1105,11 @@ pub struct DriveIndex {
     pub tags: Vec<DriveTag>,
     #[serde(default)]
     pub folders: Vec<DriveFolder>,
+    /// What `msgId`, `thumbMsgId` and `parts` mean: `"server"` is the MTProto
+    /// id shared with Android. A missing marker is a legacy index Android
+    /// migrates, so every Windows save must round-trip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_space: Option<String>,
 }
 
 const TOMBSTONE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -1125,18 +1132,34 @@ fn write_local_index(app: &AppHandle, index: &DriveIndex) -> Result<(), String> 
     write_atomic(&path, &text)
 }
 
-fn merge_by<T, K, F>(local: &mut Vec<T>, remote: Vec<T>, key: F, modified: impl Fn(&T) -> i64)
+/// Merges by key, keeping the newer copy. On an equal `modified` timestamp,
+/// `tie` decides whether the remote copy wins (it gets the remote and local
+/// items): a deleted tombstone must beat a live copy so a delete is never
+/// undone by another device's older state.
+fn merge_by<T, K, F, G>(
+    local: &mut Vec<T>,
+    remote: Vec<T>,
+    key: F,
+    modified: impl Fn(&T) -> i64,
+    tie: G,
+)
 where
     K: std::hash::Hash + Eq + Clone,
     F: Fn(&T) -> K,
+    G: Fn(&T, &T) -> bool,
 {
     let mut map: std::collections::HashMap<K, T> = local.drain(..).map(|item| (key(&item), item)).collect();
     for item in remote {
-        match map.get(&key(&item)) {
-            Some(current) if modified(current) >= modified(&item) => {}
-            _ => {
-                map.insert(key(&item), item);
+        let replace = match map.get(&key(&item)) {
+            Some(current) => {
+                let theirs = modified(&item);
+                let mine = modified(current);
+                theirs > mine || (theirs == mine && tie(&item, current))
             }
+            None => true,
+        };
+        if replace {
+            map.insert(key(&item), item);
         }
     }
     *local = map.into_values().collect();
@@ -1145,12 +1168,44 @@ where
 /// Keeps the newest version of every entry, tag and folder.
 fn merge_index(mut local: DriveIndex, remote: DriveIndex) -> DriveIndex {
     let cutoff = now_ms() - TOMBSTONE_TTL_MS;
-    merge_by(&mut local.entries, remote.entries, |e| e.id.clone(), |e| e.modified_at);
-    merge_by(&mut local.tags, remote.tags, |t| t.id.clone(), |t| t.modified_at);
-    merge_by(&mut local.folders, remote.folders, |f| f.path.clone(), |f| f.modified_at);
+    // A tombstone wins a tie: otherwise two devices with the same modifiedAt
+    // keep different copies (one deleted, one live) and diverge forever.
+    let tombstone_wins = |remote: &DriveEntry, local: &DriveEntry| remote.deleted && !local.deleted;
+    merge_by(
+        &mut local.entries,
+        remote.entries,
+        |e| e.id.clone(),
+        |e| e.modified_at,
+        tombstone_wins,
+    );
+    merge_by(
+        &mut local.tags,
+        remote.tags,
+        |t| t.id.clone(),
+        |t| t.modified_at,
+        |remote: &DriveTag, local: &DriveTag| remote.deleted && !local.deleted,
+    );
+    merge_by(
+        &mut local.folders,
+        remote.folders,
+        |f| f.path.clone(),
+        |f| f.modified_at,
+        |remote: &DriveFolder, local: &DriveFolder| remote.deleted && !local.deleted,
+    );
+    // Media tombstones age out; tag and folder tombstones are kept forever so a
+    // deleted tag/folder cannot resurrect from a device that still has it.
     local.entries.retain(|e| !e.deleted || e.modified_at >= cutoff);
-    local.tags.retain(|t| !t.deleted || t.modified_at >= cutoff);
-    local.folders.retain(|f| !f.deleted || f.modified_at >= cutoff);
+    // A missing idSpace marker means "legacy TDLib ids" to Android, so keep
+    // whichever side has one, preferring "server" when either claims it.
+    let local_marker = local.id_space.take();
+    let remote_marker = remote.id_space;
+    local.id_space = if local_marker.as_deref() == Some("server")
+        || remote_marker.as_deref() == Some("server")
+    {
+        Some("server".to_string())
+    } else {
+        local_marker.or(remote_marker)
+    };
     local.rev = local.rev.max(remote.rev);
     local.updated_at = local.updated_at.max(remote.updated_at);
     local
@@ -1234,6 +1289,9 @@ async fn newest_index_message(client: &Client, peer: PeerRef) -> Result<Option<M
 pub async fn tg_index_get(app: AppHandle) -> Result<DriveIndex, String> {
     let client = authorized_client(&app).await?;
     let (peer, _) = ensure_channel(&app).await?;
+    // The read-merge-write below must not interleave with a save.
+    let state = app.state::<TelegramState>();
+    let _guard = state.index_lock.lock().await;
     let mut index = read_local_index(&app);
     if let Some(message) = newest_index_message(&client, peer).await? {
         let mut config = load_config(&app);
@@ -1635,7 +1693,22 @@ pub async fn tg_upload(app: AppHandle, paths: Vec<String>, folder: String) -> Re
     Ok(saved)
 }
 
+/// Serializes an index save with every other index operation, then uploads it.
 async fn save_index_remote(
+    app: &AppHandle,
+    client: &Client,
+    peer: PeerRef,
+    index: DriveIndex,
+) -> Result<DriveIndex, String> {
+    let state = app.state::<TelegramState>();
+    let _guard = state.index_lock.lock().await;
+    save_index_remote_locked(app, client, peer, index).await
+}
+
+/// Merges, writes, uploads, pins and cleans up one index copy. Callers must
+/// hold `TelegramState::index_lock` when their own read-modify-write has to be
+/// atomic with this (see `tg_delete`).
+async fn save_index_remote_locked(
     app: &AppHandle,
     client: &Client,
     peer: PeerRef,
@@ -1644,17 +1717,23 @@ async fn save_index_remote(
     if index.version == 0 {
         index.version = 1;
     }
+    // The caller's object can be older than the local cache (a poll or another
+    // window wrote in between), so merge the cache in before anything else:
+    // saving a stale copy would drop those changes.
+    index = merge_index(read_local_index(app), index);
     // Merge whatever another device uploaded since our last sync, so two PCs
     // uploading at once do not clobber each other's files.
     let mut config = load_config(app);
-    let mut stale: Vec<i32> = config.index_msg_id.into_iter().collect();
-    if let Ok(Some(message)) = newest_index_message(client, peer).await {
+    // Only index messages whose content was really merged may be deleted;
+    // a concurrent device's copy is never touched.
+    let mut merged: Vec<i32> = config.index_msg_id.into_iter().collect();
+    if let Ok(Some(message)) = newest_index_message(client, peer.clone()).await {
         if config.index_msg_id != Some(message.id()) {
             if let Some(media) = message.media() {
                 if let Ok(bytes) = download_media_bytes(client, &media).await {
                     if let Ok(remote) = serde_json::from_slice::<DriveIndex>(&bytes) {
                         index = merge_index(index, remote);
-                        stale.push(message.id());
+                        merged.push(message.id());
                     }
                 }
             }
@@ -1687,13 +1766,28 @@ async fn save_index_remote(
         },
     )
     .await;
+    // The upload counts as done even if pinning failed, but the old copies are
+    // only deleted once the new one is confirmed pinned: otherwise a device
+    // that cannot find the index would start empty and overwrite the library.
+    let mut pinned = false;
+    for attempt in 0..5 {
+        if pinned_message_id(client, peer.clone()).await == Some(message.id()) {
+            pinned = true;
+            break;
+        }
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
     config.index_msg_id = Some(message.id());
     save_config(app, &config)?;
-    stale.sort_unstable();
-    stale.dedup();
-    stale.retain(|id| Some(*id) != config.index_msg_id);
-    if !stale.is_empty() {
-        let _ = delete_channel_messages(client, peer, stale).await;
+    if pinned {
+        merged.sort_unstable();
+        merged.dedup();
+        merged.retain(|id| Some(*id) != config.index_msg_id);
+        if !merged.is_empty() {
+            let _ = delete_channel_messages(client, peer, merged).await;
+        }
     }
     Ok(index)
 }
@@ -1821,6 +1915,10 @@ pub async fn tg_thumb(app: AppHandle, id: String) -> Result<String, String> {
 pub async fn tg_delete(app: AppHandle, ids: Vec<String>) -> Result<DriveIndex, String> {
     let client = authorized_client(&app).await?;
     let (peer, _) = ensure_channel(&app).await?;
+    // The tombstone write must be atomic with reading the index, or a
+    // concurrent save could resurrect the entry.
+    let state = app.state::<TelegramState>();
+    let guard = state.index_lock.lock().await;
     let mut index = read_local_index(&app);
     let mut messages = Vec::new();
     let mut thumbs = Vec::new();
@@ -1839,8 +1937,10 @@ pub async fn tg_delete(app: AppHandle, ids: Vec<String>) -> Result<DriveIndex, S
     }
     // Save the tombstones before deleting, so a failed save never leaves
     // entries pointing at removed messages.
-    let saved = save_index_remote(&app, &client, peer.clone(), index).await?;
+    let saved = save_index_remote_locked(&app, &client, peer.clone(), index).await?;
     messages.extend(unreferenced_thumb_ids(&saved, thumbs));
+    // The index is saved; the media deletes need no lock.
+    drop(guard);
     delete_channel_messages(&client, peer, messages).await?;
     Ok(saved)
 }
@@ -1992,6 +2092,51 @@ pub async fn stream_range(
     Ok(StreamPiece { bytes, start, total })
 }
 
+/// Total bytes of the live entry containing `msg_id`, summed from its parts.
+fn entry_total_size(entries: &[DriveEntry], msg_id: i32) -> Option<u64> {
+    entries
+        .iter()
+        .find(|entry| {
+            !entry.deleted && (entry.msg_id == msg_id || entry.parts.iter().any(|p| p.msg_id == msg_id))
+        })
+        .map(|entry| entry.part_list().iter().map(|part| part.size.max(0) as u64).sum())
+}
+
+/// `entry_total_size` for the cached index: no network access, no download.
+fn indexed_total_size(app: &AppHandle, msg_id: i32) -> Option<u64> {
+    entry_total_size(&read_local_index(app).entries, msg_id)
+}
+
+/// Serves an entire image in one 200 response, reading it in stream windows.
+async fn whole_image_response(
+    app: &AppHandle,
+    msg_id: i32,
+    total: u64,
+    mime: &str,
+) -> Result<tauri::http::Response<Vec<u8>>, String> {
+    use tauri::http::{header, Response, StatusCode};
+
+    let mut bytes = Vec::with_capacity(total.min(IMAGE_FULL_MAX_BYTES) as usize);
+    while (bytes.len() as u64) < total {
+        let start = bytes.len() as u64;
+        let want = (total - start).min(STREAM_MAX_BYTES as u64);
+        let piece = stream_range(app, msg_id, start, want).await?;
+        if piece.bytes.is_empty() {
+            // The index total was stale; serve the bytes that exist.
+            break;
+        }
+        bytes.extend_from_slice(&piece.bytes);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(bytes)
+        .map_err(|e| e.to_string())
+}
+
 /// The `tgstream` handler in lib.rs: parses `Range: bytes=a-b` style headers.
 pub fn parse_range_start(header: &str) -> Option<(u64, Option<u64>)> {
     let spec = header.trim().strip_prefix("bytes=")?;
@@ -2015,6 +2160,7 @@ pub fn parse_range_start(header: &str) -> Option<(u64, Option<u64>)> {
 pub async fn scheme_response(
     app: &AppHandle,
     uri: &tauri::http::Uri,
+    method: &str,
     range_header: Option<&str>,
 ) -> Result<tauri::http::Response<Vec<u8>>, String> {
     use tauri::http::{header, Response, StatusCode};
@@ -2028,14 +2174,44 @@ pub async fn scheme_response(
         .parse()
         .map_err(|_| "Bad TeleDrive stream id.".to_string())?;
     let mime = mime_for_name(name);
+    let indexed_total = indexed_total_size(app, msg_id);
 
-    // Suffix ranges ("bytes=-500") need the total size, so probe one byte first.
+    // HEAD asks only for the metadata: never read file bytes for it.
+    if method.eq_ignore_ascii_case("HEAD") {
+        let total = match indexed_total {
+            Some(total) => total,
+            None => stream_range(app, msg_id, 0, 1).await?.total,
+        };
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total.to_string())
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Vec::new())
+            .map_err(|e| e.to_string());
+    }
+
+    // A plain GET of an image carries no Range: serve the whole body so the
+    // picture is complete, not an 8 MiB window of it.
+    if range_header.is_none() && mime.starts_with("image/") {
+        if let Some(total) = indexed_total {
+            if total <= IMAGE_FULL_MAX_BYTES {
+                return whole_image_response(app, msg_id, total, &mime).await;
+            }
+        }
+    }
+
+    // Suffix ranges ("bytes=-500") need the total size, so probe one byte first
+    // when the index does not know it.
     let suffix = range_header
         .and_then(|header| header.trim().strip_prefix("bytes=-"))
         .and_then(|value| value.trim().parse::<u64>().ok());
     let (start, requested_end) = if let Some(length) = suffix {
-        let probe = stream_range(app, msg_id, 0, 1).await?;
-        let total = probe.total;
+        let total = match indexed_total {
+            Some(total) => total,
+            None => stream_range(app, msg_id, 0, 1).await?.total,
+        };
         (total.saturating_sub(length), Some(total.saturating_sub(1)))
     } else {
         range_header.and_then(parse_range_start).unwrap_or((0, None))
@@ -2220,6 +2396,49 @@ mod tests {
         // 5 is still used by a live entry; 6 is only used by a tombstone.
         assert_eq!(unreferenced_thumb_ids(&index, vec![5, 6, 6, 7]), vec![6, 7]);
     }
+
+    #[test]
+    fn merge_keeps_the_id_space_marker() {
+        let bare = DriveIndex::default();
+        let marked = DriveIndex { id_space: Some("server".into()), ..Default::default() };
+        // Either side's marker survives, whichever side it came from.
+        assert_eq!(merge_index(bare.clone(), marked.clone()).id_space.as_deref(), Some("server"));
+        assert_eq!(merge_index(marked.clone(), bare).id_space.as_deref(), Some("server"));
+        // And it round-trips through the JSON "server" writes.
+        let text = serde_json::to_string(&marked).unwrap();
+        assert!(text.contains("\"idSpace\":\"server\""), "{text}");
+        let parsed: DriveIndex = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.id_space.as_deref(), Some("server"));
+        // A marker-less index stays marker-less (Android then migrates it).
+        let text = serde_json::to_string(&DriveIndex::default()).unwrap();
+        assert!(!text.contains("idSpace"), "{text}");
+    }
+
+    #[test]
+    fn tag_and_folder_tombstones_are_kept() {
+        let old = now_ms() - TOMBSTONE_TTL_MS - 1;
+        let local = DriveIndex {
+            version: 1,
+            tags: vec![DriveTag {
+                id: "t1".into(),
+                name: "Old".into(),
+                media_ids: Vec::new(),
+                folder_paths: Vec::new(),
+                created_at: 1,
+                modified_at: old,
+                deleted: true,
+            }],
+            folders: vec![DriveFolder { path: "/gone".into(), created_at: 1, modified_at: old, deleted: true }],
+            ..Default::default()
+        };
+        let merged = merge_index(local, DriveIndex::default());
+        // Unlike media entries, deleted tags/folders outlive the tombstone TTL:
+        // dropping them would let another device resurrect them.
+        assert_eq!(merged.tags.len(), 1);
+        assert!(merged.tags[0].deleted);
+        assert_eq!(merged.folders.len(), 1);
+        assert!(merged.folders[0].deleted);
+    }
 }
 
 #[cfg(test)]
@@ -2309,6 +2528,30 @@ mod part_tests {
     }
 
     #[test]
+    fn entry_total_size_sums_every_part_without_network() {
+        let split = entry(
+            1,
+            3_800_000_000,
+            vec![
+                DrivePart { msg_id: 1, size: 1_900_000_000 },
+                DrivePart { msg_id: 2, size: 1_900_000_000 },
+            ],
+        );
+        let single = entry(7, 1234, Vec::new());
+        let mut gone = entry(9, 500, Vec::new());
+        gone.deleted = true;
+        let entries = vec![split, single, gone];
+        // Every part id resolves to the whole file's total.
+        assert_eq!(entry_total_size(&entries, 1), Some(3_800_000_000));
+        assert_eq!(entry_total_size(&entries, 2), Some(3_800_000_000));
+        // An older entry without parts is one message of its size.
+        assert_eq!(entry_total_size(&entries, 7), Some(1234));
+        // Tombstones and unknown ids have no local total.
+        assert_eq!(entry_total_size(&entries, 9), None);
+        assert_eq!(entry_total_size(&entries, 99), None);
+    }
+
+    #[test]
     fn newer_remote_tombstone_beats_older_local_entry() {
         let now = now_ms();
         let mut alive = entry(1, 10, Vec::new());
@@ -2341,5 +2584,40 @@ mod part_tests {
         assert!(!ids.contains(&"m1"), "tombstone older than 30 days should be purged");
         assert!(ids.contains(&"m2"), "recent tombstone should be kept");
         assert!(ids.contains(&"m3"), "alive entries are never purged");
+    }
+
+    #[test]
+    fn equal_modified_at_tombstone_wins() {
+        // Recent, or the 30-day tombstone pruning would drop it.
+        let stamp = now_ms() - 1_000;
+        let mut alive = entry(1, 10, Vec::new());
+        alive.modified_at = stamp;
+        let mut tombstone = alive.clone();
+        tombstone.deleted = true;
+
+        // Remote tombstone vs local live copy: the tombstone wins.
+        let merged = merge_index(
+            DriveIndex { version: 1, entries: vec![alive.clone()], ..Default::default() },
+            DriveIndex { version: 1, entries: vec![tombstone.clone()], ..Default::default() },
+        );
+        assert!(merged.entries[0].deleted);
+
+        // Local tombstone vs remote live copy: it also wins (same rule both ways).
+        let merged = merge_index(
+            DriveIndex { version: 1, entries: vec![tombstone], ..Default::default() },
+            DriveIndex { version: 1, entries: vec![alive.clone()], ..Default::default() },
+        );
+        assert!(merged.entries[0].deleted);
+
+        // Two live copies on a tie keep the local one, as before.
+        let mut local = alive.clone();
+        local.name = "local.jpg".into();
+        let mut remote = alive;
+        remote.name = "remote.jpg".into();
+        let merged = merge_index(
+            DriveIndex { version: 1, entries: vec![local], ..Default::default() },
+            DriveIndex { version: 1, entries: vec![remote], ..Default::default() },
+        );
+        assert_eq!(merged.entries[0].name, "local.jpg");
     }
 }

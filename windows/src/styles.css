@@ -12,6 +12,12 @@
   --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-body: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace;
+  /* Motion: one language for the whole app. Fast, eased, transform/opacity. */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-fast: 120ms;
+  --dur: 180ms;
+  --dur-slow: 260ms;
 }
 
 body[data-theme="dark"] {
@@ -78,7 +84,9 @@ body {
   line-height: 1.45;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
-  transition: background 0.18s ease, color 0.18s ease;
+  transition:
+    background-color var(--dur) var(--ease-out),
+    color var(--dur) var(--ease-out);
 }
 
 body.feed-open {
@@ -98,6 +106,93 @@ select {
 
 button {
   cursor: pointer;
+}
+
+/* --------------------------------------------------------------------------
+   Motion defaults
+   Every interactive surface shares one transition and one pressed state.
+   Component rules further down override with their own timing where they
+   already had one. Hover colours are never invented here - only smoothed.
+-------------------------------------------------------------------------- */
+
+:where(
+  button,
+  [role="button"],
+  a,
+  .tab,
+  .dock-item,
+  .segment,
+  .dl-filter,
+  .td-subtab,
+  .td-chip,
+  .browser-tab,
+  .browser-menu-item,
+  .context-menu-item,
+  .link-row,
+  .popup-mode-btn,
+  .ntp-tile,
+  .stepper-btn,
+  .switch,
+  .setting-link,
+  .track-option,
+  .sheet-link,
+  .browser-nav-btn,
+  .ext-icon-btn,
+  .omnibox-star,
+  .browser-new-tab,
+  .browser-tab-close,
+  .dl-transport,
+  .dl-fab,
+  .dl-speed-item,
+  .text-btn,
+  .accent-dot,
+  .tab-card,
+  .dl-row
+) {
+  transition-property: background-color, color, border-color, box-shadow, opacity, transform;
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-out);
+}
+
+/* Pressed feedback: a small, uniform "give" under the pointer. */
+:where(
+  .icon-btn,
+  .tab,
+  .dock-item,
+  .segment,
+  .dl-filter,
+  .browser-menu-item,
+  .context-menu-item,
+  .popup-mode-btn,
+  .ntp-tile,
+  .stepper-btn,
+  .browser-nav-btn,
+  .ext-icon-btn,
+  .omnibox-star,
+  .browser-new-tab,
+  .browser-tab-close,
+  .dl-transport,
+  .dl-fab,
+  .dl-speed-item,
+  .text-btn,
+  .accent-dot,
+  .tab-card,
+  .switch
+):active {
+  transform: scale(0.97);
+}
+
+/* Full-width rows read better with a one-pixel dip than with a scale. */
+:where(.setting-link, .sheet-link, .track-option, .link-row-main, .tab-card-body):active {
+  transform: translateY(1px);
+}
+
+/* Text fields and selects ease their focus ring instead of snapping it. */
+:where(.select, .dialog-input, .input-area, .search-input, .ntp-search, .dl-text) {
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
 }
 
 button:disabled,
@@ -212,7 +307,11 @@ button:disabled,
   border-radius: 0;
   font-size: 13px;
   font-weight: 600;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .tab:hover {
@@ -259,7 +358,10 @@ button:disabled,
   border: 1px solid var(--border);
   border-radius: 0;
   color: var(--text-3);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
 .search:focus-within {
@@ -297,7 +399,11 @@ button:disabled,
   border-radius: 0;
   background: transparent;
   color: var(--text-2);
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .icon-btn:hover {
@@ -411,7 +517,10 @@ button:disabled,
   border-radius: 0;
   overflow: hidden;
   cursor: pointer;
-  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+  transition:
+    transform var(--dur-slow) var(--ease-out),
+    border-color var(--dur-slow) var(--ease-out),
+    box-shadow var(--dur-slow) var(--ease-out);
 }
 
 .folder-card:hover {
@@ -480,7 +589,11 @@ button:disabled,
   color: #fff;
   opacity: 0.78;
   backdrop-filter: blur(6px);
-  transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .folder-tag-btn:hover,
@@ -790,7 +903,10 @@ button:disabled,
   background: var(--surface-2);
   border: 1px solid var(--border);
   cursor: pointer;
-  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  transition:
+    transform var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .tile:hover {
@@ -889,7 +1005,11 @@ button:disabled,
   background: rgba(0, 0, 0, 0.35);
   color: transparent;
   opacity: 0;
-  transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .tile:hover .tile-check,
@@ -926,7 +1046,10 @@ button:disabled,
   border-radius: 0;
   border: 1px solid transparent;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .list-row:hover {
@@ -1010,7 +1133,9 @@ button:disabled,
   transform: translate(-50%, 150%);
   opacity: 0;
   pointer-events: none;
-  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.18s ease;
+  transition:
+    transform var(--dur) var(--ease-out),
+    opacity var(--dur) var(--ease-out);
 }
 
 .selection-bar.show {
@@ -1049,11 +1174,15 @@ button:disabled,
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
-  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .btn:active {
-  transform: translateY(1px);
+  transform: translateY(1px) scale(0.99);
 }
 
 .btn-ghost {
@@ -1211,7 +1340,7 @@ button:disabled,
   text-align: left;
   font: inherit;
   cursor: pointer;
-  transition: background 0.14s ease;
+  transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
 .setting-link:last-child {
@@ -1250,6 +1379,7 @@ button:disabled,
   color: var(--text-3);
   font-size: 11.5px;
   line-height: 1.55;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
 .update-state.ok {
@@ -1273,7 +1403,7 @@ button:disabled,
   width: 0;
   border-radius: inherit;
   background: var(--accent);
-  transition: width 0.15s linear;
+  transition: width var(--dur) linear;
 }
 
 .update-progress.indeterminate .update-progress-bar {
@@ -1313,7 +1443,10 @@ button:disabled,
   border-radius: 0;
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
-  transition: background 0.16s ease, border-color 0.16s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .switch::after {
@@ -1326,7 +1459,7 @@ button:disabled,
   border-radius: 0;
   background: #fff;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.35);
-  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform var(--dur) var(--ease-out);
 }
 
 .switch.on {
@@ -1382,7 +1515,7 @@ body[data-theme="light"] .segment.active {
   padding: 0;
   border-radius: 0;
   border: 0;
-  transition: transform 0.14s ease, box-shadow 0.14s ease;
+  transition: transform var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .accent-dot:hover {
@@ -1458,7 +1591,9 @@ body[data-theme="light"] .segment.active {
   background: var(--surface-2);
   border: 1px solid var(--border);
   color: var(--text-2);
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
 }
 
 .root-row:hover {
@@ -1617,7 +1752,7 @@ body[data-theme="light"] .segment.active {
   margin: 0;
   font-size: 13px;
   font-weight: 600;
-  transition: color 0.14s ease;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
 .sheet-link-copy p {
@@ -1740,7 +1875,7 @@ body[data-theme="light"] .segment.active {
   background: rgba(0, 0, 0, 0.58);
   backdrop-filter: blur(7px);
   opacity: 0;
-  transition: opacity 0.16s ease;
+  transition: opacity var(--dur) var(--ease-out);
 }
 
 .modal-backdrop.show {
@@ -1754,7 +1889,7 @@ body[data-theme="light"] .segment.active {
   background: var(--surface);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow);
-  animation: pop 0.16s ease;
+  animation: pop var(--dur) var(--ease-out);
 }
 
 .dialog-title {
@@ -1817,7 +1952,7 @@ body[data-theme="light"] .segment.active {
   background: var(--surface);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow);
-  animation: pop 0.16s ease;
+  animation: pop var(--dur) var(--ease-out);
 }
 
 .sheet-wide {
@@ -1896,7 +2031,7 @@ body[data-theme="light"] .segment.active {
   border: 0;
   background: var(--surface);
   text-align: left;
-  transition: background 0.14s ease;
+  transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
 .track-option:hover {
@@ -1932,6 +2067,11 @@ body[data-theme="light"] .segment.active {
   color: var(--text);
   font-size: 12.5px;
   font-weight: 600;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.track-check {
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .track-option.active .track-text strong {
@@ -2054,8 +2194,10 @@ body[data-theme="light"] .segment.active {
   font-size: 12.5px;
   font-weight: 500;
   opacity: 0;
-  transform: translateY(12px);
-  transition: opacity 0.18s ease, transform 0.18s ease;
+  transform: translateY(12px) scale(0.98);
+  transition:
+    opacity var(--dur) var(--ease-out),
+    transform var(--dur) var(--ease-out);
 }
 
 body[data-theme="light"] .toast {
@@ -2064,7 +2206,13 @@ body[data-theme="light"] .toast {
 
 .toast.show {
   opacity: 1;
-  transform: translateY(0);
+  transform: translateY(0) scale(1);
+}
+
+.toast.leaving {
+  opacity: 0;
+  transform: translateY(6px) scale(0.97);
+  transition-duration: var(--dur-fast);
 }
 
 .toast-error {
@@ -2094,7 +2242,7 @@ body[data-theme="light"] .toast {
 
 .feed-overlay.closing {
   opacity: 0;
-  transition: opacity 0.15s ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 
 .feed-progress {
@@ -2128,6 +2276,14 @@ body[data-theme="light"] .toast {
   background: linear-gradient(180deg, rgba(0, 0, 0, 0.78), transparent);
   color: #fff;
   pointer-events: none;
+  animation: feed-bar-in var(--dur) var(--ease-out);
+}
+
+@keyframes feed-bar-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
 }
 
 .feed-top > * {
@@ -2208,7 +2364,11 @@ body[data-theme="light"] .toast {
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
   white-space: nowrap;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  animation: pop var(--dur-fast) var(--ease-out);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
 }
 
 .feed-zoom:hover {
@@ -2229,6 +2389,17 @@ body[data-theme="light"] .toast {
 .feed-top .icon-btn.is-active {
   background: var(--accent);
   border-color: var(--accent);
+}
+
+.feed-top .icon-btn.tool-pop {
+  animation: tool-pop var(--dur-fast) var(--ease-out);
+}
+
+@keyframes tool-pop {
+  from {
+    transform: scale(0.9);
+    opacity: 0.6;
+  }
 }
 
 /* A small dot on the captions button while an alternate audio track plays. */
@@ -2306,6 +2477,7 @@ video.feed-media::cue {
   background: rgba(255, 255, 255, 0.42);
   cursor: grab;
   touch-action: none;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .feed-scroll-thumb:hover,
@@ -2381,11 +2553,18 @@ video.feed-media {
   color: #fff;
   backdrop-filter: blur(8px);
   opacity: 1;
-  transition: opacity 0.16s ease, background 0.16s ease;
+  transition:
+    opacity var(--dur) var(--ease-out),
+    background-color var(--dur) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .feed-play:hover {
   background: rgba(0, 0, 0, 0.62);
+}
+
+.feed-play:active {
+  transform: translate(-50%, -50%) scale(0.96);
 }
 
 .feed-item.is-playing .feed-play {
@@ -2428,7 +2607,9 @@ video.feed-media {
   backdrop-filter: blur(10px);
   transform: translate(-50%, 8px);
   opacity: 0;
-  transition: opacity 0.18s ease, transform 0.18s ease;
+  transition:
+    opacity var(--dur) var(--ease-out),
+    transform var(--dur) var(--ease-out);
   pointer-events: none;
 }
 
@@ -2491,13 +2672,167 @@ video.feed-media {
   }
 }
 
+/* A view or panel that just appeared: fade with a short upward settle. */
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* New rows and tiles in an existing list. */
+@keyframes enter-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Rows that are about to be re-rendered away. */
+@keyframes leave-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+}
+
+/* Dropdowns, context menus, extension menus. */
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes step-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+.view-enter {
+  animation: view-in var(--dur) var(--ease-out);
+}
+
+/* Opacity-only variant for views that host position:fixed children (the
+   downloads FAB), which a transformed ancestor would re-anchor. */
+.view-enter-fade {
+  animation: feedIn var(--dur) var(--ease-out);
+}
+
+.enter {
+  animation: enter-in var(--dur) var(--ease-out) backwards;
+}
+
+.leave {
+  animation: leave-out var(--dur-fast) var(--ease-out) forwards;
+  pointer-events: none;
+}
+
+.menu-in {
+  animation: menu-in var(--dur-fast) var(--ease-out);
+}
+
+.context-menu {
+  transform-origin: top left;
+  animation: menu-in var(--dur-fast) var(--ease-out);
+}
+
+.browser-menu {
+  transform-origin: top right;
+  animation: menu-in var(--dur-fast) var(--ease-out);
+}
+
+.dl-menu.menu-in {
+  transform-origin: top right;
+  animation: menu-in var(--dur-fast) var(--ease-out);
+}
+
+/* Sheet / dialog panels ease out with their backdrop. */
+.dialog,
+.sheet {
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.modal-backdrop.leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.modal-backdrop.leaving .dialog,
+.modal-backdrop.leaving .sheet {
+  opacity: 0;
+  transform: translateY(10px) scale(0.98);
+}
+
+/* Height-only disclosure: wrap content in one child, toggle .open. */
+.disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--dur) var(--ease-in-out);
+}
+
+.disclosure > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.disclosure.open {
+  grid-template-rows: 1fr;
+}
+
+.stepper-value.step {
+  animation: step-in var(--dur-fast) var(--ease-out);
+}
+
+/* Loading skeletons for lists that are still fetching. */
+.td-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.td-skeleton {
+  aspect-ratio: 1;
+  border: 1px solid var(--border);
+  background: linear-gradient(100deg, var(--surface-2) 20%, var(--surface) 40%, var(--surface-2) 60%);
+  background-size: 220% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
+.dl-skeleton {
+  height: 46px;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(100deg, var(--surface) 20%, var(--surface-2) 40%, var(--surface) 60%);
+  background-size: 220% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
     scroll-behavior: auto !important;
   }
 }
@@ -2618,6 +2953,22 @@ video.feed-media {
   box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 
+/* Pops only when the tab really changed, not when the dock is rebuilt. */
+.dock-item.just-active {
+  animation: active-in var(--dur-fast) var(--ease-out);
+}
+
+@keyframes active-in {
+  from {
+    opacity: 0.55;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .app-shell:has(.bottom-dock) > .content {
   padding-bottom: 72px;
 }
@@ -2702,6 +3053,9 @@ body:has(.bottom-dock) #toast-root {
   z-index: 5;
   cursor: col-resize;
   touch-action: none;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .browser-tabs-resizer:hover,
@@ -2845,7 +3199,10 @@ body:has(.bottom-dock) #toast-root {
   border: 1px solid transparent;
   border-radius: 0;
   background: var(--surface-2);
-  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .browser-omnibox-wrap:hover {
@@ -2939,6 +3296,7 @@ body:has(.bottom-dock) #toast-root {
 .browser-menu-item svg {
   flex: 0 0 auto;
   color: var(--text-3);
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
 .browser-menu-item:hover {
@@ -3639,6 +3997,10 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
   background: var(--accent-soft);
 }
 
+.dl-row:active {
+  transform: scale(0.998);
+}
+
 .dl-cell {
   min-width: 0;
 }
@@ -3749,7 +4111,7 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
   width: 0;
   height: 100%;
   background: var(--dl-neutral);
-  transition: width 0.25s linear;
+  transition: width var(--dur) linear;
 }
 
 .dl-progress-pct {
@@ -3763,13 +4125,23 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
 }
 
 .dl-row.status-running .dl-progress-fill {
+  position: relative;
+  overflow: hidden;
   background-color: var(--accent);
+}
+
+/* Stripes ride a translated pseudo-element: transform-only, no repaint. */
+.dl-row.status-running .dl-progress-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0 -15px 0 0;
   background-image: repeating-linear-gradient(
     -45deg,
     rgba(255, 255, 255, 0.28) 0 5px,
     transparent 5px 10px
   );
   animation: dl-stripes 0.8s linear infinite;
+  will-change: transform;
 }
 
 .dl-row.status-paused .dl-progress-fill {
@@ -3795,10 +4167,10 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
 
 @keyframes dl-stripes {
   from {
-    background-position: 0 0;
+    transform: translateX(-14.14px);
   }
   to {
-    background-position: 14.14px 0;
+    transform: translateX(0);
   }
 }
 
@@ -3841,6 +4213,7 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
   height: 7px;
   flex: 0 0 auto;
   background: var(--dl-neutral);
+  transition: background-color var(--dur) var(--ease-out);
 }
 
 .dl-status-dot.tone-running { background: var(--accent); }
@@ -3937,6 +4310,15 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
 
 .dl-fab:hover {
   background: color-mix(in srgb, var(--accent) 86%, #000);
+}
+
+.dl-fab svg {
+  transition: transform var(--dur) var(--ease-out);
+}
+
+/* The plus turns into the close cross without swapping the icon. */
+.dl-fab.is-open svg {
+  transform: rotate(45deg);
 }
 
 /* Sheets: bookmarks, history, add-download ------------------------------ */
@@ -4855,6 +5237,97 @@ body[data-theme="dark"][data-amoled="true"] .downloads-view {
   object-fit: cover;
   pointer-events: none;
   background: #000;
+}
+
+/* TeleDrive motion ------------------------------------------------------- */
+
+@keyframes td-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes td-tile-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes td-pill-in {
+  from {
+    opacity: 0.55;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Only tiles that were not on screen before animate; a poll marks the rest
+   td-instant, so the 6 s re-render never flashes the whole grid. */
+.td-grid > .td-folder,
+.td-grid > .td-item {
+  animation: td-tile-in 220ms cubic-bezier(0.2, 0.7, 0.3, 1) backwards;
+}
+
+.td-grid > .td-instant {
+  animation: none;
+}
+
+/* Thumbnails are inserted once their image has loaded: fade them in. */
+.td-thumb img,
+.td-folder-cover img {
+  animation: td-fade-in 220ms ease-out;
+}
+
+.td-subtab,
+.td-chip {
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    border-color 160ms ease,
+    transform 160ms ease;
+}
+
+/* The chrome is rebuilt with the view; animate it only when what it shows
+   changed (folder, subtab, tag filter), not on every poll. */
+.td-subtabs.td-animate,
+.td-tag-chips.td-animate,
+.td-breadcrumb.td-animate {
+  animation: td-fade-in 160ms ease-out;
+}
+
+.td-subtabs.td-animate .td-subtab.active,
+.td-tag-chips.td-animate .td-chip.active {
+  animation: td-pill-in 200ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+.td-folder,
+.td-item {
+  transition:
+    transform 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.td-folder:hover,
+.td-item:hover {
+  transform: translateY(-2px);
+}
+
+.td-folder:active,
+.td-item:active {
+  transform: translateY(0) scale(0.995);
+  transition-duration: 60ms;
 }
 
 .context-menu-info {

@@ -254,8 +254,13 @@ class TelegramClient @Inject constructor(
      * The storage channel with exactly [title], or null. Only channels this account owns or
      * administers count: a channel the user merely joined is not storage (and writing the
      * library into someone else's channel would be worse), so it is never picked.
+     *
+     * Several channels can share the title (one recreated after a delete). When [indexFileName]
+     * is given, the channel holding the newest index message wins, since that is where the
+     * library lives; otherwise, or when none has an index, the highest chat id is picked, so
+     * every device chooses the same channel.
      */
-    suspend fun findChannel(title: String): TdApi.Chat? {
+    suspend fun findChannel(title: String, indexFileName: String? = null): TdApi.Chat? {
         val ids = LinkedHashSet<Long>()
         // Local search first, then the server's (also on an empty local result, or a
         // fresh install whose chat list is not built yet would never find the channel).
@@ -265,13 +270,24 @@ class TelegramClient @Inject constructor(
             .getOrNull()?.let { ids.addAll(it.chatIds.toList()) }
         runCatching { send(TdApi.GetChats(TdApi.ChatListMain(), 200)) }
             .getOrNull()?.let { ids.addAll(it.chatIds.toList()) }
-        for (id in ids) {
-            val chat = runCatching { send(TdApi.GetChat(id)) }.getOrNull() ?: continue
-            if (chat.title != title || chat.type !is TdApi.ChatTypeSupergroup) continue
-            if (!isOwnedChannel(chat)) continue
-            return chat
-        }
-        return null
+        val candidates = ids.mapNotNull { id ->
+            val chat = runCatching { send(TdApi.GetChat(id)) }.getOrNull() ?: return@mapNotNull null
+            if (chat.title != title || chat.type !is TdApi.ChatTypeSupergroup) return@mapNotNull null
+            if (!isOwnedChannel(chat)) return@mapNotNull null
+            chat
+        }.distinctBy { it.id }
+        if (candidates.isEmpty()) return null
+        // Rank by the newest index message (a channel without one sorts last), then by chat
+        // id so the choice is deterministic.
+        return candidates
+            .map { chat ->
+                val indexId = indexFileName
+                    ?.let { indexMessages(chat.id, it, 1).firstOrNull()?.id }
+                    ?: Long.MIN_VALUE
+                chat to indexId
+            }
+            .maxWithOrNull(compareBy({ it.second }, { it.first.id }))
+            ?.first
     }
 
     /**
@@ -319,22 +335,48 @@ class TelegramClient @Inject constructor(
     }
 
     /**
-     * The newest `vgallery-indice.json` message: the pinned one, else the newest one in the
-     * channel's history. The index is saved often, so it is not always within the first page:
-     * [INDEX_PAGE_SIZE] messages per page are walked back for [INDEX_MAX_PAGES].
+     * The newest `vgallery-indice.json` message: the pinned one or the newest in the channel's
+     * history, whichever has the larger id. The index is saved often, so it is not always
+     * within the first page: [INDEX_PAGE_SIZE] messages per page are walked back for
+     * [INDEX_MAX_PAGES].
      */
-    suspend fun newestIndexMessage(chatId: Long, indexFileName: String): TdApi.Message? {
-        pinnedMessage(chatId)?.takeIf { it.documentFileName() == indexFileName }?.let { return it }
+    suspend fun newestIndexMessage(chatId: Long, indexFileName: String): TdApi.Message? =
+        indexMessages(chatId, indexFileName, 1).firstOrNull()
+
+    /**
+     * The most recent `vgallery-indice.json` messages (the pinned one included), newest first,
+     * up to [limit]. A save merges all of them: a change from another device that a later
+     * upload superseded would otherwise be lost.
+     */
+    suspend fun indexMessages(
+        chatId: Long,
+        indexFileName: String,
+        limit: Int,
+    ): List<TdApi.Message> {
+        if (limit <= 0) return emptyList()
+        val found = LinkedHashMap<Long, TdApi.Message>()
+        pinnedMessage(chatId)?.takeIf { it.documentFileName() == indexFileName }
+            ?.let { found[it.id] = it }
         var fromId = 0L
-        repeat(INDEX_MAX_PAGES) {
-            val history = runCatching { send(TdApi.GetChatHistory(chatId, fromId, 0, INDEX_PAGE_SIZE, false)) }
-                .getOrNull() ?: return null
-            history.messages.firstOrNull { it.documentFileName() == indexFileName }?.let { return it }
-            val oldest = history.messages.lastOrNull()?.id ?: return null
-            if (oldest == fromId || history.messages.size < INDEX_PAGE_SIZE) return null
+        var pages = 0
+        var scanned = 0
+        // Newest page first: once [limit] matches are seen, older pages cannot beat them.
+        while (pages < INDEX_MAX_PAGES && scanned < limit) {
+            val history = runCatching {
+                send(TdApi.GetChatHistory(chatId, fromId, 0, INDEX_PAGE_SIZE, false))
+            }.getOrNull() ?: break
+            history.messages.forEach { message ->
+                if (message.documentFileName() == indexFileName) {
+                    found[message.id] = message
+                    scanned++
+                }
+            }
+            val oldest = history.messages.lastOrNull()?.id ?: break
+            if (oldest == fromId || history.messages.size < INDEX_PAGE_SIZE) break
             fromId = oldest
+            pages++
         }
-        return null
+        return found.values.sortedByDescending { it.id }.take(limit)
     }
 
     /**

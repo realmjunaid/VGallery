@@ -1,6 +1,21 @@
 package com.vgallery.app.ui.main
 
 import androidx.compose.ui.semantics.Role
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -39,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -51,9 +67,15 @@ import com.vgallery.app.ui.gallery.DeviceGalleryScreen
 import com.vgallery.app.ui.teldrive.TeleDriveScreen
 import com.vgallery.app.ui.teldrive.TeleDriveViewModel
 import com.vgallery.app.ui.theme.Black
+import com.vgallery.app.ui.theme.Motion
 import com.vgallery.app.ui.theme.TextMuted
 import com.vgallery.app.ui.theme.Violet500
 import com.vgallery.app.ui.theme.glassDock
+import com.vgallery.app.ui.theme.motionEnabled
+import com.vgallery.app.ui.theme.motionEnterSpec
+import com.vgallery.app.ui.theme.motionExitSpec
+import com.vgallery.app.ui.theme.motionSpec
+import com.vgallery.app.ui.theme.pressScale
 
 /** Top-level home destinations shown as icon-only bottom navigation. */
 enum class MainDestination {
@@ -130,7 +152,14 @@ fun MainScaffold(
         containerColor = Black,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            if (showBottomBar) {
+            // The dock slides away with the viewer chrome and back in with it.
+            AnimatedVisibility(
+                visible = showBottomBar,
+                enter = fadeIn(motionEnterSpec(Motion.Standard)) +
+                    slideInVertically(motionEnterSpec(Motion.Standard)) { it / 2 },
+                exit = fadeOut(motionExitSpec(Motion.Standard)) +
+                    slideOutVertically(motionExitSpec(Motion.Standard)) { it / 2 },
+            ) {
                 VGalleryBottomBar(
                     selected = destination,
                     onSelect = {
@@ -146,23 +175,49 @@ fun MainScaffold(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // Local gallery — composed only while selected (lighter than WebView).
-            // Photos vs Videos is an inner row, not a separate dock destination.
-            when (destination) {
-                MainDestination.LOCAL -> DeviceGalleryScreen(
-                    onBack = {},
-                    onSettingsClick = onSettingsClick,
-                    isHome = true,
-                    homeTab = homeTab,
-                    onHomeTabChange = { homeTab = it },
-                    onViewerChromeVisible = { showBottomBar = it },
-                    onSyncToTeleDrive = { uris -> teleDriveViewModel.uploadUris(uris, "/") },
-                )
-                MainDestination.TELEDRIVE -> TeleDriveScreen(
-                    onBack = {},
-                    onOpenSettings = onSettingsClick,
-                )
-                else -> Unit
+            // Local gallery and TeleDrive cross over with a fade and a short directional
+            // slide (destination order decides the direction). Browser and Downloads are not
+            // part of it: they stay composed in the kept-alive layers below.
+            val motion = motionEnabled()
+            val enterSpec: FiniteAnimationSpec<Float> =
+                if (motion) Motion.enter() else snap()
+            val exitSpec: FiniteAnimationSpec<Float> =
+                if (motion) Motion.exit() else snap()
+            val enterOffsetSpec: FiniteAnimationSpec<IntOffset> =
+                if (motion) Motion.enter() else snap()
+            val exitOffsetSpec: FiniteAnimationSpec<IntOffset> =
+                if (motion) Motion.exit() else snap()
+            AnimatedContent(
+                targetState = destination,
+                transitionSpec = {
+                    val forward = targetState.ordinal > initialState.ordinal
+                    val enter = fadeIn(enterSpec) +
+                        slideInHorizontally(enterOffsetSpec) { if (forward) it / 12 else -it / 12 }
+                    val exit = fadeOut(exitSpec) +
+                        slideOutHorizontally(exitOffsetSpec) { if (forward) -it / 12 else it / 12 }
+                    (enter togetherWith exit).using(SizeTransform(clip = false))
+                },
+                modifier = Modifier.fillMaxSize(),
+                label = "mainDestination",
+            ) { dest ->
+                // Local gallery — composed only while selected (lighter than WebView).
+                // Photos vs Videos is an inner row, not a separate dock destination.
+                when (dest) {
+                    MainDestination.LOCAL -> DeviceGalleryScreen(
+                        onBack = {},
+                        onSettingsClick = onSettingsClick,
+                        isHome = true,
+                        homeTab = homeTab,
+                        onHomeTabChange = { homeTab = it },
+                        onViewerChromeVisible = { showBottomBar = it },
+                        onSyncToTeleDrive = { uris -> teleDriveViewModel.uploadUris(uris, "/") },
+                    )
+                    MainDestination.TELEDRIVE -> TeleDriveScreen(
+                        onBack = {},
+                        onOpenSettings = onSettingsClick,
+                    )
+                    else -> Unit
+                }
             }
 
             // Keep one Browser instance alive under/over other tabs.
@@ -195,18 +250,27 @@ fun MainScaffold(
 /**
  * Leaves [content] composed while hidden: alpha 0 + parked off-screen so it
  * neither paints nor steals touches from the active tab.
+ *
+ * Becoming visible fades in (the parking offset jumps back at once, so the fade
+ * happens on screen); hiding parks it immediately - it is off-screen before its
+ * alpha could be seen.
  */
 @Composable
 private fun KeptAliveLayer(
     visible: Boolean,
     content: @Composable () -> Unit,
 ) {
+    val alpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "keptAliveAlpha",
+    )
     Box(
         modifier = Modifier
             .fillMaxSize()
             .zIndex(if (visible) 1f else 0f)
             .graphicsLayer {
-                alpha = if (visible) 1f else 0f
+                this.alpha = alpha
                 translationX = if (visible) 0f else 100_000f
             },
     ) {
@@ -235,26 +299,53 @@ internal fun VGalleryBottomBar(
         ) {
             Destinations.forEach { spec ->
                 val isSelected = selected == spec.dest
+                val interactionSource = remember { MutableInteractionSource() }
+                val itemBackground by animateColorAsState(
+                    targetValue = if (isSelected) Violet500.copy(alpha = 0.08f) else Color.Transparent,
+                    animationSpec = motionSpec(Motion.Standard),
+                    label = "dockBackground",
+                )
+                val tint by animateColorAsState(
+                    targetValue = if (isSelected) Violet500 else TextMuted,
+                    animationSpec = motionSpec(Motion.Standard),
+                    label = "dockTint",
+                )
+                val iconScale by animateFloatAsState(
+                    targetValue = if (isSelected) 1.08f else 1f,
+                    animationSpec = motionSpec(Motion.Standard),
+                    label = "dockIconScale",
+                )
                 Box(
                     modifier = Modifier
                         .size(width = 48.dp, height = 32.dp)
-                        .background(
-                            if (isSelected) Violet500.copy(alpha = 0.08f) else Color.Transparent,
-                        )
+                        .pressScale(interactionSource, pressedScale = 0.92f)
+                        .background(itemBackground)
                         .selectable(
                             selected = isSelected,
                             role = Role.Tab,
                             indication = null,
-                            interactionSource = remember { MutableInteractionSource() },
+                            interactionSource = interactionSource,
                         ) { onSelect(spec.dest) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = if (isSelected) spec.filled else spec.outlined,
-                        contentDescription = spec.label,
-                        tint = if (isSelected) Violet500 else TextMuted,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    // The outlined icon becomes the filled one through a crossfade, and
+                    // the selected icon rests a touch larger: alive, not jumpy.
+                    Crossfade(
+                        targetState = isSelected,
+                        animationSpec = motionSpec(Motion.Fast),
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = iconScale
+                            scaleY = iconScale
+                        },
+                        label = "dockIcon",
+                    ) { active ->
+                        Icon(
+                            imageVector = if (active) spec.filled else spec.outlined,
+                            contentDescription = spec.label,
+                            tint = tint,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
                 }
             }
         }

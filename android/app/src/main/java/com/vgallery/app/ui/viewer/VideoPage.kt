@@ -78,6 +78,12 @@ fun VideoPage(
     onControlsTimeout: () -> Unit,
     /** Side-swipe / double-tap skip length shown in the ± indicator. */
     seekSkipSeconds: Int = 10,
+    /**
+     * Coil model for the instant preview and blurred backdrop when the item's URI cannot
+     * resolve through the local thumbnail pipeline (TeleDrive passes its own thumbnail).
+     * Null keeps the local thumbnail request, exactly as before.
+     */
+    previewModel: Any? = null,
 ) {
     val screenWidth = LocalConfiguration.current.screenWidthDp
 
@@ -111,9 +117,11 @@ fun VideoPage(
 
     // Instant preview and blurred backdrop: the grid's cached thumbnail (memory or disk), never a decode.
     val context = androidx.compose.ui.platform.LocalContext.current
-    val previewRequest = remember(mediaItem.uri, mediaItem.size, mediaItem.dateModified) {
+    val localPreviewRequest = remember(mediaItem.uri, mediaItem.size, mediaItem.dateModified) {
         videoThumbnailRequest(context, mediaItem, cacheOnly = true, crossfade = false)
     }
+    // A remote item (TeleDrive) has no local thumbnail: its own preview model replaces the request.
+    val previewRequest: Any? = previewModel ?: localPreviewRequest
 
     // Determine final zoom state:
     // SMART: vertical -> zoom/fill, horizontal/landscape -> fit
@@ -250,7 +258,7 @@ fun VideoPage(
         AnimatedVisibility(
             visible = !isFirstFrameRendered,
             enter = fadeIn(tween(0)),
-            exit = fadeOut(tween(200))
+            exit = fadeOut(Motion.standard())
         ) {
             coil3.compose.AsyncImage(
                 model = previewRequest,
@@ -281,8 +289,8 @@ fun VideoPage(
         // Center play icon — visible when video is paused (State C)
         AnimatedVisibility(
             visible = !isPlaying && failure == null,
-            enter = scaleIn(initialScale = 0.5f, animationSpec = tween(200)) + fadeIn(tween(200)),
-            exit = fadeOut(tween(300)),
+            enter = scaleIn(initialScale = 0.5f, animationSpec = Motion.enter()) + fadeIn(Motion.enter()),
+            exit = fadeOut(Motion.exit()),
             modifier = Modifier.align(Alignment.Center)
         ) {
             Box(
@@ -310,8 +318,8 @@ fun VideoPage(
         }
         AnimatedVisibility(
             visible = showSeekLeft.value,
-            enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(300)),
+            enter = fadeIn(Motion.standard(Motion.Fast)),
+            exit = fadeOut(Motion.exit()),
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .padding(start = 40.dp)
@@ -336,8 +344,8 @@ fun VideoPage(
         }
         AnimatedVisibility(
             visible = showSeekRight.value,
-            enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(300)),
+            enter = fadeIn(Motion.standard(Motion.Fast)),
+            exit = fadeOut(Motion.exit()),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 40.dp)
@@ -356,8 +364,8 @@ fun VideoPage(
         // Bottom overlay gradient
         AnimatedVisibility(
             visible = showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Box(
@@ -375,8 +383,8 @@ fun VideoPage(
         // Bottom controls (slider, time, filename)
         AnimatedVisibility(
             visible = showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Column(
@@ -450,8 +458,8 @@ fun VideoPage(
         // Aspect Ratio Quick-Toggle Button (Fit / Fill)
         AnimatedVisibility(
             visible = showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
@@ -464,20 +472,27 @@ fun VideoPage(
                     .clip(RectangleShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
-                Icon(
-                    imageVector = if (shouldZoom) Icons.Outlined.FitScreen else Icons.Outlined.Fullscreen,
-                    contentDescription = if (shouldZoom) "Fit to Screen" else "Fill Screen",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
-                )
+                // Fit ↔ fill: the glyph crossfades instead of snapping.
+                Crossfade(
+                    targetState = shouldZoom,
+                    animationSpec = motionSpec(Motion.Fast),
+                    label = "videoFitFillIcon",
+                ) { zoom ->
+                    Icon(
+                        imageVector = if (zoom) Icons.Outlined.FitScreen else Icons.Outlined.Fullscreen,
+                        contentDescription = if (zoom) "Fit to Screen" else "Fill Screen",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
 
         // Mute button
         AnimatedVisibility(
             visible = showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()

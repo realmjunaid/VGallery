@@ -10,12 +10,11 @@ import com.vgallery.app.data.telegram.TelegramClient
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -48,9 +47,14 @@ class TeleDriveViewModel @Inject constructor(
     val cacheSize = repository.cacheSize
     val cacheGeneration = repository.cacheGeneration
 
-    /** The merged index; the poll refreshes it every ~12 s while someone is looking. */
-    val index: StateFlow<DriveIndex> = repository.pollIndex()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), repository.index.value)
+    /**
+     * The merged index, live: a load, upload or delete updates it immediately, and the poll
+     * refreshes it from the channel while the screen is visible.
+     */
+    val index: StateFlow<DriveIndex> = repository.index
+
+    /** Polls the channel index while the screen is composed (cross-device sync). */
+    fun pollIndex(): Flow<DriveIndex> = repository.pollIndex()
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()

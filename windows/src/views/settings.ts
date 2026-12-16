@@ -18,7 +18,7 @@ import {
   type UpdateProgress,
 } from "../lib/api";
 import { applyBackup, buildBackup } from "../lib/backup";
-import { askDialog, h, iconButton, openSheet, promptDialog, toast } from "../lib/dom";
+import { askDialog, enterOnce, h, iconButton, openSheet, promptDialog, toast } from "../lib/dom";
 import { formatBytes, plural } from "../lib/format";
 import { icon, type IconName } from "../lib/icons";
 import { ACCENTS, clampSeconds, type AccentName, type Settings, type ThemeMode } from "../lib/settings";
@@ -253,7 +253,14 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
   }) as HTMLInputElement;
   const setSeconds = (value: number) => {
     const next = clampSeconds(value);
+    const changed = next !== settings.autoplaySeconds;
     secondsValue.textContent = `${next}s`;
+    if (changed) {
+      // Restart a tiny bump so the number visibly changes.
+      secondsValue.classList.remove("step");
+      void secondsValue.offsetWidth;
+      secondsValue.classList.add("step");
+    }
     slider.value = String(next);
     update({ autoplaySeconds: next });
   };
@@ -291,33 +298,37 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
   if (roots.length === 0) {
     rootRows.append(h("p", { class: "empty-note" }, "No folders yet. Add one to start the gallery."));
   }
-  for (const root of roots) {
+  roots.forEach((root, index) => {
     rootRows.append(
-      h(
-        "div",
-        { class: "root-row" },
-        icon("folder", 18),
-        h("span", { class: "root-path", title: root }, root),
-        h("button", {
-          class: "icon-btn subtle",
-          type: "button",
-          title: "Remove folder",
-          "aria-label": `Remove ${root}`,
-          onclick: async () => {
-            const ok = await askDialog({
-              title: "Remove this folder?",
-              body: h("p", {}, "VGallery will stop showing its photos. The files stay on disk."),
-              actions: [
-                { label: "Keep", value: false },
-                { label: "Remove", value: true, danger: true, primary: true },
-              ],
-            });
-            if (ok) await ctx.onRemoveFolder(root);
-          },
-        }, icon("close", 16)),
+      enterOnce(
+        h(
+          "div",
+          { class: "root-row" },
+          icon("folder", 18),
+          h("span", { class: "root-path", title: root }, root),
+          h("button", {
+            class: "icon-btn subtle",
+            type: "button",
+            title: "Remove folder",
+            "aria-label": `Remove ${root}`,
+            onclick: async () => {
+              const ok = await askDialog({
+                title: "Remove this folder?",
+                body: h("p", {}, "VGallery will stop showing its photos. The files stay on disk."),
+                actions: [
+                  { label: "Keep", value: false },
+                  { label: "Remove", value: true, danger: true, primary: true },
+                ],
+              });
+              if (ok) await ctx.onRemoveFolder(root);
+            },
+          }, icon("close", 16)),
+        ),
+        `root:${root}`,
+        index,
       ),
     );
-  }
+  });
 
   const totalLine = library
     ? `${library.totalCount} ${plural(library.totalCount, "item")} · ${formatBytes(library.totalSize)} · ${library.folders.length} ${plural(library.folders.length, "folder")}`
@@ -360,13 +371,14 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
       return;
     }
     tagList.replaceChildren(
-      ...tags.map((tag) =>
-        row(
-          tag.name,
-          `${tag.folderNames.length} folders · ${tag.mediaPaths.length} items`,
-          h(
-            "div",
-            { class: "inline-actions" },
+      ...tags.map((tag, index) =>
+        enterOnce(
+          row(
+            tag.name,
+            `${tag.folderNames.length} folders · ${tag.mediaPaths.length} items`,
+            h(
+              "div",
+              { class: "inline-actions" },
             h(
               "button",
               {
@@ -414,6 +426,9 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
               "Delete",
             ),
           ),
+        ),
+        `tag-row:${tag.id}`,
+        index,
         ),
       ),
     );
@@ -686,10 +701,10 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
   const version = ctx.info?.version ?? "1.1.0";
   const updateActions = h("div", { class: "inline-actions" });
   const updateBar = h("div", { class: "update-progress-bar" });
-  const updateProgress = h(
+  const updateProgressBar = h(
     "div",
     {
-      class: "update-progress hidden",
+      class: "update-progress",
       role: "progressbar",
       "aria-valuemin": "0",
       "aria-valuemax": "100",
@@ -697,6 +712,8 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     },
     updateBar,
   );
+  // Height-only disclosure: the progress area opens and closes smoothly.
+  const updateProgress = h("div", { class: "disclosure" }, updateProgressBar);
   const updateNote = h(
     "p",
     { class: "update-state", role: "status", "aria-live": "polite" },
@@ -718,7 +735,7 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
   const setProgress = (pct: number) => {
     const next = Math.max(0, Math.min(100, pct));
     updateBar.style.width = `${next}%`;
-    updateProgress.setAttribute("aria-valuenow", String(Math.round(next)));
+    updateProgressBar.setAttribute("aria-valuenow", String(Math.round(next)));
   };
   const setActionsEnabled = (enabled: boolean) => {
     updateActions.querySelectorAll("button").forEach((button) => {
@@ -734,7 +751,8 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
     }
     updateBusy = true;
     setActionsEnabled(false);
-    updateProgress.classList.remove("hidden", "indeterminate");
+    updateProgress.classList.add("open");
+    updateProgressBar.classList.remove("indeterminate");
     setProgress(0);
     setUpdateNote(`Downloading ${displayVersion(tag)}…`);
     let unlisten: (() => void) | null = null;
@@ -742,27 +760,27 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
       unlisten = await listen<UpdateProgress>("vgallery:update-progress", (event) => {
         const { received, total, phase } = event.payload;
         if (phase === "installing") {
-          updateProgress.classList.remove("indeterminate");
+          updateProgressBar.classList.remove("indeterminate");
           setProgress(100);
           setUpdateNote("Installing… VGallery will close and reopen on its own.");
           return;
         }
         if (total > 0) {
-          updateProgress.classList.remove("indeterminate");
+          updateProgressBar.classList.remove("indeterminate");
           const pct = Math.min(99, Math.round((received / total) * 100));
           setProgress(pct);
           setUpdateNote(
             `Downloading ${displayVersion(tag)}… ${pct}% · ${formatBytes(received)} of ${formatBytes(total)}`,
           );
         } else {
-          updateProgress.classList.add("indeterminate");
+          updateProgressBar.classList.add("indeterminate");
           setUpdateNote(`Downloading ${displayVersion(tag)}… ${formatBytes(received)}`);
         }
       });
       await installWindowsUpdate(asset.browser_download_url);
       setUpdateNote("Installing… VGallery will close and reopen on its own.");
     } catch (error) {
-      updateProgress.classList.add("hidden");
+      updateProgress.classList.remove("open");
       const message = error instanceof Error ? error.message : String(error);
       setUpdateNote(message, "warn");
       toast(message, "error");

@@ -1,9 +1,14 @@
 package com.vgallery.app.ui.theme
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
@@ -19,6 +24,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,6 +40,9 @@ import androidx.compose.material3.TextButton as MaterialTextButton
 /**
  * Square versions of the controls Material draws round. Material's shape theme covers cards,
  * dialogs, menus and text fields, but buttons, icon ripples and switches ignore it.
+ *
+ * Every control here also carries the app's motion: a quick press-scale, a short fade of its
+ * content while held, and - for the switch - an animated knob and track.
  */
 
 private val Square = CutCornerShape(CornerSize(0.dp))
@@ -47,6 +56,28 @@ internal val SquareShapes = Shapes(
     extraLarge = Square,
 )
 
+/**
+ * Dims content slightly while its control is held. Only [LocalContentColor] is touched, so a
+ * child that sets its own colour is left alone; the change is a 120 ms alpha, not a relayout.
+ */
+@Composable
+private fun PressedContent(
+    interactionSource: InteractionSource,
+    content: @Composable () -> Unit,
+) {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val alpha by animateFloatAsState(
+        targetValue = if (pressed) 0.82f else 1f,
+        animationSpec = motionSpec(Motion.Fast),
+        label = "pressedAlpha",
+    )
+    val color = LocalContentColor.current
+    CompositionLocalProvider(
+        LocalContentColor provides color.copy(alpha = color.alpha * alpha),
+        content = content,
+    )
+}
+
 @Composable
 fun IconButton(
     onClick: () -> Unit,
@@ -54,12 +85,14 @@ fun IconButton(
     enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .size(40.dp)
+            .pressScale(interactionSource, enabled = enabled)
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = interactionSource,
                 indication = ripple(),
                 enabled = enabled,
                 role = Role.Button,
@@ -70,8 +103,9 @@ fun IconButton(
         val tint = LocalContentColor.current
         CompositionLocalProvider(
             LocalContentColor provides if (enabled) tint else tint.copy(alpha = 0.38f),
-            content = content,
-        )
+        ) {
+            PressedContent(interactionSource, content)
+        }
     }
 }
 
@@ -83,15 +117,19 @@ fun Button(
     colors: ButtonColors = ButtonDefaults.buttonColors(),
     contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
     content: @Composable RowScope.() -> Unit,
-) = MaterialButton(
-    onClick = onClick,
-    modifier = modifier,
-    enabled = enabled,
-    shape = RectangleShape,
-    colors = colors,
-    contentPadding = contentPadding,
-    content = content,
-)
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    MaterialButton(
+        onClick = onClick,
+        modifier = modifier.pressScale(interactionSource, enabled = enabled),
+        enabled = enabled,
+        shape = RectangleShape,
+        colors = colors,
+        contentPadding = contentPadding,
+        interactionSource = interactionSource,
+        content = { PressedContent(interactionSource) { content() } },
+    )
+}
 
 @Composable
 fun TextButton(
@@ -101,15 +139,19 @@ fun TextButton(
     colors: ButtonColors = ButtonDefaults.textButtonColors(),
     contentPadding: PaddingValues = ButtonDefaults.TextButtonContentPadding,
     content: @Composable RowScope.() -> Unit,
-) = MaterialTextButton(
-    onClick = onClick,
-    modifier = modifier,
-    enabled = enabled,
-    shape = RectangleShape,
-    colors = colors,
-    contentPadding = contentPadding,
-    content = content,
-)
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    MaterialTextButton(
+        onClick = onClick,
+        modifier = modifier.pressScale(interactionSource, enabled = enabled),
+        enabled = enabled,
+        shape = RectangleShape,
+        colors = colors,
+        contentPadding = contentPadding,
+        interactionSource = interactionSource,
+        content = { PressedContent(interactionSource) { content() } },
+    )
+}
 
 @Composable
 fun OutlinedButton(
@@ -119,15 +161,19 @@ fun OutlinedButton(
     colors: ButtonColors = ButtonDefaults.outlinedButtonColors(),
     contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
     content: @Composable RowScope.() -> Unit,
-) = MaterialOutlinedButton(
-    onClick = onClick,
-    modifier = modifier,
-    enabled = enabled,
-    shape = RectangleShape,
-    colors = colors,
-    contentPadding = contentPadding,
-    content = content,
-)
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    MaterialOutlinedButton(
+        onClick = onClick,
+        modifier = modifier.pressScale(interactionSource, enabled = enabled),
+        enabled = enabled,
+        shape = RectangleShape,
+        colors = colors,
+        contentPadding = contentPadding,
+        interactionSource = interactionSource,
+        content = { PressedContent(interactionSource) { content() } },
+    )
+}
 
 @Composable
 fun Switch(
@@ -139,6 +185,7 @@ fun Switch(
     val on = Violet500
     val off = TextMuted
     val alpha = if (enabled) 1f else 0.38f
+    val interactionSource = remember { MutableInteractionSource() }
     val toggle = if (onCheckedChange == null) {
         Modifier
     } else {
@@ -146,24 +193,48 @@ fun Switch(
             value = checked,
             enabled = enabled,
             role = Role.Switch,
+            interactionSource = interactionSource,
+            indication = ripple(),
             onValueChange = onCheckedChange,
         )
     }
+    // One 180 ms pass for every part of the switch, so the knob and the track land together.
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) on.copy(alpha = alpha) else SurfaceElevated,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "switchTrack",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = (if (checked) on else off).copy(alpha = alpha),
+        animationSpec = motionSpec(Motion.Standard),
+        label = "switchBorder",
+    )
+    val knobColor by animateColorAsState(
+        targetValue = (if (checked) OnAccent else off).copy(alpha = alpha),
+        animationSpec = motionSpec(Motion.Standard),
+        label = "switchKnob",
+    )
+    val knobOffset by animateDpAsState(
+        targetValue = if (checked) 18.dp else 0.dp,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "switchKnobOffset",
+    )
     Box(
         modifier = modifier
             .then(toggle)
             .minimumInteractiveComponentSize()
             .size(width = 40.dp, height = 22.dp)
-            .background(if (checked) on.copy(alpha = alpha) else SurfaceElevated)
-            .border(1.dp, (if (checked) on else off).copy(alpha = alpha))
+            .pressScale(interactionSource, enabled = enabled, pressedScale = 0.94f)
+            .background(trackColor)
+            .border(1.dp, borderColor)
             .padding(3.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         Box(
             Modifier
-                .offset(x = if (checked) 18.dp else 0.dp)
+                .offset(x = knobOffset)
                 .size(16.dp)
-                .background((if (checked) OnAccent else off).copy(alpha = alpha)),
+                .background(knobColor),
         )
     }
 }

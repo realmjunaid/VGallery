@@ -2,6 +2,7 @@ package com.vgallery.app.ui.browser
 
 import com.vgallery.app.ui.theme.SurfaceVariant
 import com.vgallery.app.ui.theme.SurfaceCard
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.ReadOnlyComposable
@@ -180,6 +181,7 @@ import com.vgallery.app.data.download.GalleryAlbumCrawler
 import com.vgallery.app.data.download.SavedPage
 import java.io.File
 import com.vgallery.app.ui.theme.Black
+import com.vgallery.app.ui.theme.Motion
 import com.vgallery.app.ui.theme.SurfaceElevated
 import com.vgallery.app.ui.theme.TextMuted
 import com.vgallery.app.ui.theme.TextPrimary
@@ -187,6 +189,7 @@ import com.vgallery.app.ui.theme.TextSecondary
 import com.vgallery.app.ui.theme.Violet500
 import com.vgallery.app.ui.theme.glassDock
 import com.vgallery.app.ui.theme.glassPanel
+import com.vgallery.app.ui.theme.motionSpec
 import kotlin.math.roundToInt
 
 private val ChromeBar: Color
@@ -961,8 +964,15 @@ fun BrowserScreen(
                     }
                 }
                 if (uiState.isLoading && !showNtp) {
+                    // WebView progress arrives in coarse steps; a short tween makes the
+                    // hairline glide instead of ticking.
+                    val animatedLoadProgress by animateFloatAsState(
+                        targetValue = uiState.loadProgress / 100f,
+                        animationSpec = motionSpec(Motion.Fast),
+                        label = "browserLoadProgress",
+                    )
                     LinearProgressIndicator(
-                        progress = { uiState.loadProgress / 100f },
+                        progress = { animatedLoadProgress },
                         modifier = Modifier.fillMaxWidth().height(2.dp),
                         color = ChromeBlue,
                         trackColor = Color.Transparent,

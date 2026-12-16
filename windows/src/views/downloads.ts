@@ -22,7 +22,7 @@ import {
   type DownloadItem,
   type DownloadPrefs,
 } from "../lib/api";
-import { askDialog, clear, h, hasOverlay, iconButton, openSheet, toast } from "../lib/dom";
+import { askDialog, animateOut, clear, enterNow, enterOnce, h, hasOverlay, iconButton, openSheet, toast } from "../lib/dom";
 import { formatBytes } from "../lib/format";
 import { icon, type IconName } from "../lib/icons";
 
@@ -477,6 +477,15 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   let listScroll = 0;
   let lockingScroll = false;
   let suppressClick = false;
+  let loaded = false;
+  /** True for the paint right after the FAB opens, so its speed items animate once. */
+  let fabFresh = false;
+  /** Pause repaints for the few frames an exit animation plays. */
+  let holdPaint = false;
+  /** True for the paint that follows opening a menu, so it animates once. */
+  let menuFresh = false;
+  /** Last painted progress per row, so each repaint glides instead of jumping. */
+  const lastPct = new Map<string, number>();
   const selectedIds = new Set<string>();
   const galleryJobs = new Map<string, GalleryJob>();
   const dismissed = new Set<string>();
@@ -531,9 +540,11 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       for (const id of selectedIds) {
         if (!items.some((item) => item.id === id)) selectedIds.delete(id);
       }
+      loaded = true;
       paint();
       syncPoll();
     } catch (error) {
+      loaded = true;
       if (!options.silent && !disposed) toast(errorText(error), "error");
     }
   }
@@ -591,7 +602,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   }
 
   function paint(): void {
-    if (disposed) return;
+    if (disposed || holdPaint) return;
     const prevList = shell.querySelector(".dl-list");
     if (prevList) listScroll = prevList.scrollTop;
     if (rowMenuId && !items.some((item) => item.id === rowMenuId)) rowMenuId = null;
@@ -603,35 +614,42 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     const jobs = visibleJobs();
     const rows = filtered();
     if (jobs.length === 0 && rows.length === 0) {
-      list.append(
-        h(
-          "div",
-          { class: "empty-state compact dl-empty" },
-          icon("download", 40),
-          h("h2", {}, emptyTitle(filter, typeFilter)),
-          h(
-            "p",
-            {},
-            typeFilter === "any"
-              ? "Use + to add a link, grab a gallery, or import a text file."
-              : "Nothing matches this type filter yet.",
-          ),
+      if (!loaded) {
+        // First fetch is still in flight: shimmer instead of an empty state.
+        for (let i = 0; i < 6; i += 1) {
+          list.append(h("div", { class: "dl-skeleton", style: { animationDelay: `${i * 90}ms` } }));
+        }
+      } else {
+        list.append(
           h(
             "div",
-            { class: "dl-empty-actions" },
+            { class: "empty-state compact dl-empty" },
+            icon("download", 40),
+            h("h2", {}, emptyTitle(filter, typeFilter)),
             h(
-              "button",
-              { class: "btn btn-ghost", type: "button", onclick: () => showAddSheet({ url: "", gallery: false }) },
-              "Add link",
+              "p",
+              {},
+              typeFilter === "any"
+                ? "Use + to add a link, grab a gallery, or import a text file."
+                : "Nothing matches this type filter yet.",
+            ),
+            h(
+              "div",
+              { class: "dl-empty-actions" },
+              h(
+                "button",
+                { class: "btn btn-ghost", type: "button", onclick: () => showAddSheet({ url: "", gallery: false }) },
+                "Add link",
+              ),
             ),
           ),
-        ),
-      );
+        );
+      }
     } else {
-      for (const job of jobs) list.append(galleryRow(job));
+      jobs.forEach((job, index) => list.append(enterOnce(galleryRow(job), `dl-gallery:${job.id}`, index)));
       if (rows.length > 0) {
         list.append(tableHead());
-        for (const item of rows) list.append(downloadRow(item));
+        rows.forEach((item, index) => list.append(enterOnce(downloadRow(item), `dl:${item.id}`, index)));
       }
     }
     if (selectedIds.size > 0) {
@@ -702,6 +720,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
               event.stopPropagation();
               rowMenuId = null;
               headerMenu = !headerMenu;
+              menuFresh = headerMenu;
               paint();
             },
             "dl-head-menu-btn",
@@ -842,6 +861,24 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     );
   }
 
+  /**
+   * A progress fill that starts at the last painted width and eases to the new
+   * one. Rows are rebuilt on every poll, so a plain width transition on a new
+   * element would never run; seeding the old width makes each repaint glide.
+   */
+  function progressFill(key: string, pct: number, extraClass = ""): HTMLElement {
+    const previous = lastPct.get(key);
+    lastPct.set(key, pct);
+    const fill = h("div", { class: `dl-progress-fill ${extraClass}`.trim() });
+    fill.style.width = `${previous ?? pct}%`;
+    if (previous !== undefined && previous !== pct) {
+      requestAnimationFrame(() => {
+        fill.style.width = `${pct}%`;
+      });
+    }
+    return fill;
+  }
+
   function downloadRow(item: DownloadItem): HTMLElement {
     const pct = progressPct(item);
     const name = item.fileName || "download";
@@ -860,6 +897,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       {
         class: `dl-row status-${item.status.toLowerCase()} ${selectedIds.has(item.id) ? "is-selected" : ""}`.trim(),
         title: `Resume: ${canResume ? "Yes" : "No"}`,
+        dataset: { dlId: item.id },
       },
       h(
         "div",
@@ -884,7 +922,12 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
           icon(categoryIcon(category), 15),
         ),
         h("strong", { class: "dl-name", title: name }, name),
-        item.extracted ? h("span", { class: "dl-extracted", title: "Extracted" }, "Extracted") : null,
+        item.extracted
+          ? enterOnce(
+              h("span", { class: "dl-extracted", title: "Extracted" }, "Extracted"),
+              `extracted:${item.id}`,
+            )
+          : null,
       ),
       h("span", { class: "dl-cell dl-col-type" }, h("span", { class: "dl-type-chip" }, typeText)),
       h("span", { class: "dl-cell dl-col-size" }, sizeCell(item)),
@@ -894,7 +937,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         h(
           "div",
           { class: "dl-progress-track" },
-          h("div", { class: "dl-progress-fill", style: { width: `${pct}%` } }),
+          progressFill(`dl:${item.id}`, pct),
         ),
         h("span", { class: "dl-progress-pct" }, `${pct}%`),
       ),
@@ -933,6 +976,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
               event.stopPropagation();
               headerMenu = false;
               rowMenuId = rowMenuId === item.id ? null : item.id;
+              menuFresh = rowMenuId !== null;
               paint();
             },
             "dl-more-btn",
@@ -1022,7 +1066,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     const canDismiss = job.phase === "DONE" || job.phase === "FAILED" || job.local;
     return h(
       "article",
-      { class: `dl-row dl-gallery phase-${job.phase.toLowerCase()}` },
+      { class: `dl-row dl-gallery phase-${job.phase.toLowerCase()}`, dataset: { dlId: `gallery:${job.id}` } },
       h("div", { class: "dl-gallery-icon", title: "Gallery" }, icon("photos", 18)),
       h(
         "div",
@@ -1036,10 +1080,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         h(
           "div",
           { class: "dl-progress-track" },
-          h("div", {
-            class: `dl-progress-fill ${failed ? "is-error" : ""}`.trim(),
-            style: { width: `${pct}%` },
-          }),
+          progressFill(`dl-gallery:${job.id}`, pct, failed ? "is-error" : ""),
         ),
         h(
           "p",
@@ -1057,10 +1098,12 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   }
 
   function fabDock(): HTMLElement {
+    const fresh = fabFresh;
+    fabFresh = false;
     const button = h(
       "button",
       {
-        class: "dl-fab",
+        class: `dl-fab ${fabOpen ? "is-open" : ""}`.trim(),
         type: "button",
         title: fabOpen ? "Close" : "Add download",
         "aria-label": fabOpen ? "Close" : "Add download",
@@ -1068,18 +1111,21 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         onclick: (event: Event) => {
           event.stopPropagation();
           fabOpen = !fabOpen;
+          fabFresh = fabOpen;
           headerMenu = false;
           rowMenuId = null;
           paint();
         },
       },
-      icon(fabOpen ? "close" : "plus", 18),
+      icon("plus", 18),
     );
     const dock = h("div", { class: "dl-fab-dock" }, button);
     if (fabOpen) {
+      const galleryItem = speedItem("Gallery album", "photos", "#AB47BC", () => showAddSheet({ url: "", gallery: true }));
+      const linkItem = speedItem("Add link", "download", "#42A5F5", () => showAddSheet({ url: "", gallery: false }));
       dock.prepend(
-        speedItem("Gallery album", "photos", "#AB47BC", () => showAddSheet({ url: "", gallery: true })),
-        speedItem("Add link", "download", "#42A5F5", () => showAddSheet({ url: "", gallery: false })),
+        fresh ? enterNow(galleryItem, 0) : galleryItem,
+        fresh ? enterNow(linkItem, 1) : linkItem,
       );
     }
     return dock;
@@ -1139,6 +1185,10 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     left = Math.max(margin, Math.min(left, window.innerWidth - menuRect.width - margin));
     menu.style.top = `${top}px`;
     menu.style.left = `${left}px`;
+    if (menuFresh) {
+      menuFresh = false;
+      menu.classList.add("menu-in");
+    }
   }
 
   function headerEntries(): MenuEntry[] {
@@ -1251,6 +1301,15 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     try {
       const removed = await downloadsClearFinished();
       toast(removed ? `Cleared ${removed}` : "Nothing finished to clear");
+      // Query after the backend call: a poll may have replaced the rows since.
+      const rows = [...shell.querySelectorAll<HTMLElement>(
+        ".dl-row.status-completed[data-dl-id], .dl-row.status-failed[data-dl-id], .dl-row.status-cancelled[data-dl-id]",
+      )];
+      if (removed && rows.length > 0) {
+        holdPaint = true;
+        await Promise.all(rows.map((row) => animateOut(row)));
+        holdPaint = false;
+      }
       await refresh();
     } catch (error) {
       toast(errorText(error), "error");
@@ -1375,6 +1434,14 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       const removed = await downloadsRemove(ids, box.checked);
       for (const id of ids) selectedIds.delete(id);
       toast(removed ? `Removed ${removed}` : "Nothing removed");
+      const rows = ids
+        .map((id) => shell.querySelector<HTMLElement>(`[data-dl-id="${CSS.escape(id)}"]`))
+        .filter((row): row is HTMLElement => row !== null);
+      if (rows.length > 0) {
+        holdPaint = true;
+        await Promise.all(rows.map((row) => animateOut(row)));
+        holdPaint = false;
+      }
       await refresh();
     } catch (error) {
       toast(errorText(error), "error");
@@ -1727,7 +1794,17 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   function dismissGallery(id: string): void {
     dismissed.add(id);
     galleryJobs.delete(id);
-    paint();
+    const row = shell.querySelector<HTMLElement>(`[data-dl-id="gallery:${CSS.escape(id)}"]`);
+    if (!row) {
+      paint();
+      return;
+    }
+    // Keep the row's exit on screen before the list is rebuilt.
+    holdPaint = true;
+    void animateOut(row).then(() => {
+      holdPaint = false;
+      paint();
+    });
   }
 
   async function fromClipboard(): Promise<void> {

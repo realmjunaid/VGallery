@@ -11,6 +11,7 @@ import coil3.memory.MemoryCache
 import coil3.video.VideoFrameDecoder
 import coil3.request.crossfade
 import com.vgallery.app.data.gallery.scheduleTrashMaintenance
+import com.vgallery.app.data.telegram.TeleDriveImageFetcher
 import com.vgallery.app.data.telegram.TeleDriveThumbFetcher
 import com.vgallery.app.data.telegram.TeleDriveThumbKeyer
 import com.vgallery.app.data.telegram.TeleDriveThumbUriKeyer
@@ -34,6 +35,9 @@ class VGalleryApp : Application(), SingletonImageLoader.Factory {
 
     @Inject
     lateinit var teleDriveThumbFetcherFactory: TeleDriveThumbFetcher.Factory
+
+    @Inject
+    lateinit var teleDriveImageFetcherFactory: TeleDriveImageFetcher.Factory
 
     @Inject
     @field:ApplicationScope
@@ -68,6 +72,8 @@ class VGalleryApp : Application(), SingletonImageLoader.Factory {
                 add(TeleDriveThumbKeyer())
                 add(TeleDriveThumbUriKeyer())
                 add(teleDriveThumbFetcherFactory)
+                // TeleDrive viewer: teldrive://<entryId> downloads (once) and decodes the full image.
+                add(teleDriveImageFetcherFactory)
             }
             .memoryCache {
                 MemoryCache.Builder()

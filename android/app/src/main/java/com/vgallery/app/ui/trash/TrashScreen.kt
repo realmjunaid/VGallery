@@ -60,12 +60,15 @@ import com.vgallery.app.data.gallery.TrashedItem
 import com.vgallery.app.ui.gallery.StaticGalleryImage
 import com.vgallery.app.ui.theme.Black
 import com.vgallery.app.ui.theme.ErrorRed
+import com.vgallery.app.ui.theme.Motion
 import com.vgallery.app.ui.theme.SurfaceElevated
 import com.vgallery.app.ui.theme.SurfaceVariant
 import com.vgallery.app.ui.theme.TextDisabled
 import com.vgallery.app.ui.theme.TextMuted
 import com.vgallery.app.ui.theme.TextPrimary
 import com.vgallery.app.ui.theme.TextSecondary
+import com.vgallery.app.ui.theme.animateEntrance
+import com.vgallery.app.ui.theme.motionAnimateItem
 
 /** One trashed item rendered as a grid tile. */
 @Composable
@@ -73,10 +76,11 @@ private fun TrashTile(
     item: TrashedItem,
     onClick: () -> Unit,
     onRestore: () -> Unit,
-    onDeleteForever: () -> Unit
+    onDeleteForever: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .aspectRatio(1f)
             .clip(RectangleShape)
             .background(SurfaceVariant)
@@ -231,7 +235,9 @@ fun TrashScreen(onBack: () -> Unit) {
         ) {
             if (trashed.isEmpty()) {
                 Box(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .animateEntrance(),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -271,7 +277,8 @@ fun TrashScreen(onBack: () -> Unit) {
                             onRestore = {
                                 viewModel.restore(listOf(item.uri)) { _, _ -> }
                             },
-                            onDeleteForever = { confirmSingleDelete = item }
+                            onDeleteForever = { confirmSingleDelete = item },
+                            modifier = motionAnimateItem(),
                         )
                     }
                 }
@@ -283,6 +290,7 @@ fun TrashScreen(onBack: () -> Unit) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .animateEntrance(durationMillis = Motion.Emphasized)
                         .background(Color.Black)
                         .clickable { previewIndex = -1 }
                 ) {

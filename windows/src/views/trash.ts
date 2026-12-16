@@ -7,7 +7,7 @@ import {
   restoreTrash,
   type TrashEntry,
 } from "../lib/api";
-import { askDialog, clear, h, iconButton, toast } from "../lib/dom";
+import { askDialog, animateOut, clear, enterOnce, h, iconButton, toast } from "../lib/dom";
 import { formatAge, formatBytes, plural } from "../lib/format";
 import { icon } from "../lib/icons";
 
@@ -40,8 +40,10 @@ export async function renderTrash(container: HTMLElement, ctx: TrashContext): Pr
         });
         if (!ok) return;
         try {
+          const rows = [...list.querySelectorAll<HTMLElement>(".trash-row")];
           const removed = await emptyTrash();
           toast(`${removed} ${plural(removed, "item")} deleted`);
+          await Promise.all(rows.map((row) => animateOut(row)));
           await ctx.onChanged();
           await load();
         } catch (error) {
@@ -108,14 +110,15 @@ export async function renderTrash(container: HTMLElement, ctx: TrashContext): Pr
       return;
     }
 
-    for (const entry of entries) {
-      list.append(renderRow(entry));
-    }
+    entries.forEach((entry, index) => {
+      list.append(enterOnce(renderRow(entry), `trash:${entry.id}`, index));
+    });
   }
 
   function renderRow(entry: TrashEntry): HTMLElement {
     const expired = Date.now() / 1000 - entry.trashedAt > THIRTY_DAYS;
     const thumb = h("div", { class: "trash-thumb" });
+    let rowEl: HTMLElement | null = null;
 
     if (entry.kind === "video") {
       thumb.append(icon("videos", 22));
@@ -145,6 +148,7 @@ export async function renderTrash(container: HTMLElement, ctx: TrashContext): Pr
               const restored = await restoreTrash([entry.id]);
               if (restored > 0) {
                 toast(`Restored ${entry.name}`);
+                if (rowEl) await animateOut(rowEl);
                 await ctx.onChanged();
                 await load();
               } else {
@@ -176,6 +180,7 @@ export async function renderTrash(container: HTMLElement, ctx: TrashContext): Pr
             try {
               await deleteForever([entry.id]);
               toast(`${entry.name} deleted forever`);
+              if (rowEl) await animateOut(rowEl);
               await ctx.onChanged();
               await load();
             } catch (error) {
@@ -188,7 +193,7 @@ export async function renderTrash(container: HTMLElement, ctx: TrashContext): Pr
       ),
     );
 
-    return h(
+    rowEl = h(
       "article",
       { class: "trash-row" },
       thumb,
@@ -201,6 +206,7 @@ export async function renderTrash(container: HTMLElement, ctx: TrashContext): Pr
       ),
       actions,
     );
+    return rowEl;
   }
 
   await load();

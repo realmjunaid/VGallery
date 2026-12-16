@@ -407,6 +407,8 @@ export interface DriveIndex {
   entries: DriveEntry[];
   tags: DriveTag[];
   folders: DriveFolder[];
+  /** Message-id space of `msgId`/`thumbMsgId`/`parts`; "server" is shared with Android. */
+  idSpace?: string;
 }
 
 export interface TgProgress {

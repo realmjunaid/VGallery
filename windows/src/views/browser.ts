@@ -52,7 +52,7 @@ import {
   savePopupSites,
   stripWww,
 } from "../lib/popup-store";
-import { askDialog, h, hasOverlay, openSheet, promptDialog, toast } from "../lib/dom";
+import { askDialog, animateOut, enterNow, enterOnce, h, hasOverlay, openSheet, promptDialog, toast } from "../lib/dom";
 import { icon } from "../lib/icons";
 
 export interface BrowserTab {
@@ -68,6 +68,8 @@ export interface BrowserContext {
 const tabs = new Map<string, BrowserTab>();
 let activeId: string | null = null;
 let showSwitcher = false;
+/** True for the first paint after the switcher opens, so its cards animate once. */
+let switcherFresh = false;
 let menuOpen = false;
 /** Installed extensions shown as toolbar icons; shared across browser mounts. */
 let extensionItems: BrowserExtensionInfo[] = [];
@@ -599,7 +601,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
 
   function tabChip(tab: BrowserTab): HTMLElement {
     const active = tab.id === activeId;
-    return h(
+    const chip = h(
       "div",
       {
         class: `browser-tab ${active ? "active" : ""}`.trim(),
@@ -637,9 +639,12 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
         icon("close", 12),
       ),
     );
+    return enterOnce(chip, `browser-tab:${tab.id}`);
   }
 
   async function closeTab(id: string): Promise<void> {
+    const chip = shell.querySelector<HTMLElement>(`.browser-tab[data-tab-id="${CSS.escape(id)}"]`);
+    if (chip) await animateOut(chip);
     if (liveTabs.delete(id)) {
       tabBounds.delete(id);
       if (visibleTabId === id) visibleTabId = null;
@@ -689,26 +694,30 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
 
     const shortcuts = loadShortcuts();
     const grid = h("div", { class: "ntp-grid" });
-    for (const sc of shortcuts) {
+    shortcuts.forEach((sc, index) => {
       grid.append(
-        h(
-          "button",
-          {
-            class: "ntp-tile",
-            type: "button",
-            title: sc.url,
-            onclick: () => openUrlInTab(sc.url, sc.title),
-            oncontextmenu: (event: MouseEvent) => {
-              event.preventDefault();
-              removeShortcut(sc.id);
-              paint();
+        enterOnce(
+          h(
+            "button",
+            {
+              class: "ntp-tile",
+              type: "button",
+              title: sc.url,
+              onclick: () => openUrlInTab(sc.url, sc.title),
+              oncontextmenu: (event: MouseEvent) => {
+                event.preventDefault();
+                removeShortcut(sc.id);
+                paint();
+              },
             },
-          },
-          favicon(sc.url),
-          h("span", {}, sc.title),
+            favicon(sc.url),
+            h("span", {}, sc.title),
+          ),
+          `ntp:${sc.id}`,
+          index,
         ),
       );
-    }
+    });
     if (shortcuts.length < 7) {
       grid.append(
         h(
@@ -793,41 +802,46 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   // --- tab switcher --------------------------------------------------------
 
   function renderSwitcher(): HTMLElement {
+    const fresh = switcherFresh;
+    switcherFresh = false;
     const grid = h("div", { class: "tab-switcher-grid" });
+    let slot = 0;
     for (const tab of tabs.values()) {
-      grid.append(
+      const card = h(
+        "article",
+        {
+          class: `tab-card ${tab.id === activeId ? "active" : ""}`.trim(),
+          dataset: { tabId: tab.id },
+        },
         h(
-          "article",
-          { class: `tab-card ${tab.id === activeId ? "active" : ""}`.trim() },
-          h(
-            "button",
-            {
-              class: "tab-card-body",
-              type: "button",
-              onclick: () => {
-                activeId = tab.id;
-                showSwitcher = false;
-                paint();
-              },
+          "button",
+          {
+            class: "tab-card-body",
+            type: "button",
+            onclick: () => {
+              activeId = tab.id;
+              showSwitcher = false;
+              paint();
             },
-            h("strong", {}, tab.title || "New tab"),
-            h("span", {}, isNtp(tab.url) ? "New tab page" : hostOf(tab.url)),
-          ),
-          h(
-            "button",
-            {
-              class: "icon-btn",
-              type: "button",
-              title: "Close tab",
-              onclick: (event: Event) => {
-                event.stopPropagation();
-                void closeTab(tab.id);
-              },
+          },
+          h("strong", {}, tab.title || "New tab"),
+          h("span", {}, isNtp(tab.url) ? "New tab page" : hostOf(tab.url)),
+        ),
+        h(
+          "button",
+          {
+            class: "icon-btn",
+            type: "button",
+            title: "Close tab",
+            onclick: (event: Event) => {
+              event.stopPropagation();
+              void closeTab(tab.id);
             },
-            icon("close", 14),
-          ),
+          },
+          icon("close", 14),
         ),
       );
+      grid.append(fresh ? enterNow(card, slot++) : card);
     }
     return h(
       "div",
@@ -904,6 +918,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       menuItem("plus", "New tab", newTab),
       menuItem("tabs", "Tab switcher", () => {
         showSwitcher = true;
+        switcherFresh = true;
         paint();
       }),
       sep(),
@@ -976,13 +991,20 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
           : h(
               "div",
               { class: "link-list" },
-              ...list.map((b) =>
-                linkRow(b, () => {
-                  removeBookmark(b.id);
-                  close();
-                  showBookmarks();
-                }),
-              ),
+              ...list.map((b, index) => {
+                let row: HTMLElement;
+                row = enterNow(
+                  linkRow(b, () => {
+                    void animateOut(row).then(() => {
+                      removeBookmark(b.id);
+                      close();
+                      showBookmarks();
+                    });
+                  }),
+                  index,
+                );
+                return row;
+              }),
             ),
       ),
     );
@@ -999,10 +1021,13 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
           : h(
               "div",
               { class: "link-list" },
-              ...list.map((b) =>
-                linkRow(b, undefined, () => {
-                  openUrlInTab(b.url, b.title);
-                }),
+              ...list.map((b, index) =>
+                enterNow(
+                  linkRow(b, undefined, () => {
+                    openUrlInTab(b.url, b.title);
+                  }),
+                  index,
+                ),
               ),
             ),
       ),
@@ -1196,10 +1221,11 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
 
       const siteRows: HTMLElement[] =
         sites.length > 0
-          ? sites.map((item) =>
-              h(
-                "div",
-                { class: "link-row popup-site-row" },
+          ? sites.map((item, index) =>
+              enterOnce(
+                h(
+                  "div",
+                  { class: "link-row popup-site-row" },
                 h(
                   "div",
                   { class: "link-row-main" },
@@ -1241,7 +1267,10 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
                   icon("close", 14),
                 ),
               ),
-            )
+              `popup-site:${item.host}`,
+              index,
+            ),
+          )
           : [h("p", { class: "sheet-note" }, "No sites yet. Turn on the site you are on, or add a domain below.")];
 
       const addInput = h("input", {
@@ -1422,7 +1451,11 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
                 );
                 return;
               }
-              list.replaceChildren(...items.map((item) => extensionRow(item, refresh)));
+              list.replaceChildren(
+                ...items.map((item, index) =>
+                  enterOnce(extensionRow(item, refresh), `extension:${item.id}`, index),
+                ),
+              );
             })
             .catch((error) =>
               list.replaceChildren(

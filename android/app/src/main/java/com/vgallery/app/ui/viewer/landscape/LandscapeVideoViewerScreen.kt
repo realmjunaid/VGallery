@@ -3,6 +3,7 @@ package com.vgallery.app.ui.viewer.landscape
 import androidx.compose.material.icons.outlined.*
 import com.vgallery.app.ui.theme.OutlinedButton
 import com.vgallery.app.ui.theme.IconButton
+import com.vgallery.app.ui.theme.Motion
 import androidx.compose.ui.graphics.RectangleShape
 import android.app.Activity
 import android.content.Context
@@ -360,8 +361,8 @@ private fun LandscapePagerContent(
         }
         AnimatedVisibility(
             visible = showSeekLeft.value,
-            enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(300)),
+            enter = fadeIn(Motion.standard(Motion.Fast)),
+            exit = fadeOut(Motion.exit()),
             modifier = Modifier.align(Alignment.CenterStart).padding(start = 64.dp)
         ) {
             Surface(shape = RectangleShape, color = Color.Black.copy(alpha = 0.6f)) {
@@ -389,8 +390,8 @@ private fun LandscapePagerContent(
         }
         AnimatedVisibility(
             visible = showSeekRight.value,
-            enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(300)),
+            enter = fadeIn(Motion.standard(Motion.Fast)),
+            exit = fadeOut(Motion.exit()),
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 64.dp)
         ) {
             Surface(shape = RectangleShape, color = Color.Black.copy(alpha = 0.6f)) {
@@ -413,8 +414,8 @@ private fun LandscapePagerContent(
         // Center Controls (Previous, Large Play/Pause, Next)
         AnimatedVisibility(
             visible = (uiState.showControls || !uiState.isPlaying) && currentFailure == null,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier.align(Alignment.Center)
         ) {
             Row(
@@ -484,8 +485,8 @@ private fun LandscapePagerContent(
         // Top Bar Overlay
         AnimatedVisibility(
             visible = uiState.showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Box(
@@ -556,8 +557,8 @@ private fun LandscapePagerContent(
         // Bottom Controls Overlay
         AnimatedVisibility(
             visible = uiState.showControls,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            enter = fadeIn(Motion.standard()),
+            exit = fadeOut(Motion.standard()),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Box(

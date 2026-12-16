@@ -13,6 +13,7 @@ import qrcode from "qrcode-generator";
 import {
   assetUrl,
   inTauri,
+  openExternal,
   telegramCacheClear,
   telegramCacheSize,
   telegramChannelEnsure,
@@ -41,7 +42,7 @@ import {
   type TgQrStep,
   type TgStatus,
 } from "../lib/api";
-import { askDialog, h, openSheet, toast } from "../lib/dom";
+import { askDialog, animateOut, enterOnce, h, openSheet, toast } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { openFeed } from "./feed";
 
@@ -104,6 +105,30 @@ function liveEntries(index: DriveIndex): DriveEntry[] {
   return index.entries.filter((entry) => !entry.deleted);
 }
 
+/**
+ * Cheap fingerprint of an index's contents. Two merged copies can share a
+ * `rev` yet differ (the merge keeps the max rev), so change detection cannot
+ * rely on `rev` alone.
+ */
+function indexSignature(index: DriveIndex): string {
+  const entryStamp = index.entries.reduce((sum, entry) => sum + entry.modifiedAt, 0);
+  return [
+    index.rev,
+    index.updatedAt,
+    index.entries.length,
+    index.tags.length,
+    index.folders.length,
+    entryStamp,
+  ].join(":");
+}
+
+/** True when `next` may replace `current`: different contents and not an older rev. */
+function indexIsNewer(next: DriveIndex, current: DriveIndex | null): boolean {
+  if (!current) return true;
+  if (next.rev < current.rev) return false;
+  return indexSignature(next) !== indexSignature(current);
+}
+
 function taggedIds(
   index: DriveIndex,
   tagId: string | null,
@@ -114,8 +139,17 @@ function taggedIds(
 }
 
 export interface TeleDriveContext {
-  /** Opens media through the app's feed so back/history keep working. */
-  onOpenMedia?: (item: MediaItem) => void;
+  /**
+   * Opens media through the app's feed so back/history keep working.
+   * `onOpen` replaces the feed's "open externally" action (stream items must
+   * be cached and shell-opened, never opened as an http URL).
+   */
+  onOpenMedia?: (
+    items: MediaItem[],
+    startIndex: number,
+    title: string,
+    onOpen?: (item: MediaItem) => void,
+  ) => void;
 }
 
 export async function renderTeleDrive(
@@ -129,6 +163,9 @@ export async function renderTeleDrive(
   let pollTimer = 0;
   let qrTimer = 0;
   let bootSeq = 0;
+  // Guards against an older poll response landing after a newer one.
+  let pollSeq = 0;
+  let pollInFlight = false;
   let stage: LoginStage = "key";
   let keyCardRequested = false;
   let passwordHint: string | null = null;
@@ -136,6 +173,39 @@ export async function renderTeleDrive(
   let progress: TgProgress | null = null;
   const unlisteners: UnlistenFn[] = [];
   const observers: IntersectionObserver[] = [];
+
+  // --- motion --------------------------------------------------------------
+  //
+  // render() rebuilds the view, so naive CSS animations would replay on every
+  // index poll. Remember what was already on screen and animate only new
+  // tiles; re-animate the chrome only when what it shows actually changed.
+  const seenTiles = new Set<string>();
+  const lastChrome = new Map<string, string>();
+  let tileSlot = 0;
+
+  /** True when `value` differs from the last one seen for `key`. */
+  function chromeChanged(key: string, value: string): boolean {
+    const changed = lastChrome.get(key) !== value;
+    lastChrome.set(key, value);
+    return changed;
+  }
+
+  /** Stagger delay for a tile that was not on screen before, else null. */
+  function tileDelay(key: string): string | null {
+    if (seenTiles.has(key)) return null;
+    seenTiles.add(key);
+    const delay = Math.min(tileSlot, 12) * 18;
+    tileSlot += 1;
+    return `${delay}ms`;
+  }
+
+  /** Class/style props for a tile entering (or already on) screen. */
+  function tileMotion(key: string): { class: string; style?: { animationDelay: string } } {
+    const delay = tileDelay(key);
+    return delay === null
+      ? { class: "td-instant" }
+      : { class: "td-entering", style: { animationDelay: delay } };
+  }
 
   const alive = () => !disposed && shell.isConnected;
 
@@ -151,7 +221,7 @@ export async function renderTeleDrive(
 
   async function refreshIndex(): Promise<void> {
     const index = await telegramIndexGet();
-    cachedIndex = index;
+    if (indexIsNewer(index, cachedIndex)) cachedIndex = index;
   }
 
   // --- rendering -----------------------------------------------------------
@@ -593,7 +663,11 @@ export async function renderTeleDrive(
             }).then((ok) => {
               if (!ok) return;
               void telegramLogout()
-                .then(() => boot(true))
+                .then(() => {
+                  // The next account starts from its own index, not this one.
+                  cachedIndex = null;
+                  return boot(true);
+                })
                 .catch((error) => toast(String(error), "error"));
             });
           },
@@ -606,11 +680,11 @@ export async function renderTeleDrive(
   /** Pick which Telegram channel stores the TeleDrive index and files. */
   function showChannelSheet(): void {
     let close = () => {};
-    const list = h(
-      "div",
-      { class: "link-list" },
-      h("p", { class: "sheet-note" }, "Loading channels…"),
-    );
+    const list = h("div", { class: "link-list" });
+    // Rows arrive after the fetch: expand the list instead of snapping it in.
+    const disclosure = h("div", { class: "disclosure" }, list);
+    const loading = h("p", { class: "sheet-note" }, "Loading channels…");
+    const reveal = () => requestAnimationFrame(() => disclosure.classList.add("open"));
     const body = h(
       "div",
       { class: "sheet-body" },
@@ -629,6 +703,8 @@ export async function renderTeleDrive(
               .then((title) => {
                 toast(`Using ${title}`);
                 close();
+                // Another channel's index may have a lower rev: start clean.
+                cachedIndex = null;
                 void boot(true);
               })
               .catch((error) => toast(String(error), "error"));
@@ -637,55 +713,65 @@ export async function renderTeleDrive(
         icon("refresh", 16),
         "Use automatic VGallery Drive",
       ),
-      list,
+      loading,
+      disclosure,
     );
     close = openSheet("Storage channel", () => body, { wide: true });
-    telegramChannelsList()      .then((channels) => {
+    telegramChannelsList()
+      .then((channels) => {
+        loading.remove();
         if (channels.length === 0) {
-          list.replaceChildren(h("p", { class: "sheet-note" }, "No channels found in this account."));
-          return;
-        }
-        list.replaceChildren(
-          ...channels.map((channel) =>
-            h(
-              "div",
-              { class: "link-row" },
-              h(
-                "div",
-                { class: "link-row-main" },
-                h("strong", {}, channel.title),
-                h("span", {}, `Channel ${channel.id}`),
-              ),
-              h(
-                "button",
-                {
-                  class: "btn btn-ghost",
-                  type: "button",
-                  onclick: () => {
-                    telegramChannelSet(channel.id, channel.accessHash, channel.title)
-                      .then(() => {
-                        toast(`Using ${channel.title}`);
-                        close();
-                        void boot(true);
-                      })
-                      .catch((error) => toast(String(error), "error"));
-                  },
-                },
-                "Use",
+          list.append(h("p", { class: "sheet-note" }, "No channels found in this account."));
+        } else {
+          list.append(
+            ...channels.map((channel, index) =>
+              enterOnce(
+                h(
+                  "div",
+                  { class: "link-row" },
+                  h(
+                    "div",
+                    { class: "link-row-main" },
+                    h("strong", {}, channel.title),
+                    h("span", {}, `Channel ${channel.id}`),
+                  ),
+                  h(
+                    "button",
+                    {
+                      class: "btn btn-ghost",
+                      type: "button",
+                      onclick: () => {
+                        telegramChannelSet(channel.id, channel.accessHash, channel.title)
+                          .then(() => {
+                            toast(`Using ${channel.title}`);
+                            close();
+                            // Another channel's index may have a lower rev: start clean.
+                            cachedIndex = null;
+                            void boot(true);
+                          })
+                          .catch((error) => toast(String(error), "error"));
+                      },
+                    },
+                    "Use",
+                  ),
+                ),
+                `channel:${channel.id}`,
+                index,
               ),
             ),
-          ),
-        );
+          );
+        }
+        reveal();
       })
-      .catch((error) =>
-        list.replaceChildren(h("p", { class: "sheet-note" }, String(error))),
-      );
+      .catch((error) => {
+        loading.remove();
+        list.append(h("p", { class: "sheet-note" }, String(error)));
+        reveal();
+      });
   }
 
-  function renderLibrary(): HTMLElement {    const index = cachedIndex;
-    if (!index) {
-      return h("div", { class: "td-empty" }, h("p", {}, "Loading TeleDrive…"));
-    }
+  /** The entries the grid shows: current folder, Photos/Videos subtab, tag filter. */
+  function folderEntries(index: DriveIndex): DriveEntry[] {
     const tagIds = taggedIds(index, tagFilter);
     const inTag = (entry: DriveEntry): boolean =>
       !tagIds ||
@@ -695,18 +781,38 @@ export async function renderTeleDrive(
           hostFolder(entry.folder) === hostFolder(folder) ||
           hostFolder(entry.folder).startsWith(`${hostFolder(folder)}/`),
       );
-    const entries = liveEntries(index)
+    return liveEntries(index)
       .filter((entry) => (subTab === "photos" ? entry.kind === "image" : entry.kind === "video"))
-      .filter(inTag);
-    const inFolder = entries.filter((entry) => hostFolder(entry.folder) === hostFolder(currentFolder));
+      .filter(inTag)
+      .filter((entry) => hostFolder(entry.folder) === hostFolder(currentFolder));
+  }
+
+  function renderLibrary(): HTMLElement {
+    const index = cachedIndex;
+    if (!index) {
+      const skeletons = h("div", { class: "td-grid td-skeleton-grid" });
+      for (let i = 0; i < 6; i += 1) skeletons.append(h("div", { class: "td-skeleton" }));
+      return h(
+        "div",
+        { class: "td-library" },
+        h("div", { class: "td-empty" }, h("p", {}, "Loading TeleDrive…")),
+        skeletons,
+      );
+    }
+    const inFolder = folderEntries(index);
     const subfolders = folderChildren(index, currentFolder);
+    tileSlot = 0;
+    const chromeMotion = chromeChanged(
+      "chrome",
+      [currentFolder, subTab, tagFilter ?? ""].join("|"),
+    );
 
     const wrap = h("div", { class: "td-library" });
-    const tagChips = renderTagChips(index);
+    const tagChips = renderTagChips(index, chromeMotion);
     wrap.append(
       h(
         "div",
-        { class: "td-subtabs" },
+        { class: `td-subtabs${chromeMotion ? " td-animate" : ""}` },
         ...(
           [
             ["photos", "Photos"],
@@ -727,17 +833,19 @@ export async function renderTeleDrive(
           ),
         ),
       ),
-      renderBreadcrumb(),
+      renderBreadcrumb(chromeMotion),
       ...(tagChips ? [tagChips] : []),
     );
 
     const grid = h("div", { class: "td-grid" });
     if (currentFolder !== "/") {
+      const motion = tileMotion(`folder-up:${currentFolder}`);
       grid.append(
         h(
           "button",
           {
-            class: "td-folder up",
+            class: `td-folder up ${motion.class}`.trim(),
+            style: motion.style,
             type: "button",
             onclick: () => {
               currentFolder = parentFolder(currentFolder);
@@ -767,7 +875,7 @@ export async function renderTeleDrive(
     return wrap;
   }
 
-  function renderBreadcrumb(): HTMLElement {
+  function renderBreadcrumb(animate: boolean): HTMLElement {
     const parts = folderParts(currentFolder);
     const crumbs: HTMLElement[] = [
       h(
@@ -803,15 +911,19 @@ export async function renderTeleDrive(
         ),
       );
     });
-    return h("div", { class: "td-breadcrumb" }, ...crumbs);
+    return h(
+      "div",
+      { class: `td-breadcrumb${animate ? " td-animate" : ""}` },
+      ...crumbs,
+    );
   }
 
-  function renderTagChips(index: DriveIndex): HTMLElement | null {
+  function renderTagChips(index: DriveIndex, animate: boolean): HTMLElement | null {
     const tags = index.tags.filter((tag) => !tag.deleted);
     if (tags.length === 0) return null;
     return h(
       "div",
-      { class: "td-tag-chips" },
+      { class: `td-tag-chips${animate ? " td-animate" : ""}` },
       h(
         "button",
         {
@@ -848,6 +960,7 @@ export async function renderTeleDrive(
     const inSubtree = entries.filter(
       (entry) => hostFolder(entry.folder) === folder || hostFolder(entry.folder).startsWith(`${folder}/`),
     );
+    const motion = tileMotion(`folder:${folder}`);
     const cover = h("span", { class: "td-folder-cover" }, icon("folder", 20));
     const first = inSubtree.find((entry) => entry.thumbMsgId);
     if (first) {
@@ -863,7 +976,8 @@ export async function renderTeleDrive(
     return h(
       "button",
       {
-        class: "td-folder",
+        class: `td-folder ${motion.class}`.trim(),
+        style: motion.style,
         type: "button",
         onclick: () => {
           currentFolder = folder;
@@ -923,10 +1037,13 @@ export async function renderTeleDrive(
     }
     if (entry.kind === "video") thumb.append(h("span", { class: "td-video-badge" }, icon("play", 12)));
 
+    const motion = tileMotion(`entry:${entry.id}:${entry.modifiedAt}`);
     const card = h(
       "article",
       {
-        class: "td-item",
+        class: `td-item ${motion.class}`.trim(),
+        style: motion.style,
+        dataset: { tdId: entry.id },
         oncontextmenu: (event: MouseEvent) => {
           event.preventDefault();
           showEntryActions(entry);
@@ -961,47 +1078,72 @@ export async function renderTeleDrive(
 
   function renderProgress(): HTMLElement | null {
     if (!progress) return null;
-    const percent =
-      progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0;
+    const percent = progressPercent();
     return h(
       "div",
       { class: "td-progress" },
-      h("span", {}, `${progress.phase === "upload" ? "Uploading" : "Downloading"} ${progress.name} · ${percent}%`),
+      h("span", {}, progressLabel()),
       h("div", { class: "td-progress-bar" }, h("div", { style: { width: `${percent}%` } })),
     );
   }
 
-  // --- actions -------------------------------------------------------------
-
-  async function openEntry(entry: DriveEntry): Promise<void> {
-    try {
-      const item = await mediaItemFor(entry);
-      if (ctx.onOpenMedia) {
-        ctx.onOpenMedia(item);
-        return;
-      }
-      openFeed({
-        items: [item],
-        startIndex: 0,
-        title: entry.name,
-        autoplaySeconds: 5,
-        onClose: () => undefined,
-        onInfo: () => undefined,
-        onOpen: () => undefined,
-      });
-    } catch (error) {
-      toast(String(error), "error");
-    }
+  function progressPercent(): number {
+    if (!progress || progress.total <= 0) return 0;
+    return Math.min(100, Math.round((progress.done / progress.total) * 100));
   }
 
-  async function mediaItemFor(entry: DriveEntry): Promise<MediaItem> {
+  function progressLabel(): string {
+    if (!progress) return "";
+    const phase = progress.phase === "upload" ? "Uploading" : "Downloading";
+    return `${phase} ${progress.name} · ${progressPercent()}%`;
+  }
+
+  // --- actions -------------------------------------------------------------
+
+  /** Open a TeleDrive file outside the app: cache it, then shell-open the file. */
+  function openCachedExternally(id: string): void {
+    void telegramDownload(id)
+      .then((path) => openExternal(path))
+      .catch((error) => toast(String(error), "error"));
+  }
+
+  function openEntry(entry: DriveEntry): void {
+    // Audio, PDFs and other documents have no in-app viewer.
+    if (entry.kind !== "image" && entry.kind !== "video") {
+      openCachedExternally(entry.id);
+      return;
+    }
+    // Open the same list the grid shows, at the clicked item, so the feed
+    // scrolls through the whole folder and back/history restore it like local.
+    const index = cachedIndex;
+    const list = index ? folderEntries(index) : [entry];
+    const entries = list.length > 0 ? list : [entry];
+    const startIndex = Math.max(0, entries.findIndex((item) => item.id === entry.id));
+    const items = entries.map(mediaItemFrom);
+    const title = folderParts(currentFolder).pop() ?? "TeleDrive";
+    const onOpen = (item: MediaItem) => openCachedExternally(item.id);
+    if (ctx.onOpenMedia) {
+      ctx.onOpenMedia(items, startIndex, title, onOpen);
+      return;
+    }
+    openFeed({
+      items,
+      startIndex,
+      title,
+      autoplaySeconds: 5,
+      onClose: () => undefined,
+      onInfo: () => undefined,
+      onOpen,
+    });
+  }
+
+  function mediaItemFrom(entry: DriveEntry): MediaItem {
     const isVideo = entry.kind === "video";
-    const path = isVideo
-      ? telegramStreamUrl(entry.msgId, entry.name)
-      : await telegramDownload(entry.id);
     return {
       id: entry.id,
-      path,
+      // tgstream is MIME-agnostic: it streams any indexed document by message
+      // id, so images and videos share one URL form.
+      path: telegramStreamUrl(entry.msgId, entry.name),
       name: entry.name,
       folder: folderParts(entry.folder).pop() ?? "TeleDrive",
       folderPath: entry.folder,
@@ -1009,27 +1151,30 @@ export async function renderTeleDrive(
       kind: isVideo ? "video" : "image",
       size: entry.size,
       modified: entry.modifiedAt,
-      width: 0,
-      height: 0,
+      width: entry.width,
+      height: entry.height,
     };
   }
 
   // --- index writes are serialized so two saves cannot resolve out of order
   let saveChain: Promise<void> = Promise.resolve();
   let pendingSaves = 0;
+  let saveSeq = 0;
 
   function saveDriveIndex(next: DriveIndex): void {
     cachedIndex = next;
     render();
     pendingSaves += 1;
+    const seq = ++saveSeq;
     saveChain = saveChain
       .then(() => telegramIndexSave(next))
       .then((saved) => {
-        // Never let a stale response replace newer state.
-        if (!cachedIndex || saved.rev >= cachedIndex.rev) {
-          cachedIndex = saved;
-          render();
-        }
+        // Never let a stale response replace newer state: only the last save
+        // applies, and only when it actually changed something.
+        if (seq !== saveSeq) return;
+        if (!indexIsNewer(saved, cachedIndex)) return;
+        cachedIndex = saved;
+        render();
       })
       .catch((error) => toast(String(error), "error"))
       .finally(() => {
@@ -1256,12 +1401,21 @@ export async function renderTeleDrive(
                 ],
               }).then((ok) => {
                 if (!ok) return;
+                // A poll must not overwrite the tombstoned index this returns.
+                pendingSaves += 1;
                 void telegramDelete([entry.id])
-                  .then((saved) => {
+                  .then(async (saved) => {
+                    const tile = shell.querySelector<HTMLElement>(
+                      `[data-td-id="${CSS.escape(entry.id)}"]`,
+                    );
+                    if (tile) await animateOut(tile);
                     cachedIndex = saved;
                     render();
                   })
-                  .catch((error) => toast(String(error), "error"));
+                  .catch((error) => toast(String(error), "error"))
+                  .finally(() => {
+                    pendingSaves = Math.max(0, pendingSaves - 1);
+                  });
               });
             },
           },
@@ -1348,9 +1502,16 @@ export async function renderTeleDrive(
       if (typeof picked !== "string") return;
       progress = { phase: "upload", name: picked, done: 0, total: 0 };
       render();
-      const saved = await telegramUpload([picked], currentFolder);
-      cachedIndex = saved;
-      toast("Folder synced to TeleDrive");
+      // The upload returns the merged index; keep polls away until it lands.
+      pendingSaves += 1;
+      try {
+        const saved = await telegramUpload([picked], currentFolder);
+        cachedIndex = saved;
+        render();
+        toast("Folder synced to TeleDrive");
+      } finally {
+        pendingSaves = Math.max(0, pendingSaves - 1);
+      }
     } catch (error) {
       toast(String(error), "error");
     } finally {
@@ -1411,27 +1572,47 @@ export async function renderTeleDrive(
     listen<TgProgress>("vgallery:tg-progress", (event) => {
       progress = event.payload;
       if (!alive()) return;
-      const bar = shell.querySelector(".td-progress");
-      if (bar) bar.replaceWith(renderProgress() ?? h("span"));
-      else if (progress.phase === "upload") shell.append(renderProgress() ?? h("span"));
+      // Update the bar in place so its width can glide between events.
+      const bar = shell.querySelector<HTMLElement>(".td-progress");
+      if (bar) {
+        const label = bar.querySelector("span");
+        if (label) label.textContent = progressLabel();
+        const fill = bar.querySelector<HTMLElement>(".td-progress-bar > div");
+        if (fill) fill.style.width = `${progressPercent()}%`;
+      } else if (progress.phase === "upload") {
+        shell.append(renderProgress() ?? h("span"));
+      }
     }),
   );
 
   // Real-time: other devices change the index; merge it every few seconds.
-  pollTimer = window.setInterval(() => {
-    if (!alive() || !cachedStatus?.authorized || document.hidden) return;
+  function pollIndex(force = false): void {
+    if (!alive() || !cachedStatus?.authorized) return;
     // A save in flight owns cachedIndex; a poll would race it.
     if (pendingSaves > 0) return;
+    if (!force && (document.hidden || pollInFlight)) return;
+    pollInFlight = true;
+    const seq = ++pollSeq;
     telegramIndexGet()
       .then((index) => {
-        if (!alive() || pendingSaves > 0) return;
-        if (!cachedIndex || index.rev !== cachedIndex.rev) {
-          cachedIndex = index;
-          render();
-        }
+        // A newer poll started meanwhile: this answer is stale.
+        if (!alive() || seq !== pollSeq || pendingSaves > 0) return;
+        if (!indexIsNewer(index, cachedIndex)) return;
+        cachedIndex = index;
+        render();
       })
-      .catch(() => undefined);
-  }, 12000);
+      .catch(() => undefined)
+      .finally(() => {
+        if (seq === pollSeq) pollInFlight = false;
+      });
+  }
+  pollTimer = window.setInterval(() => pollIndex(), 6000);
+  // Coming back to the window is the moment the user expects fresh data.
+  const refreshWhenVisible = () => {
+    if (document.visibilityState === "visible") pollIndex(true);
+  };
+  document.addEventListener("visibilitychange", refreshWhenVisible);
+  window.addEventListener("focus", refreshWhenVisible);
 
   void boot(true);
 
@@ -1439,6 +1620,8 @@ export async function renderTeleDrive(
     disposed = true;
     bootSeq += 1;
     window.clearInterval(pollTimer);
+    document.removeEventListener("visibilitychange", refreshWhenVisible);
+    window.removeEventListener("focus", refreshWhenVisible);
     stopQr();
     for (const off of unlisteners) off();
     unlisteners.length = 0;
@@ -1466,5 +1649,8 @@ function folderChildren(index: DriveIndex, path: string): string[] {
 
 /** Used by the main shell when a Local item is synced to TeleDrive. */
 export async function syncPathsToTeleDrive(paths: string[], folder = "/"): Promise<DriveIndex> {
-  return telegramUpload(paths, folder);
+  const saved = await telegramUpload(paths, folder);
+  // Keep the mounted view's cache fresh; it re-renders on its next paint.
+  if (indexIsNewer(saved, cachedIndex)) cachedIndex = saved;
+  return saved;
 }

@@ -39,6 +39,51 @@ export function clear(el: Element): void {
   while (el.firstChild) el.removeChild(el.firstChild);
 }
 
+// --- motion helpers ---------------------------------------------------------
+//
+// Views rebuild their DOM on every paint, so a plain CSS animation would replay
+// on each data refresh. These helpers let a node animate exactly once (or every
+// time, for transient surfaces such as sheet contents), and let a node play a
+// short exit before the caller re-renders.
+
+const enteredKeys = new Set<string>();
+
+/** Fade + slide an element in, every time it is called. */
+export function enterNow(el: HTMLElement, slot = 0): HTMLElement {
+  el.classList.add("enter");
+  el.style.animationDelay = `${Math.min(Math.max(0, slot), 8) * 20}ms`;
+  return el;
+}
+
+/** Fade + slide in only the first time `key` is seen; later renders stay still. */
+export function enterOnce(el: HTMLElement, key: string, slot = 0): HTMLElement {
+  if (enteredKeys.has(key)) return el;
+  // A long-running window must not grow this set forever.
+  if (enteredKeys.size > 4096) enteredKeys.clear();
+  enteredKeys.add(key);
+  return enterNow(el, slot);
+}
+
+/**
+ * Play the exit animation on an element and resolve when it is done (or after a
+ * safety timeout when the element is gone or motion is reduced).
+ */
+export function animateOut(el: Element, ms = 140): Promise<void> {
+  if (!el.isConnected) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      el.removeEventListener("animationend", finish);
+      resolve();
+    };
+    el.classList.add("leave");
+    el.addEventListener("animationend", finish, { once: true });
+    window.setTimeout(finish, ms + 80);
+  });
+}
+
 export function iconButton(
   name: IconName,
   label: string,
@@ -62,11 +107,16 @@ export function iconButton(
 export function toast(message: string, kind: "info" | "error" = "info"): void {
   const root = document.getElementById("toast-root");
   if (!root) return;
-  const node = h("div", { class: `toast ${kind === "error" ? "toast-error" : ""}` }, message);
+  const node = h(
+    "div",
+    { class: `toast ${kind === "error" ? "toast-error" : ""}`.trim(), role: kind === "error" ? "alert" : "status" },
+    message,
+  );
   root.append(node);
   requestAnimationFrame(() => node.classList.add("show"));
   window.setTimeout(() => {
     node.classList.remove("show");
+    node.classList.add("leaving");
     window.setTimeout(() => node.remove(), 220);
   }, 2800);
 }
@@ -115,6 +165,17 @@ function restoreFocus(node: HTMLElement | null): void {
   }
 }
 
+/**
+ * Fade the backdrop and its panel out, then remove it. The caller has already
+ * settled its promise, so this only delays the DOM removal, never the result.
+ */
+function dismissOverlay(backdrop: HTMLElement): void {
+  if (!backdrop.isConnected) return;
+  backdrop.classList.remove("show");
+  backdrop.classList.add("leaving");
+  window.setTimeout(() => backdrop.remove(), 200);
+}
+
 export function askDialog(options: {
   title: string;
   body?: Node | string;
@@ -130,7 +191,7 @@ export function askDialog(options: {
       if (settled) return;
       settled = true;
       document.removeEventListener("keydown", onKey);
-      backdrop.remove();
+      dismissOverlay(backdrop);
       restoreFocus(previous);
       resolve(value);
     };
@@ -173,7 +234,7 @@ export function askDialog(options: {
     );
     document.addEventListener("keydown", onKey);
     root.append(backdrop);
-    requestAnimationFrame(() => backdrop.classList.add("show"));
+    requestAnimationFrame(() => { if (backdrop.isConnected && !backdrop.classList.contains("leaving")) backdrop.classList.add("show"); });
     const primary = backdrop.querySelector<HTMLButtonElement>(".btn-primary");
     (primary ?? buttons[0])?.focus({ preventScroll: true });
   });
@@ -202,7 +263,7 @@ export function promptDialog(options: {
       if (settled) return;
       settled = true;
       document.removeEventListener("keydown", onKey);
-      backdrop.remove();
+      dismissOverlay(backdrop);
       restoreFocus(previous);
       resolve(value);
     };
@@ -262,7 +323,7 @@ export function promptDialog(options: {
     );
     document.addEventListener("keydown", onKey);
     root.append(backdrop);
-    requestAnimationFrame(() => backdrop.classList.add("show"));
+    requestAnimationFrame(() => { if (backdrop.isConnected && !backdrop.classList.contains("leaving")) backdrop.classList.add("show"); });
     input.focus({ preventScroll: true });
     input.select();
   });
@@ -283,7 +344,8 @@ export function openSheet(
     closed = true;
     document.removeEventListener("keydown", onKey);
     backdrop.classList.remove("show");
-    window.setTimeout(() => backdrop.remove(), 160);
+    backdrop.classList.add("leaving");
+    window.setTimeout(() => backdrop.remove(), 200);
     restoreFocus(previous);
   };
   const onKey = (event: KeyboardEvent) => {
@@ -325,7 +387,7 @@ export function openSheet(
   );
   document.addEventListener("keydown", onKey);
   root.append(backdrop);
-  requestAnimationFrame(() => backdrop.classList.add("show"));
+  requestAnimationFrame(() => { if (backdrop.isConnected && !backdrop.classList.contains("leaving")) backdrop.classList.add("show"); });
   dialog.focus({ preventScroll: true });
   return close;
 }

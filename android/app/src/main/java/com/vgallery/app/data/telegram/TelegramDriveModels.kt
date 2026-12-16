@@ -73,23 +73,37 @@ data class DriveIndex(
     }.toString()
 
     /**
-     * Converts an old index's TDLib message ids to server ids, once. Ids that are already
-     * server ids (small, not a multiple of 2^20) are left alone, and a marked index returns
-     * itself unchanged, so the migration can never run twice.
+     * Converts an old index's TDLib message ids to server ids, once. The whole index must be
+     * TDLib-shaped for that: every positive id is a multiple of 2^20 (a TDLib id). One ordinary
+     * server id proves the index is already in the shared space, so nothing is divided: a
+     * genuine server id that happens to be a multiple of 2^20 must survive, and Windows
+     * dropping the marker must not make this run again and corrupt it.
      */
     fun migrateIdSpace(): DriveIndex {
         if (idSpace == ID_SPACE_SERVER) return this
-        fun migrate(id: Long): Long =
-            if (id >= TD_SERVER_ID_MULTIPLIER && id % TD_SERVER_ID_MULTIPLIER == 0L) {
-                id / TD_SERVER_ID_MULTIPLIER
-            } else {
-                id
+        val ids = buildList {
+            entries.forEach { entry ->
+                add(entry.msgId)
+                entry.thumbMsgId?.let { add(it) }
+                entry.parts.forEach { add(it.msgId) }
             }
+        }.filter { it > 0 }
+        val tdlibShaped = ids.isNotEmpty() &&
+            ids.all { it % TD_SERVER_ID_MULTIPLIER == 0L } &&
+            ids.any { it >= TD_SERVER_ID_MULTIPLIER }
+        if (!tdlibShaped) {
+            // Nothing is TDLib-shaped: the ids are already server ids and only the marker was
+            // lost. Claiming it back stops this check from running on every load.
+            return copy(idSpace = ID_SPACE_SERVER)
+        }
+        fun migrate(id: Long): Long =
+            if (id > 0) id / TD_SERVER_ID_MULTIPLIER else id
         val migratedEntries = entries.map { entry ->
             val parts = entry.parts.map { it.copy(msgId = migrate(it.msgId)) }
             entry.copy(
-                // Kept consistent: the entry's id is its first usable part's, else its own.
-                msgId = parts.firstOrNull()?.msgId?.takeIf { it > 0 } ?: migrate(entry.msgId),
+                // The entry's id is its first part's by convention: keep them consistent.
+                id = if (parts.isNotEmpty()) "m${parts.first().msgId}" else entry.id,
+                msgId = migrate(entry.msgId),
                 thumbMsgId = entry.thumbMsgId?.let(::migrate)?.takeIf { it > 0 },
                 parts = parts,
             )
@@ -351,8 +365,9 @@ const val TOMBSTONE_TTL_MS: Long = 30L * 24 * 60 * 60 * 1000
 
 /**
  * Keeps the newest version of every entry, tag and folder (Windows' merge: the remote wins
- * only when it is strictly newer, so a tie keeps the local copy), then drops tombstones older
- * than 30 days. `rev`/`updatedAt` advance to the larger of the two.
+ * only when it is strictly newer; on an equal `modifiedAt` a deleted tombstone wins over a
+ * live item, so both devices pick the same copy, and otherwise the local copy is kept), then
+ * drops tombstones older than 30 days. `rev`/`updatedAt` advance to the larger of the two.
  */
 fun mergeIndex(
     local: DriveIndex,
@@ -364,12 +379,23 @@ fun mergeIndex(
     val safeLocal = local.migrateIdSpace()
     val safeRemote = remote.migrateIdSpace()
     val cutoff = nowMs - TOMBSTONE_TTL_MS
-    fun <T> mergeBy(localItems: List<T>, remoteItems: List<T>, key: (T) -> String, modified: (T) -> Long): List<T> {
+    fun <T> mergeBy(
+        localItems: List<T>,
+        remoteItems: List<T>,
+        key: (T) -> String,
+        modified: (T) -> Long,
+        deleted: (T) -> Boolean,
+    ): List<T> {
         val merged = LinkedHashMap<String, T>()
         localItems.forEach { merged[key(it)] = it }
         remoteItems.forEach { item ->
             val current = merged[key(item)]
-            if (current == null || modified(item) > modified(current)) merged[key(item)] = item
+            val takeRemote = current == null ||
+                modified(item) > modified(current) ||
+                // A tie must resolve the same way on both devices, or they would keep
+                // different copies and diverge forever: the tombstone wins.
+                (modified(item) == modified(current) && deleted(item) && !deleted(current))
+            if (takeRemote) merged[key(item)] = item
         }
         return merged.values.toList()
     }
@@ -377,10 +403,15 @@ fun mergeIndex(
     // A tag or folder record is a label/tree node: losing it loses what it groups, so it
     // outlives the tombstone window while a media entry (which is also deleted in Telegram)
     // does not need to.
-    val entries = mergeBy(safeLocal.entries, safeRemote.entries, { it.id }, { it.modifiedAt })
-        .filter { !it.deleted || it.modifiedAt >= cutoff }
-    val tags = mergeBy(safeLocal.tags, safeRemote.tags, { it.id }, { it.modifiedAt })
-    val folders = mergeBy(safeLocal.folders, safeRemote.folders, { it.path }, { it.modifiedAt })
+    val entries = mergeBy(
+        safeLocal.entries, safeRemote.entries, { it.id }, { it.modifiedAt }, { it.deleted },
+    ).filter { !it.deleted || it.modifiedAt >= cutoff }
+    val tags = mergeBy(
+        safeLocal.tags, safeRemote.tags, { it.id }, { it.modifiedAt }, { it.deleted },
+    )
+    val folders = mergeBy(
+        safeLocal.folders, safeRemote.folders, { it.path }, { it.modifiedAt }, { it.deleted },
+    )
     return DriveIndex(
         version = maxOf(safeLocal.version, safeRemote.version).coerceAtLeast(1),
         rev = maxOf(safeLocal.rev, safeRemote.rev),

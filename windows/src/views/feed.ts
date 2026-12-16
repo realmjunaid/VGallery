@@ -358,6 +358,8 @@ export function openFeed(options: FeedOptions): FeedHandle {
     if (state.tracks) return state.tracks;
     const item = items[i];
     if (!item || item.kind !== "video") return { subtitles: [], audio: [] };
+    // A stream (TeleDrive) has no folder with sidecar subtitle/audio files.
+    if (/^(https?|data|blob):/i.test(item.path)) return { subtitles: [], audio: [] };
     let tracks: VideoTracks = { subtitles: [], audio: [] };
     try {
       tracks = await listVideoTracks(item.path);
@@ -1107,6 +1109,10 @@ export function openFeed(options: FeedOptions): FeedHandle {
     autoplayButton.replaceChildren(icon(autoplayOn ? "pause" : "play", 19));
     autoplayButton.classList.toggle("is-active", autoplayOn);
     autoplayButton.title = autoplayOn ? "Pause autoplay" : "Autoplay";
+    // A short pop so the tool state change is felt, not just seen.
+    autoplayButton.classList.remove("tool-pop");
+    void autoplayButton.offsetWidth;
+    autoplayButton.classList.add("tool-pop");
   }
 
   // --- navigation --------------------------------------------------------

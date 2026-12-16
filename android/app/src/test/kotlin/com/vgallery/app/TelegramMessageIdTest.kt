@@ -70,8 +70,8 @@ class TelegramMessageIdTest {
                     thumbMsgId = 3145728,
                     parts = listOf(DrivePart(2097152, 10), DrivePart(4194304, 20)),
                 ),
-                // A Windows-written entry in the same old index is already a server id.
-                entry(id = "m57", msgId = 57),
+                // Every id of the index must be TDLib-shaped, including ids without parts.
+                entry(id = "m1048576", msgId = 1048576),
             ),
         ).copy(idSpace = ID_SPACE_LEGACY)
 
@@ -79,10 +79,38 @@ class TelegramMessageIdTest {
 
         assertEquals(ID_SPACE_SERVER, migrated.idSpace)
         val first = migrated.entries[0]
+        assertEquals("m2", first.id)
         assertEquals(2L, first.msgId)
         assertEquals(3L, first.thumbMsgId)
         assertEquals(listOf(DrivePart(2, 10), DrivePart(4, 20)), first.parts)
-        assertEquals(57L, migrated.entries[1].msgId)
+        // Without parts the id string is kept, only the message id changes.
+        assertEquals("m1048576", migrated.entries[1].id)
+        assertEquals(1L, migrated.entries[1].msgId)
+    }
+
+    @Test
+    fun oneOrdinaryServerIdStopsTheWholeMigration() {
+        // A genuine server id that happens to be a multiple of 2^20 is indistinguishable
+        // from a TDLib id on its own; a second, ordinary id proves the index is in server
+        // space, so nothing (not even the ambiguous one) may be divided.
+        val mixed = DriveIndex(
+            entries = listOf(
+                entry(
+                    id = "m2097152",
+                    msgId = 2097152,
+                    thumbMsgId = 3145728,
+                    parts = listOf(DrivePart(2097152, 10), DrivePart(4194304, 20)),
+                ),
+                entry(id = "m57", msgId = 57),
+            ),
+        ).copy(idSpace = ID_SPACE_LEGACY)
+
+        val untouched = mixed.migrateIdSpace()
+
+        assertEquals(2097152L, untouched.entries[0].msgId)
+        assertEquals(3145728L, untouched.entries[0].thumbMsgId)
+        assertEquals(listOf(DrivePart(2097152, 10), DrivePart(4194304, 20)), untouched.entries[0].parts)
+        assertEquals(57L, untouched.entries[1].msgId)
     }
 
     @Test
@@ -109,25 +137,51 @@ class TelegramMessageIdTest {
     }
 
     @Test
-    fun anIndexWithoutTheMarkerLoadsAsLegacyAndMigrates() {
+    fun anIndexWithoutTheMarkerDoesNotMigrateTypicalServerIds() {
+        // A lone server id that is a multiple of 2^20 is ambiguous; an ordinary id next to
+        // it proves the index is already in server space.
         val windowsJson = """
             {"version":1,"entries":[
               {"id":"m2097152","folder":"/","name":"a.jpg","mime":"image/jpeg","kind":"image",
                "size":10,"msgId":2097152,"createdAt":1,"modifiedAt":2,
-               "parts":[{"msgId":2097152,"size":10}]}]}
+               "parts":[{"msgId":2097152,"size":10}]},
+              {"id":"m57","folder":"/","name":"b.jpg","mime":"image/jpeg","kind":"image",
+               "size":5,"msgId":57,"createdAt":1,"modifiedAt":2}]}
         """.trimIndent()
 
         val parsed = DriveIndex.parse(windowsJson)!!
         assertEquals(ID_SPACE_LEGACY, parsed.idSpace)
 
         val migrated = parsed.migrateIdSpace()
-        assertEquals(2L, migrated.entries.single().msgId)
-        assertEquals(listOf(DrivePart(2, 10)), migrated.entries.single().parts)
+        assertEquals(2097152L, migrated.entries[0].msgId)
+        assertEquals(listOf(DrivePart(2097152, 10)), migrated.entries[0].parts)
+        assertEquals(57L, migrated.entries[1].msgId)
 
-        // The migrated copy is saved with the marker: loading it again changes nothing.
+        // The marker is restored, so loading it again changes nothing.
         val reloaded = DriveIndex.parse(migrated.toJson())!!
         assertEquals(ID_SPACE_SERVER, reloaded.idSpace)
         assertSame(reloaded, reloaded.migrateIdSpace())
+    }
+
+    @Test
+    fun anAllTdlibShapedIndexIsMigratedIncludingEntryIds() {
+        val legacy = DriveIndex(
+            entries = listOf(
+                entry(
+                    id = "m2097152",
+                    msgId = 2097152,
+                    thumbMsgId = 3145728,
+                    parts = listOf(DrivePart(2097152, 10), DrivePart(4194304, 20)),
+                ),
+                entry(id = "m3145728", msgId = 3145728),
+            ),
+        ).copy(idSpace = ID_SPACE_LEGACY)
+
+        val migrated = legacy.migrateIdSpace()
+
+        assertEquals(ID_SPACE_SERVER, migrated.idSpace)
+        assertEquals(listOf("m2", "m3145728"), migrated.entries.map { it.id })
+        assertEquals(listOf(2L, 3L), migrated.entries.map { it.msgId })
     }
 
     @Test
@@ -142,7 +196,9 @@ class TelegramMessageIdTest {
         val merged = mergeIndex(legacy, windows, nowMs = 100)
 
         assertEquals(ID_SPACE_SERVER, merged.idSpace)
-        assertEquals(listOf(2L, 2L), merged.entries.map { it.msgId })
+        // The migrated entry id is "m2" too, so both sides are the same file, not duplicates.
+        assertEquals(listOf("m2"), merged.entries.map { it.id })
+        assertEquals(listOf(2L), merged.entries.map { it.msgId })
     }
 
     @Test
