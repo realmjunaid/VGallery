@@ -1,5 +1,7 @@
 package com.vgallery.app.ui.downloads
 
+import com.vgallery.app.ui.theme.SoftShape
+
 import com.vgallery.app.ui.theme.ErrorRed
 import com.vgallery.app.ui.theme.Violet500
 import com.vgallery.app.ui.theme.TextMuted
@@ -10,7 +12,6 @@ import com.vgallery.app.ui.theme.SurfaceVariant
 import com.vgallery.app.ui.theme.Black
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.ui.graphics.RectangleShape
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -66,7 +67,6 @@ import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
-import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderZip
@@ -82,7 +82,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import com.vgallery.app.ui.theme.IconButton
@@ -204,20 +204,6 @@ fun DownloadsScreen(
         }
     }
 
-    val pickTextFile = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        fabExpanded = false
-        if (uri == null) return@rememberLauncherForActivityResult
-        val text = runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-        }.getOrNull()
-        if (text.isNullOrBlank()) {
-            Toast.makeText(context, "Empty file", Toast.LENGTH_SHORT).show()
-            return@rememberLauncherForActivityResult
-        }
-        viewModel.addLinksFromText(text)
-    }
     val downloading = remember(items) {
         items.filter {
             it.status == DownloadStatus.RUNNING ||
@@ -494,29 +480,6 @@ fun DownloadsScreen(
                     addLinkGalleryMode = true
                     addLinkOpen = true
                 },
-                onFromClipboard = {
-                    fabExpanded = false
-                    val clip = (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                        .primaryClip
-                        ?.getItemAt(0)
-                        ?.coerceToText(context)
-                        ?.toString()
-                        ?.trim()
-                        .orEmpty()
-                    if (clip.isBlank()) {
-                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
-                    } else {
-                        addLinkUrl = clip
-                        addLinkReferer = ""
-                        addLinkName = ""
-                        addLinkWifiOnly = wifiOnly
-                        addLinkGalleryMode = GalleryAlbumCrawler.isGalleryAlbumUrl(clip)
-                        addLinkOpen = true
-                    }
-                },
-                onImportText = {
-                    pickTextFile.launch(arrayOf("text/plain", "text/*", "*/*"))
-                },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
@@ -531,7 +494,7 @@ fun DownloadsScreen(
                     .fillMaxWidth()
                     .statusBarsPadding()
                     .padding(16.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(SurfaceCard)
                     .padding(12.dp),
             ) {
@@ -718,8 +681,6 @@ private fun AddDownloadFab(
     onToggle: () -> Unit,
     onAddLink: () -> Unit,
     onGalleryAlbum: () -> Unit,
-    onFromClipboard: () -> Unit,
-    onImportText: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -740,18 +701,6 @@ private fun AddDownloadFab(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 FabSpeedItem(
-                    label = "Import from text file",
-                    icon = Icons.Outlined.Description,
-                    color = Color(0xFF66BB6A),
-                    onClick = onImportText,
-                )
-                FabSpeedItem(
-                    label = "From clipboard",
-                    icon = Icons.Outlined.ContentPaste,
-                    color = Color(0xFFFFA726),
-                    onClick = onFromClipboard,
-                )
-                FabSpeedItem(
                     label = "Gallery album",
                     icon = Icons.Outlined.Image,
                     color = Color(0xFFAB47BC),
@@ -765,7 +714,7 @@ private fun AddDownloadFab(
                 )
             }
         }
-        FloatingActionButton(
+        SmallFloatingActionButton(
             onClick = onToggle,
             containerColor = DmAccent,
             contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -806,7 +755,7 @@ private fun FabSpeedItem(
     ) {
         Box(
             modifier = Modifier
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .pressScale(interactionSource, pressedScale = 0.95f)
                 .background(color)
                 .clickable(
@@ -820,8 +769,8 @@ private fun FabSpeedItem(
         }
         Box(
             modifier = Modifier
-                .size(48.dp)
-                .clip(RectangleShape)
+                .size(40.dp)
+                .clip(SoftShape)
                 .pressScale(interactionSource, pressedScale = 0.9f)
                 .background(color)
                 .clickable(
@@ -869,7 +818,7 @@ private fun AddLinkDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .animateEntrance()
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(SurfaceCard)
                 .padding(16.dp),
         ) {
@@ -1106,7 +1055,7 @@ private fun DmGalleryJobRow(
         Box(
             modifier = Modifier
                 .size(40.dp)
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(Color(0xFFAB47BC).copy(alpha = 0.9f)),
             contentAlignment = Alignment.Center,
         ) {
@@ -1144,7 +1093,7 @@ private fun DmGalleryJobRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
-                    .clip(RectangleShape),
+                    .clip(SoftShape),
                 color = accent,
                 trackColor = DmProgressTrack,
             )
@@ -1275,7 +1224,7 @@ private fun DmDownloadRow(
         Box(
             modifier = Modifier
                 .size(40.dp)
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(Color.White.copy(alpha = 0.92f)),
             contentAlignment = Alignment.Center,
         ) {
@@ -1324,7 +1273,7 @@ private fun DmDownloadRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(3.dp)
-                        .clip(RectangleShape),
+                        .clip(SoftShape),
                     color = DmProgress,
                     trackColor = DmProgressTrack,
                 )
@@ -1362,7 +1311,7 @@ private fun DmDownloadRow(
                     Box(
                         modifier = Modifier
                             .size(32.dp)
-                            .border(1.2.dp, DmMuted, RectangleShape),
+                            .border(1.2.dp, DmMuted, SoftShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Filled.Pause, "Pause", tint = DmText, modifier = Modifier.size(18.dp))
@@ -1377,7 +1326,7 @@ private fun DmDownloadRow(
                     Box(
                         modifier = Modifier
                             .size(32.dp)
-                            .border(1.2.dp, DmMuted, RectangleShape),
+                            .border(1.2.dp, DmMuted, SoftShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Filled.PlayArrow, "Resume", tint = DmText, modifier = Modifier.size(18.dp))
@@ -1467,7 +1416,7 @@ private fun PropertiesDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(SurfaceCard)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {

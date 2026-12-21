@@ -118,6 +118,7 @@ fun MainScaffold(
     onSettingsClick: () -> Unit,
 ) {
     var destination by rememberSaveable { mutableStateOf(MainDestination.LOCAL) }
+    val saveableStateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     // Inner Photos | Videos choice for the Local page, kept here so it survives
     // leaving the page and coming back.
     var homeTab by rememberSaveable { mutableStateOf(HomeTab.PHOTOS) }
@@ -208,6 +209,10 @@ fun MainScaffold(
             ) { dest ->
                 // Local gallery — composed only while selected (lighter than WebView).
                 // Photos vs Videos is an inner row, not a separate dock destination.
+                // Each destination keeps its rememberSaveable state (scroll offset, open folder,
+                // Photos/Videos tab) while it is out of composition, so coming back resumes
+                // where the user left instead of at the top.
+                saveableStateHolder.SaveableStateProvider(dest) {
                 when (dest) {
                     MainDestination.LOCAL -> DeviceGalleryScreen(
                         onBack = {},
@@ -216,13 +221,14 @@ fun MainScaffold(
                         homeTab = homeTab,
                         onHomeTabChange = { homeTab = it },
                         onViewerChromeVisible = { showBottomBar = it },
-                        onSyncToTeleDrive = { uris -> teleDriveViewModel.uploadUris(uris, "/") },
+                        onSyncToTeleDrive = { uris, folder -> teleDriveViewModel.uploadUris(uris, folder) },
                     )
                     MainDestination.TELEDRIVE -> TeleDriveScreen(
                         onBack = {},
                         onOpenSettings = onSettingsClick,
                     )
                     else -> Unit
+                }
                 }
             }
 

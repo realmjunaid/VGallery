@@ -4,7 +4,6 @@ import androidx.compose.material.icons.outlined.*
 import com.vgallery.app.ui.theme.OutlinedButton
 import com.vgallery.app.ui.theme.IconButton
 import com.vgallery.app.ui.theme.Motion
-import androidx.compose.ui.graphics.RectangleShape
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -365,7 +364,7 @@ private fun LandscapePagerContent(
             exit = fadeOut(Motion.exit()),
             modifier = Modifier.align(Alignment.CenterStart).padding(start = 64.dp)
         ) {
-            Surface(shape = RectangleShape, color = Color.Black.copy(alpha = 0.6f)) {
+            Surface(shape = SoftShape, color = Color.Black.copy(alpha = 0.6f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
@@ -394,7 +393,7 @@ private fun LandscapePagerContent(
             exit = fadeOut(Motion.exit()),
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 64.dp)
         ) {
-            Surface(shape = RectangleShape, color = Color.Black.copy(alpha = 0.6f)) {
+            Surface(shape = SoftShape, color = Color.Black.copy(alpha = 0.6f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
@@ -432,7 +431,7 @@ private fun LandscapePagerContent(
                     enabled = pagerState.currentPage > 0,
                     modifier = Modifier
                         .size(48.dp)
-                        .clip(RectangleShape)
+                        .clip(SoftShape)
                         .background(Color.Black.copy(alpha = if (pagerState.currentPage > 0) 0.5f else 0.2f))
                 ) {
                     Icon(
@@ -448,7 +447,7 @@ private fun LandscapePagerContent(
                     onClick = { viewModel.togglePlayPause() },
                     modifier = Modifier
                         .size(68.dp)
-                        .clip(RectangleShape)
+                        .clip(SoftShape)
                         .background(Violet600.copy(alpha = 0.85f))
                 ) {
                     Icon(
@@ -469,7 +468,7 @@ private fun LandscapePagerContent(
                     enabled = pagerState.currentPage < uiState.videos.size - 1,
                     modifier = Modifier
                         .size(48.dp)
-                        .clip(RectangleShape)
+                        .clip(SoftShape)
                         .background(Color.Black.copy(alpha = if (pagerState.currentPage < uiState.videos.size - 1) 0.5f else 0.2f))
                 ) {
                     Icon(
@@ -528,7 +527,7 @@ private fun LandscapePagerContent(
 
                     // Counter Pill
                     Surface(
-                        shape = RectangleShape,
+                        shape = SoftShape,
                         color = Color.Black.copy(alpha = 0.5f)
                     ) {
                         Text(

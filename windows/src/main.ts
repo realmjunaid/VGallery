@@ -75,7 +75,8 @@ let viewToken = 0;
 let lastViewKey: string | null = null;
 /** Last dock tab, so only a real tab change pops the active item. */
 let lastDockTab: Tab | null = null;
-const scrollMemory = new Map<string, number>();
+/** Scroll offsets of every scroll container, per view, kept while the app runs. */
+const scrollMemory = new Map<string, number[]>();
 
 type NavPlace =
   | { name: "home"; tab: Tab }
@@ -304,15 +305,70 @@ function currentContent(): HTMLElement | null {
   return document.getElementById("main-content");
 }
 
+/** #main-content plus any nested element that scrolls on its own (lists, panes). */
+function scrollers(content: HTMLElement): HTMLElement[] {
+  const out: HTMLElement[] = [content];
+  for (const el of content.querySelectorAll<HTMLElement>("*")) {
+    if (el.scrollHeight <= el.clientHeight && el.scrollTop === 0) continue;
+    const oy = getComputedStyle(el).overflowY;
+    if (oy === "auto" || oy === "scroll") out.push(el);
+  }
+  return out;
+}
+
+/** Remember where the outgoing view was scrolled to. Call before it is torn down. */
+function saveScroll(key: string | null): void {
+  if (!key) return;
+  const content = currentContent();
+  if (!content) return;
+  const list = scrollers(content);
+  // Only the main scroller is stable across renders; nested ones are matched by order.
+  scrollMemory.set(key, list.map((el) => el.scrollTop));
+}
+
+/**
+ * Put the saved offsets back. Views fill in asynchronously, so keep retrying
+ * (clamped by the browser) until the content is tall enough or the user scrolls.
+ */
 function restoreScroll(): void {
   const content = currentContent();
   if (!content) return;
-  const key = viewKey();
-  const saved = scrollMemory.get(key) ?? 0;
-  content.scrollTop = saved;
-  content.addEventListener("scroll", () => {
-    scrollMemory.set(key, content.scrollTop);
+  const saved = scrollMemory.get(viewKey());
+  if (!saved || saved.every((v) => v <= 0)) return;
+  const token = viewToken;
+  let cancelled = false;
+  const stop = (): void => {
+    cancelled = true;
+    observer.disconnect();
+    content.removeEventListener("wheel", stop);
+    content.removeEventListener("pointerdown", stop);
+    content.removeEventListener("keydown", stop);
+  };
+  const apply = (): boolean => {
+    if (cancelled || token !== viewToken) return true;
+    const list = scrollers(content);
+    let done = true;
+    saved.forEach((top, i) => {
+      const el = list[i];
+      if (!el || top <= 0) return;
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTo({ top: Math.min(top, max), behavior: "instant" });
+      if (max < top) done = false;
+    });
+    return done;
+  };
+  const observer = new MutationObserver(() => {
+    if (apply()) stop();
   });
+  observer.observe(content, { childList: true, subtree: true });
+  content.addEventListener("wheel", stop, { passive: true });
+  content.addEventListener("pointerdown", stop, { passive: true });
+  content.addEventListener("keydown", stop);
+  if (apply()) {
+    stop();
+    return;
+  }
+  window.setTimeout(stop, 4000);
 }
 
 async function copyText(text: string): Promise<void> {
@@ -565,7 +621,6 @@ function switchHomeTab(tab: Tab): void {
   homeQuery = "";
   selected = new Set();
   state = { name: "home" };
-  scrollMemory.delete(`home:${tab}`);
   if (!navSilent) {
     navStack[navIndex] = { name: "home", tab: homeTab };
     history.replaceState({ i: navIndex }, "");
@@ -596,6 +651,7 @@ async function pickFolder(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function render(): void {
+  saveScroll(lastViewKey);
   viewToken += 1;
   const key = viewKey();
   const viewChanged = key !== lastViewKey;

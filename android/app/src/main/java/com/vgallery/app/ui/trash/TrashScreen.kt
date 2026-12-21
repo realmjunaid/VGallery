@@ -1,6 +1,7 @@
 package com.vgallery.app.ui.trash
 
-import androidx.compose.ui.graphics.RectangleShape
+import com.vgallery.app.ui.theme.SoftShape
+
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -82,7 +83,7 @@ private fun TrashTile(
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RectangleShape)
+            .clip(SoftShape)
             .background(SurfaceVariant)
             .clickable(onClick = onClick)
     ) {
@@ -116,7 +117,7 @@ private fun TrashTile(
                 onClick = onRestore,
                 modifier = Modifier
                     .size(32.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(Color.Black.copy(alpha = 0.55f))
             ) {
                 Icon(
@@ -130,7 +131,7 @@ private fun TrashTile(
                 onClick = onDeleteForever,
                 modifier = Modifier
                     .size(32.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(Color.Black.copy(alpha = 0.55f))
             ) {
                 Icon(

@@ -2,14 +2,16 @@ package com.vgallery.app.ui.viewer
 
 import androidx.compose.material.icons.outlined.*
 import com.vgallery.app.ui.theme.IconButton
-import androidx.compose.ui.graphics.RectangleShape
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -162,46 +164,43 @@ fun VideoPage(
             .testTag(VideoPageTags.ROOT)
             .semantics { videoFill = shouldZoom }
             .pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = {
-                        // Uses rememberUpdatedState — always fresh
-                        currentOnTap()
-                    },
-                    onDoubleTap = { offset ->
-                        val tapX = offset.x
-                        val screenWidthPx = screenWidth * density
-                        if (tapX < screenWidthPx / 2) {
-                            showSeekLeft.value = true
-                            currentOnDoubleTapLeft()
-                        } else {
-                            showSeekRight.value = true
-                            currentOnDoubleTapRight()
-                        }
-                    }
-                )
+                // A single tap toggles the controls; double-tap does nothing (seeking is swipe only).
+                detectTapGestures(onTap = { currentOnTap() })
             }
-            // Side swipe: left → −10s, right → +10s (does not fight the vertical pager).
+            // Horizontal swipe seeks: left -> back, right -> forward, one skip step per ~64dp.
+            // Watched in the Initial pass so the vertical pager cannot swallow the drag; the
+            // events are only consumed once the gesture is clearly horizontal.
             .pointerInput(Unit) {
-                var totalDx = 0f
-                val thresholdPx = 48.dp.toPx()
-                detectHorizontalDragGestures(
-                    onDragStart = { totalDx = 0f },
-                    onHorizontalDrag = { _, dragAmount -> totalDx += dragAmount },
-                    onDragCancel = { totalDx = 0f },
-                    onDragEnd = {
-                        when {
-                            totalDx <= -thresholdPx -> {
-                                showSeekLeft.value = true
-                                currentOnDoubleTapLeft()
-                            }
-                            totalDx >= thresholdPx -> {
-                                showSeekRight.value = true
-                                currentOnDoubleTapRight()
+                val slop = viewConfiguration.touchSlop
+                val stepPx = 64.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var dx = 0f
+                    var dy = 0f
+                    var horizontal = false
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val delta = change.positionChange()
+                        dx += delta.x
+                        dy += delta.y
+                        if (!horizontal) {
+                            if (kotlin.math.abs(dy) > slop && kotlin.math.abs(dy) > kotlin.math.abs(dx)) break
+                            if (kotlin.math.abs(dx) > slop * 2 && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) {
+                                horizontal = true
                             }
                         }
-                        totalDx = 0f
-                    },
-                )
+                        if (horizontal) change.consume()
+                    }
+                    if (horizontal) {
+                        val steps = (kotlin.math.abs(dx) / stepPx).toInt().coerceIn(1, 6)
+                        repeat(steps) {
+                            if (dx < 0) currentOnDoubleTapLeft() else currentOnDoubleTapRight()
+                        }
+                        if (dx < 0) showSeekLeft.value = true else showSeekRight.value = true
+                    }
+                }
             }
     ) {
         // 1. Frosted Blurred Backdrop for Landscape/Fitted Videos
@@ -296,7 +295,7 @@ fun VideoPage(
             Box(
                 modifier = Modifier
                     .size(72.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(Color.Black.copy(alpha = 0.4f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -469,7 +468,7 @@ fun VideoPage(
                 onClick = { manualZoomOverride = !shouldZoom },
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
                 // Fit ↔ fill: the glyph crossfades instead of snapping.
@@ -502,7 +501,7 @@ fun VideoPage(
                 onClick = onMuteToggle,
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
                 Icon(

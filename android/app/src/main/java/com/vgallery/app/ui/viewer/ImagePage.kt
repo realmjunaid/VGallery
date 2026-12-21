@@ -2,7 +2,6 @@ package com.vgallery.app.ui.viewer
 
 import androidx.compose.material.icons.outlined.*
 import com.vgallery.app.ui.theme.IconButton
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -55,6 +54,8 @@ fun ImagePage(
     // Smart Aspect Ratio & Manual Quick-Toggle State
     var isLandscape by remember(mediaItem.uri) { mutableStateOf(false) }
     var manualZoomOverride by remember(mediaItem.uri) { mutableStateOf<Boolean?>(null) }
+    // A photo that cannot be loaded says so instead of leaving a silent black page.
+    var loadFailed by remember(mediaItem.uri) { mutableStateOf(false) }
 
     val shouldZoom = manualZoomOverride ?: when (aspectRatioMode) {
         AspectRatioMode.SMART -> !isLandscape
@@ -142,7 +143,9 @@ fun ImagePage(
             model = mediaItem.uri,
             contentDescription = mediaItem.name,
             contentScale = if (shouldZoom) ContentScale.Crop else ContentScale.Fit,
+            onError = { loadFailed = true },
             onSuccess = { state ->
+                loadFailed = false
                 val img = state.result.image
                 if (img.width > 0 && img.height > 0) {
                     isLandscape = img.width > img.height
@@ -158,6 +161,15 @@ fun ImagePage(
                 }
         )
 
+        if (loadFailed) {
+            Text(
+                text = "Couldn't load this photo",
+                color = Color.White.copy(alpha = 0.7f),
+                fontSize = 14.sp,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+
         // Image type indicator (top-left area, below status bar) — hides in immersive
         AnimatedVisibility(
             visible = showControls,
@@ -169,7 +181,7 @@ fun ImagePage(
                 .padding(top = 56.dp, start = 16.dp)
         ) {
             Surface(
-                shape = RectangleShape,
+                shape = SoftShape,
                 color = Color.Black.copy(alpha = 0.4f)
             ) {
                 Row(
@@ -207,7 +219,7 @@ fun ImagePage(
                 onClick = { manualZoomOverride = !shouldZoom },
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(Color.Black.copy(alpha = 0.4f))
             ) {
                 // Fit ↔ fill: the glyph crossfades instead of snapping.
@@ -257,7 +269,7 @@ fun ImagePage(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(2.dp)
-                                .clip(RectangleShape),
+                                .clip(SoftShape),
                             color = Violet400,
                             trackColor = Color.White.copy(alpha = 0.15f)
                         )

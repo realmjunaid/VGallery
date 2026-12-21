@@ -10,5 +10,5 @@ fun installedAbi(): String =
     Build.SUPPORTED_ABIS?.firstOrNull()?.takeIf { it.isNotBlank() }
         ?: System.getProperty("os.arch").orEmpty().ifBlank { "unknown" }
 
-/** "1.4.0 · arm64-v8a" */
+/** "1.5.1 · arm64-v8a" */
 fun versionWithAbi(versionName: String): String = "$versionName · ${installedAbi()}"

@@ -3,7 +3,6 @@ package com.vgallery.app.ui.theme
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.runtime.Composable
@@ -15,7 +14,7 @@ import androidx.compose.ui.unit.dp
 /** Frosted glass panel — translucent fill + hairline highlight, no heavy blur dependency. */
 @Composable
 fun Modifier.glassPanel(
-    shape: Shape = RectangleShape,
+    shape: Shape = SoftShape,
     fillAlpha: Float = 0.14f,
     strokeAlpha: Float = 0.18f,
 ): Modifier {
@@ -42,7 +41,7 @@ fun Modifier.glassDock(): Modifier {
 fun Modifier.glassCard(
     radius: Dp = 14.dp,
 ): Modifier = glassPanel(
-    shape = RectangleShape,
+    shape = SoftShape,
     fillAlpha = 0.09f,
     strokeAlpha = 0.14f,
 )

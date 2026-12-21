@@ -1,12 +1,13 @@
 package com.vgallery.app.ui.browser
 
+import com.vgallery.app.ui.theme.SoftShape
+
 import com.vgallery.app.ui.theme.SurfaceVariant
 import com.vgallery.app.ui.theme.SurfaceCard
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.ui.graphics.RectangleShape
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -596,7 +597,7 @@ fun BrowserScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(40.dp)
-                            .clip(RectangleShape)
+                            .clip(SoftShape)
                             .background(SurfaceElevated),
                     ) {
                         Row(
@@ -718,7 +719,7 @@ fun BrowserScreen(
                                     .align(Alignment.TopEnd)
                                     .padding(top = 4.dp, end = 2.dp)
                                     .size(16.dp)
-                                    .background(Color(0xFFE53935), RectangleShape),
+                                    .background(Color(0xFFE53935), SoftShape),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
@@ -746,7 +747,7 @@ fun BrowserScreen(
                         Box(
                             modifier = Modifier
                                 .size(22.dp)
-                                .border(1.6.dp, TextPrimary, RectangleShape),
+                                .border(1.6.dp, TextPrimary, SoftShape),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -930,7 +931,7 @@ fun BrowserScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .clip(RectangleShape)
+                            .clip(SoftShape)
                             .background(SurfaceElevated)
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1651,7 +1652,7 @@ private fun SavedPagesSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RectangleShape)
+                            .clip(SoftShape)
                             .background(OmniboxFill)
                             .clickable { onOpen(page) }
                             .padding(12.dp),
@@ -1710,7 +1711,7 @@ private fun PopupSitesSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RectangleShape)
+                            .clip(SoftShape)
                             .background(OmniboxFill)
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1759,9 +1760,9 @@ private fun BrowserPopupOverlay(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(Black)
-                .border(0.5.dp, OmniboxStroke, RectangleShape),
+                .border(0.5.dp, OmniboxStroke, SoftShape),
         ) {
             Row(
                 modifier = Modifier
@@ -1957,7 +1958,7 @@ private fun BookmarksSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RectangleShape)
+                            .clip(SoftShape)
                             .background(OmniboxFill)
                             .clickable { onOpen(bookmark.url) }
                             .padding(12.dp),
@@ -2020,7 +2021,7 @@ private fun HistorySheet(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
                 .height(40.dp)
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(SurfaceElevated)
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -2072,7 +2073,7 @@ private fun HistorySheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RectangleShape)
+                                .clip(SoftShape)
                                 .background(OmniboxFill)
                                 .clickable { onOpen(entry.url) }
                                 .padding(12.dp),
@@ -2339,7 +2340,7 @@ private fun TabSwitcher(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(ChromeBlue)
                     .clickable(onClick = onNewTab),
                 contentAlignment = Alignment.Center,
@@ -2349,9 +2350,9 @@ private fun TabSwitcher(
             Spacer(Modifier.width(10.dp))
             Box(
                 modifier = Modifier
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(SurfaceElevated)
-                    .border(1.4.dp, TextPrimary, RectangleShape)
+                    .border(1.4.dp, TextPrimary, SoftShape)
                     .clickable(onClick = onDismiss)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
@@ -2405,7 +2406,7 @@ private fun TabSwitcher(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp)
                 .height(40.dp)
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(SurfaceElevated)
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -2442,12 +2443,12 @@ private fun TabSwitcher(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RectangleShape)
+                        .clip(SoftShape)
                         .background(SurfaceCard)
                         .border(
                             width = if (selected) 2.dp else Dp.Hairline,
                             color = if (selected) ChromeBlue else TextPrimary.copy(alpha = 0.08f),
-                            shape = RectangleShape,
+                            shape = SoftShape,
                         )
                         .clickable { onSelect(tab.id) },
                 ) {
@@ -2460,7 +2461,7 @@ private fun TabSwitcher(
                         Box(
                             modifier = Modifier
                                 .size(16.dp)
-                                .clip(RectangleShape)
+                                .clip(SoftShape)
                                 .background(ChromeBlue.copy(alpha = 0.25f)),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2536,7 +2537,7 @@ private fun TabSwitcher(
                                         modifier = Modifier
                                             .width(120.dp)
                                             .height(22.dp)
-                                            .clip(RectangleShape)
+                                            .clip(SoftShape)
                                             .background(SurfaceElevated),
                                     )
                                 }
@@ -2667,7 +2668,7 @@ private fun ChromeNewTabPage(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(SurfaceElevated)
                 .clickable(onClick = onFocusOmnibox)
                 .padding(horizontal = 16.dp),
@@ -2702,7 +2703,7 @@ private fun ChromeNewTabPage(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(SurfaceCard)
                 .padding(vertical = 16.dp, horizontal = 8.dp),
         ) {
@@ -2787,7 +2788,7 @@ private fun NtpShortcut(
         Box(
             modifier = Modifier
                 .size(52.dp)
-                .clip(RectangleShape)
+                .clip(SoftShape)
                 .background(SurfaceElevated),
             contentAlignment = Alignment.Center,
         ) {
@@ -2814,7 +2815,7 @@ private fun NtpShortcut(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .size(28.dp)
-                                .clip(RectangleShape),
+                                .clip(SoftShape),
                             onError = { failed = true },
                         )
                     }

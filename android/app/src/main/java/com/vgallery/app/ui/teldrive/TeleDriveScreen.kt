@@ -309,15 +309,7 @@ fun TeleDriveScreen(
                     onPhone = viewModel::sendPhone,
                 )
             } else {
-                AccountBar(
-                    name = account,
-                    channel = channel,
-                    onSignOut = viewModel::signOut,
-                )
-                CacheRow(
-                    cacheSize = cacheSize,
-                    onClear = { confirmClearCache = true },
-                )
+                // Account, sign out and cache live in Settings; this screen is just the library.
                 TabRow(selected = tab, onSelect = { tab = it; tagId = null })
                 Spacer(Modifier.height(8.dp))
                 Breadcrumbs(folder = folder, onOpen = { folder = it })

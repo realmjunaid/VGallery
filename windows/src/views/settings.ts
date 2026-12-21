@@ -11,6 +11,7 @@ import {
   revealInExplorer,
   telegramCacheClear,
   telegramCacheSize,
+  telegramLogout,
   telegramConfigSave,
   telegramStatus,
   type AppInfo,
@@ -1115,6 +1116,69 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
                 },
               },
               "Save key",
+            ),
+          ),
+          h(
+            "div",
+            { class: "inline-actions" },
+            (() => {
+              const label = h("span", {}, "Clear cache");
+              void telegramCacheSize()
+                .then((bytes) => {
+                  label.textContent = `Clear cache (${formatBytes(bytes)})`;
+                })
+                .catch(() => undefined);
+              return h(
+                "button",
+                {
+                  class: "btn btn-ghost",
+                  type: "button",
+                  title: "Clear cached TeleDrive files and thumbnails",
+                  onclick: () => {
+                    void askDialog({
+                      title: "Clear TeleDrive cache?",
+                      body: h("p", {}, "Cached files and thumbnails are deleted. They download again from Telegram when opened."),
+                      actions: [
+                        { label: "Cancel", value: false },
+                        { label: "Clear cache", value: true, danger: true, primary: true },
+                      ],
+                    }).then((ok) => {
+                      if (!ok) return;
+                      telegramCacheClear()
+                        .then(() => {
+                          label.textContent = "Clear cache";
+                          toast("Cache cleared");
+                        })
+                        .catch((error) => toast(String(error), "error"));
+                    });
+                  },
+                },
+                icon("trash", 16),
+                label,
+              );
+            })(),
+            h(
+              "button",
+              {
+                class: "btn btn-ghost",
+                type: "button",
+                onclick: () => {
+                  void askDialog({
+                    title: "Sign out of Telegram?",
+                    body: h("p", {}, "TeleDrive files stay in Telegram; this device just forgets the login."),
+                    actions: [
+                      { label: "Cancel", value: false },
+                      { label: "Sign out", value: true, danger: true, primary: true },
+                    ],
+                  }).then((ok) => {
+                    if (!ok) return;
+                    telegramLogout()
+                      .then(() => toast("Signed out of Telegram"))
+                      .catch((error) => toast(String(error), "error"));
+                  });
+                },
+              },
+              "Sign out",
             ),
           ),
         );

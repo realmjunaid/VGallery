@@ -4,8 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
-import android.net.Uri
 import coil3.ImageLoader
+import coil3.Uri
 import coil3.asImage
 import coil3.decode.DataSource
 import coil3.fetch.FetchResult
@@ -31,7 +31,7 @@ import kotlin.math.max
  * it only ever knows the media item's URI.
  */
 class TeleDriveImageFetcher(
-    private val data: Uri,
+    private val entryId: String,
     private val options: Options,
     private val repository: TeleDriveRepository,
     /** One lock per entry: the foreground and the blurred backdrop ask for the same file at once. */
@@ -39,7 +39,6 @@ class TeleDriveImageFetcher(
 ) : Fetcher {
 
     override suspend fun fetch(): FetchResult? {
-        val entryId = data.host ?: return null
         // downloadFile resumes a shared .part file, so two requests for one entry must not
         // write it at the same time; the second one waits and then finds the cached file.
         val file = downloadLocks.getOrPut(entryId) { Mutex() }.withLock {
@@ -96,7 +95,14 @@ class TeleDriveImageFetcher(
         return oriented
     }
 
-    /** Handles every `teldrive://` URI; anything else falls through to Coil's own fetchers. */
+    /**
+     * Handles every `teldrive://<entryId>` URI; anything else falls through to Coil's own
+     * fetchers.
+     *
+     * The data type is [coil3.Uri], not `android.net.Uri`: Coil's own AndroidUriMapper turns every
+     * `android.net.Uri` model into a `coil3.Uri` before it looks for a fetcher, so a factory
+     * registered for the Android type is never asked and the viewer's image stays blank.
+     */
     @Singleton
     class Factory @Inject constructor(
         private val repository: TeleDriveRepository,
@@ -107,10 +113,16 @@ class TeleDriveImageFetcher(
             data: Uri,
             options: Options,
             imageLoader: ImageLoader,
-        ): Fetcher? = if (data.scheme == TeleDriveDataSource.SCHEME) {
-            TeleDriveImageFetcher(data, options, repository, downloadLocks)
-        } else {
-            null
+        ): Fetcher? {
+            val entryId = teleDriveEntryIdOf(data) ?: return null
+            return TeleDriveImageFetcher(entryId, options, repository, downloadLocks)
         }
     }
 }
+
+/**
+ * The entry id of a `teldrive://<entryId>` URI as Coil sees it after its own AndroidUriMapper
+ * (a [coil3.Uri]), or null for any other URI.
+ */
+internal fun teleDriveEntryIdOf(data: Uri): String? =
+    if (data.scheme == TeleDriveDataSource.SCHEME) data.authority?.takeIf { it.isNotEmpty() } else null

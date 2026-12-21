@@ -1,6 +1,7 @@
 package com.vgallery.app.ui.settings
 
-import androidx.compose.ui.graphics.RectangleShape
+import com.vgallery.app.ui.theme.SoftShape
+
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -655,7 +656,7 @@ private fun ThemeModeRow(selected: ThemeMode, onSelect: (ThemeMode) -> Unit) {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .pressScale(interactionSource, pressedScale = 0.97f)
                     .background(background)
                     .clickable(
@@ -708,12 +709,12 @@ private fun AccentRow(selected: AccentChoice, onSelect: (AccentChoice) -> Unit) 
                 modifier = Modifier
                     .size(30.dp)
                     .pressScale(interactionSource, pressedScale = 0.9f)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(palette.accent)
                     .border(
                         width = borderWidth,
                         color = borderColor,
-                        shape = RectangleShape
+                        shape = SoftShape
                     )
                     .clickable(
                         interactionSource = interactionSource,
@@ -962,7 +963,7 @@ private fun SettingsSectionHeader(title: String) {
 @Composable
 private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     Card(
-        shape = RectangleShape,
+        shape = SoftShape,
         colors = CardDefaults.cardColors(containerColor = SurfaceVariant)
     ) {
         Column(content = content)
@@ -1121,7 +1122,7 @@ private fun SettingsClickItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RectangleShape)
+            .clip(SoftShape)
             .background(pressedBackground)
             .clickable(
                 interactionSource = interactionSource,

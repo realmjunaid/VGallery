@@ -1,6 +1,7 @@
 package com.vgallery.app.ui.update
 
-import androidx.compose.ui.graphics.RectangleShape
+import com.vgallery.app.ui.theme.SoftShape
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -187,7 +188,7 @@ private fun UpdateDialog(
     AlertDialog(
         onDismissRequest = onDismissRequest,
         containerColor = SurfaceVariant,
-        shape = RectangleShape,
+        shape = SoftShape,
         title = {
             Text(text = title, color = TextPrimary, fontWeight = FontWeight.SemiBold)
         },

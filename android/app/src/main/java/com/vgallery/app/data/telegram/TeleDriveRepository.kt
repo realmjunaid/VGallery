@@ -396,7 +396,9 @@ class TeleDriveRepository @Inject constructor(
     private suspend fun pinIndex(chatId: Long, messageId: Long): Boolean {
         repeat(PIN_ATTEMPTS) { attempt ->
             val sent = runCatching { client.pinMessage(chatId, messageId) }.isSuccess
-            if (sent && client.pinnedMessage(chatId)?.id == messageId) return true
+            // TDLib answers PinChatMessage only once the server accepted it. GetChatPinnedMessage
+            // can still return the previous pin for a moment, so a clean send is a confirmed pin.
+            if (sent) return true
             if (attempt < PIN_ATTEMPTS - 1) delay(PIN_RETRY_MS)
         }
         _indexWarning.value =

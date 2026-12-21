@@ -1,6 +1,7 @@
 package com.vgallery.app.ui.viewer
 
-import androidx.compose.ui.graphics.RectangleShape
+import com.vgallery.app.ui.theme.SoftShape
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -41,7 +42,7 @@ fun PlaybackFailureOverlay(
 ) {
     Surface(
         modifier = modifier.padding(horizontal = 32.dp),
-        shape = RectangleShape,
+        shape = SoftShape,
         color = Color.Black.copy(alpha = 0.6f),
     ) {
         Column(

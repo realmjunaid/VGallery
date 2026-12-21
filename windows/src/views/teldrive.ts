@@ -240,7 +240,6 @@ export async function renderTeleDrive(
       shell.append(renderLoginCard());
       return;
     }
-    shell.append(renderAccountBar(status));
     shell.append(renderLibrary());
     const progressBar = renderProgress();
     if (progressBar) shell.append(progressBar);
@@ -265,7 +264,16 @@ export async function renderTeleDrive(
           icon("download", 16),
           "Sync folder",
         ),
-        cacheButton(),
+        h(
+          "button",
+          {
+            class: "btn btn-ghost",
+            type: "button",
+            title: "Choose the Telegram channel that stores TeleDrive",
+            onclick: () => showChannelSheet(),
+          },
+          "Channel",
+        ),
         h(
           "button",
           {
@@ -278,56 +286,6 @@ export async function renderTeleDrive(
           icon("refresh", 16),
         ),
       ),
-    );
-  }
-
-  /** "Cache 12 MB" button: shows the size and clears it after a confirm. */
-  function cacheButton(): HTMLElement {
-    const label = h("span", {}, "Cache");
-    // Every render builds a new button: reuse the last size instead of
-    // asking the backend again (and again) for it.
-    if (cachedCacheBytes !== null) {
-      label.textContent = `Cache ${formatSize(cachedCacheBytes)}`;
-    } else {
-      void telegramCacheSize()
-        .then((bytes) => {
-          cachedCacheBytes = bytes;
-          label.textContent = `Cache ${formatSize(bytes)}`;
-        })
-        .catch(() => undefined);
-    }
-    return h(
-      "button",
-      {
-        class: "btn btn-ghost",
-        type: "button",
-        title: "Clear cached TeleDrive files and thumbnails",
-        onclick: () => {
-          void askDialog({
-            title: "Clear TeleDrive cache?",
-            body: h(
-              "p",
-              {},
-              "Cached files and thumbnails are deleted. They download again from Telegram when opened.",
-            ),
-            actions: [
-              { label: "Cancel", value: false },
-              { label: "Clear cache", value: true, danger: true, primary: true },
-            ],
-          }).then((ok) => {
-            if (!ok) return;
-            void telegramCacheClear()
-              .then(() => {
-                cachedCacheBytes = 0;
-                toast("Cache cleared");
-                render();
-              })
-              .catch((error) => toast(String(error), "error"));
-          });
-        },
-      },
-      icon("trash", 16),
-      label,
     );
   }
 
@@ -628,53 +586,6 @@ export async function renderTeleDrive(
       );
     }
     return card;
-  }
-
-  function renderAccountBar(status: TgStatus): HTMLElement {
-    return h(
-      "div",
-      { class: "td-account" },
-      h("span", { class: "td-dot" }),
-      h("strong", {}, status.userName ?? "Telegram"),
-      h("span", { class: "td-muted" }, status.channelTitle ? `· ${status.channelTitle}` : ""),
-      h(
-        "button",
-        {
-          class: "text-btn",
-          type: "button",
-          title: "Choose the Telegram channel that stores TeleDrive",
-          onclick: () => showChannelSheet(),
-        },
-        "Channel",
-      ),
-      h(
-        "button",
-        {
-          class: "text-btn",
-          type: "button",
-          onclick: () => {
-            void askDialog({
-              title: "Sign out of Telegram?",
-              body: h("p", {}, "TeleDrive files stay in Telegram; this device just forgets the login."),
-              actions: [
-                { label: "Cancel", value: false },
-                { label: "Sign out", value: true, danger: true, primary: true },
-              ],
-            }).then((ok) => {
-              if (!ok) return;
-              void telegramLogout()
-                .then(() => {
-                  // The next account starts from its own index, not this one.
-                  cachedIndex = null;
-                  return boot(true);
-                })
-                .catch((error) => toast(String(error), "error"));
-            });
-          },
-        },
-        "Sign out",
-      ),
-    );
   }
 
   /** Pick which Telegram channel stores the TeleDrive index and files. */

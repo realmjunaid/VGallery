@@ -28,7 +28,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.shape.CornerSize
@@ -45,7 +44,10 @@ import androidx.compose.material3.TextButton as MaterialTextButton
  * content while held, and - for the switch - an animated knob and track.
  */
 
-private val Square = CutCornerShape(CornerSize(0.dp))
+/** The app's one corner: a light 4 dp rounding for buttons, cards, tiles and menus. */
+val SoftShape = androidx.compose.foundation.shape.RoundedCornerShape(4.dp)
+
+private val Square = SoftShape
 
 /** Every Material shape token, with no corner at all. */
 internal val SquareShapes = Shapes(
@@ -123,7 +125,7 @@ fun Button(
         onClick = onClick,
         modifier = modifier.pressScale(interactionSource, enabled = enabled),
         enabled = enabled,
-        shape = RectangleShape,
+        shape = SoftShape,
         colors = colors,
         contentPadding = contentPadding,
         interactionSource = interactionSource,
@@ -145,7 +147,7 @@ fun TextButton(
         onClick = onClick,
         modifier = modifier.pressScale(interactionSource, enabled = enabled),
         enabled = enabled,
-        shape = RectangleShape,
+        shape = SoftShape,
         colors = colors,
         contentPadding = contentPadding,
         interactionSource = interactionSource,
@@ -167,7 +169,7 @@ fun OutlinedButton(
         onClick = onClick,
         modifier = modifier.pressScale(interactionSource, enabled = enabled),
         enabled = enabled,
-        shape = RectangleShape,
+        shape = SoftShape,
         colors = colors,
         contentPadding = contentPadding,
         interactionSource = interactionSource,

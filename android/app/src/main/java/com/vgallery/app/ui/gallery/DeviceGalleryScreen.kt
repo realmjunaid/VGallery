@@ -1,8 +1,9 @@
 package com.vgallery.app.ui.gallery
 
+import com.vgallery.app.ui.theme.SoftShape
+
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.RectangleShape
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -239,7 +240,7 @@ fun DeviceGalleryScreen(
      * while it is null the menu row is shown disabled, saying so. The Telegram code itself is
      * deliberately not referenced here, so this screen builds and runs without it.
      */
-    onSyncToTeleDrive: ((List<Uri>) -> Unit)? = null,
+    onSyncToTeleDrive: ((List<Uri>, String) -> Unit)? = null,
     viewModel: DeviceGalleryViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -373,12 +374,12 @@ fun DeviceGalleryScreen(
     }
 
     /** Sync row for a menu: disabled with a reason until the shell wires the Telegram side. */
-    fun syncItem(uris: List<Uri>) = ContextMenuItem(
+    fun syncItem(uris: List<Uri>, folder: String = "/") = ContextMenuItem(
         label = "Sync to TeleDrive",
         icon = Icons.Outlined.CloudUpload,
         enabled = onSyncToTeleDrive != null,
         subtitle = if (onSyncToTeleDrive == null) "Connect Telegram in TeleDrive first" else null,
-        onClick = { onSyncToTeleDrive?.invoke(uris) },
+        onClick = { onSyncToTeleDrive?.invoke(uris, folder) },
     )
 
     // (Move consent + folder-access launchers removed: move option is gone.)
@@ -656,7 +657,7 @@ fun DeviceGalleryScreen(
                                             }
                                         },
                                         singleLine = true,
-                                        shape = RectangleShape
+                                        shape = SoftShape
                                     )
                                 }
                             }
@@ -897,7 +898,8 @@ fun DeviceGalleryScreen(
             title = album.name,
             subtitle = folderMenuSubtitle(album),
             items = listOf(
-                syncItem(viewModel.photosInFolders(setOf(album.name)).map { it.uri }),
+                // A whole album keeps its name as a TeleDrive folder, like folder upload on the PC.
+                syncItem(viewModel.photosInFolders(setOf(album.name)).map { it.uri }, "/${album.name}"),
                 ContextMenuItem(
                     label = "Add to tag",
                     icon = Icons.Outlined.Label,
@@ -1028,7 +1030,7 @@ fun DeviceGalleryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RectangleShape)
+                                .clip(SoftShape)
                                 .clickable { addToTag(tag.id, tag.name) }
                                 .padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1216,25 +1218,27 @@ internal fun HomeTabs(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
             Tab(
                 selected = isSelected,
                 onClick = { onSelect(tab) },
-                text = {
-                    Text(
-                        text = tab.label,
-                        color = contentColor,
-                        fontSize = 14.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                    )
-                },
-                icon = {
+                modifier = Modifier.height(36.dp),
+                selectedContentColor = Violet400,
+                unselectedContentColor = TextMuted
+            ) {
+                // Icon and label side by side: a short bar instead of a stacked two-line one.
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         imageVector = tab.icon,
                         contentDescription = null,
                         tint = contentColor,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                },
-                selectedContentColor = Violet400,
-                unselectedContentColor = TextMuted
-            )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = tab.label,
+                        color = contentColor,
+                        fontSize = 13.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                }
+            }
         }
     }
 }
@@ -1338,16 +1342,17 @@ private fun TagAlbumCardView(
 ) {
     Column(
         modifier = modifier
-            .clip(RectangleShape)
-            .border(1.dp, TextPrimary.copy(alpha = 0.08f), RectangleShape)
+            .clip(SoftShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, SoftShape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(4.dp)
+            .padding(6.dp)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(1.4f)
-                .clip(RectangleShape)
+                .aspectRatio(1f)
+                .clip(SoftShape)
                 .background(SurfaceVariant),
             contentAlignment = Alignment.Center,
         ) {
@@ -1388,7 +1393,7 @@ private fun TagAlbumCardView(
                 modifier = Modifier.weight(1f)
             )
         }
-        Text(text = "${card.count} items", color = TextMuted, fontSize = 10.sp)
+        Text(text = "${card.count} items", color = TextMuted, fontSize = 10.sp, lineHeight = 11.sp)
     }
 }
 
@@ -1432,23 +1437,25 @@ private fun AlbumCard(
     val interactionSource = remember { MutableInteractionSource() }
     // Selection is a state change, so the ring eases in instead of snapping.
     val borderWidth by animateDpAsState(
-        targetValue = if (isSelected) 2.dp else 0.dp,
+        targetValue = if (isSelected) 2.dp else 1.dp,
         animationSpec = motionSpec(Motion.Standard),
         label = "albumBorderWidth",
     )
     val borderColor by animateColorAsState(
-        targetValue = if (isSelected) Violet500 else Color.Transparent,
+        targetValue = if (isSelected) Violet500 else MaterialTheme.colorScheme.outlineVariant,
         animationSpec = motionSpec(Motion.Standard),
         label = "albumBorderColor",
     )
     Column(
         modifier = modifier
-            .clip(RectangleShape)
+            .clip(SoftShape)
             .pressScale(interactionSource, pressedScale = 0.97f)
+            // A card: its own surface and a thin outline, so each folder reads as one tile.
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
             .border(
                 width = borderWidth,
                 color = borderColor,
-                shape = RectangleShape,
+                shape = SoftShape,
             )
             .combinedClickable(
                 interactionSource = interactionSource,
@@ -1456,7 +1463,7 @@ private fun AlbumCard(
                 onClick = { onAlbumClick(album) },
                 onLongClick = { onAlbumLongClick(album) }
             )
-            .padding(2.dp)
+            .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 4.dp)
     ) {
         Box {
             StaticGalleryImage(
@@ -1466,8 +1473,8 @@ private fun AlbumCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(1.4f)
-                    .clip(RectangleShape)
+                    .aspectRatio(1f)
+                    .clip(SoftShape)
                     .background(SurfaceVariant)
             )
             // A folder added since the last scan carries a green dot until it is opened.
@@ -1477,12 +1484,12 @@ private fun AlbumCard(
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                         .size(10.dp)
-                        .clip(RectangleShape)
+                        .clip(SoftShape)
                         .background(NewFolderDot)
                 )
             }
         }
-        Spacer(modifier = Modifier.height(7.dp))
+        Spacer(modifier = Modifier.height(3.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 2.dp),
@@ -1499,6 +1506,7 @@ private fun AlbumCard(
                 color = TextPrimary,
                 fontWeight = FontWeight.Medium,
                 fontSize = 12.sp,
+                lineHeight = 14.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -1506,19 +1514,21 @@ private fun AlbumCard(
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 21.dp, end = 2.dp, bottom = 2.dp),
+            modifier = Modifier.padding(start = 21.dp, end = 2.dp, bottom = 0.dp),
         ) {
             Text(
                 text = if (album.count == 1) "1 item" else "${album.count} items",
                 color = TextMuted,
                 fontSize = 10.sp,
+                lineHeight = 11.sp,
             )
             if (album.sizeBytes > 0L) {
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = formatBytes(album.sizeBytes),
                     color = TextMuted.copy(alpha = 0.7f),
-                    fontSize = 10.sp
+                    fontSize = 10.sp,
+                    lineHeight = 11.sp,
                 )
             }
         }
@@ -1678,7 +1688,7 @@ internal fun MediaList(
                 Box(
                     modifier = Modifier
                         .size(54.dp)
-                        .clip(RectangleShape)
+                        .clip(SoftShape)
                         .background(SurfaceVariant)
                 ) {
                     StaticGalleryImage(
@@ -1968,7 +1978,7 @@ private fun FeedVideoItem(
                     .align(Alignment.BottomEnd)
                     .padding(end = 8.dp, bottom = 8.dp)
                     .size(40.dp)
-                    .clip(RectangleShape)
+                    .clip(SoftShape)
                     .background(Color.Black.copy(alpha = 0.5f))
             ) {
                 Icon(
@@ -2533,7 +2543,7 @@ private fun DevicePhotoViewer(
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 8.dp, bottom = 8.dp)
                                 .size(40.dp)
-                                .clip(RectangleShape)
+                                .clip(SoftShape)
                                 .background(Color.Black.copy(alpha = 0.5f))
                         ) {
                             Icon(
