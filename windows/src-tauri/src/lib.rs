@@ -1458,6 +1458,8 @@ pub fn run() {
             browser::popup_bounds_reset,
             telegram::tg_config_save,
             telegram::tg_status,
+            telegram::tg_status_local,
+            telegram::tg_index_local,
             telegram::tg_login_start,
             telegram::tg_login_code,
             telegram::tg_login_password,

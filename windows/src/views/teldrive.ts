@@ -7,6 +7,7 @@
  * `tgstream` URI scheme; photos and thumbnails are cached locally.
  */
 
+import { hideSyncProgress, showSyncProgress } from "../lib/sync-overlay";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import qrcode from "qrcode-generator";
@@ -31,7 +32,9 @@ import {
   telegramLogout,
   telegramQrPoll,
   telegramQrStart,
+  telegramIndexLocal,
   telegramStatus,
+  telegramStatusLocal,
   telegramStreamUrl,
   telegramThumb,
   telegramUpload,
@@ -241,8 +244,6 @@ export async function renderTeleDrive(
       return;
     }
     shell.append(renderLibrary());
-    const progressBar = renderProgress();
-    if (progressBar) shell.append(progressBar);
   }
 
   function renderHeader(): HTMLElement {
@@ -987,28 +988,6 @@ export async function renderTeleDrive(
     return card;
   }
 
-  function renderProgress(): HTMLElement | null {
-    if (!progress) return null;
-    const percent = progressPercent();
-    return h(
-      "div",
-      { class: "td-progress" },
-      h("span", {}, progressLabel()),
-      h("div", { class: "td-progress-bar" }, h("div", { style: { width: `${percent}%` } })),
-    );
-  }
-
-  function progressPercent(): number {
-    if (!progress || progress.total <= 0) return 0;
-    return Math.min(100, Math.round((progress.done / progress.total) * 100));
-  }
-
-  function progressLabel(): string {
-    if (!progress) return "";
-    const phase = progress.phase === "upload" ? "Uploading" : "Downloading";
-    return `${phase} ${progress.name} · ${progressPercent()}%`;
-  }
-
   // --- actions -------------------------------------------------------------
 
   /** Open a TeleDrive file outside the app: cache it, then shell-open the file. */
@@ -1411,8 +1390,7 @@ export async function renderTeleDrive(
         title: "Pick a folder to sync to TeleDrive",
       });
       if (typeof picked !== "string") return;
-      progress = { phase: "upload", name: picked, done: 0, total: 0 };
-      render();
+      showSyncProgress({ phase: "upload", name: picked, done: 0, total: 0 });
       // The upload returns the merged index; keep polls away until it lands.
       pendingSaves += 1;
       try {
@@ -1426,7 +1404,7 @@ export async function renderTeleDrive(
     } catch (error) {
       toast(String(error), "error");
     } finally {
-      progress = null;
+      hideSyncProgress();
       render();
     }
   }
@@ -1443,7 +1421,20 @@ export async function renderTeleDrive(
       return;
     }
     try {
-      const status = force || !cachedStatus ? await refreshStatus() : cachedStatus;
+      // Paint at once from what is already known (memory, else the offline config and index):
+      // while a long upload keeps the Telegram connection busy, the network calls below can
+      // take minutes, and the tab must not stay blank until they answer.
+      if (!cachedStatus) {
+        const hint = await telegramStatusLocal().catch(() => null);
+        if (hint?.authorized && token === bootSeq && alive()) {
+          setStatus(hint);
+          if (!cachedIndex) cachedIndex = await telegramIndexLocal().catch(() => null);
+          render();
+        }
+      } else if (alive()) {
+        render();
+      }
+      const status = force || !cachedStatus || !cachedStatus.userName ? await refreshStatus() : cachedStatus;
       if (status.authorized) {
         if (!status.channelTitle) {
           await telegramChannelEnsure().catch(() => undefined);
@@ -1479,23 +1470,6 @@ export async function renderTeleDrive(
     // emptied and pushing would leak it forever, so unlisten on the spot.
     void pending.then((off) => (disposed ? off() : unlisteners.push(off))).catch(() => undefined);
   };
-  track(
-    listen<TgProgress>("vgallery:tg-progress", (event) => {
-      progress = event.payload;
-      if (!alive()) return;
-      // Update the bar in place so its width can glide between events.
-      const bar = shell.querySelector<HTMLElement>(".td-progress");
-      if (bar) {
-        const label = bar.querySelector("span");
-        if (label) label.textContent = progressLabel();
-        const fill = bar.querySelector<HTMLElement>(".td-progress-bar > div");
-        if (fill) fill.style.width = `${progressPercent()}%`;
-      } else if (progress.phase === "upload") {
-        shell.append(renderProgress() ?? h("span"));
-      }
-    }),
-  );
-
   // Real-time: other devices change the index; merge it every few seconds.
   function pollIndex(force = false): void {
     if (!alive() || !cachedStatus?.authorized) return;

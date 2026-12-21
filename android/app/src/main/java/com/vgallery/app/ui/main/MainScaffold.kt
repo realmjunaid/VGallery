@@ -232,6 +232,16 @@ fun MainScaffold(
                 }
             }
 
+            // Floating transfer pill: uploads and syncs show over whichever tab is open.
+            val syncProgress by teleDriveViewModel.progress.collectAsStateWithLifecycle()
+            com.vgallery.app.ui.teldrive.SyncProgressOverlay(
+                // Hidden while a full-screen viewer is open (the bottom bar is hidden then too).
+                progress = if (showBottomBar) syncProgress else null,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp),
+            )
+
             // Keep one Browser instance alive under/over other tabs.
             if (browserKeptAlive) {
                 KeptAliveLayer(visible = destination == MainDestination.BROWSER) {

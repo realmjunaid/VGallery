@@ -501,6 +501,10 @@ class TeleDriveRepository @Inject constructor(
                     val entry = uploadEntry(chat, temp, job.name, hostFolder(job.folder))
                     index = index.withUploaded(entry)
                     changed = true
+                    // Show the file in the library right away: the tab must not stay empty
+                    // until the whole batch (and the index upload) has finished. The batch's
+                    // final saveIndex still merges and publishes it.
+                    _index.value = mergeIndex(_index.value, index)
                 } catch (t: Throwable) {
                     failure = failure ?: t
                 } finally {

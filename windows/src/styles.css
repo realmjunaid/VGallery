@@ -6052,3 +6052,69 @@ textarea {
 .home-head p {
   margin-top: 1px;
 }
+
+/* Floating TeleDrive sync pill (lib/sync-overlay.ts). */
+.sync-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 76px;
+  z-index: 80;
+  width: min(280px, calc(100vw - 32px));
+  padding: 5px 10px 6px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.3;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 6px);
+  transition:
+    opacity 0.25s var(--ease-out),
+    transform 0.25s var(--ease-out);
+}
+.sync-pill.show {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+.sync-pill-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sync-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sync-pill-count {
+  flex: none;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.sync-pill-bar {
+  height: 2px;
+  margin-top: 4px;
+  background: var(--border);
+  overflow: hidden;
+}
+.sync-pill-bar > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.15s linear;
+}
+.sync-pill.indeterminate .sync-pill-bar > div {
+  animation: sync-pill-slide 1.1s ease-in-out infinite;
+}
+@keyframes sync-pill-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(900%); }
+}
+
+/* The sync pill belongs to normal tab pages: hide it under the full-screen media viewer. */
+body:has(.feed-overlay) .sync-pill {
+  display: none;
+}

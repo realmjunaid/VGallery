@@ -440,6 +440,8 @@ export interface TgProgress {
   total: number;
 }
 
+export const telegramStatusLocal = (): Promise<TgStatus> => invoke<TgStatus>("tg_status_local");
+export const telegramIndexLocal = (): Promise<DriveIndex> => invoke<DriveIndex>("tg_index_local");
 export const telegramStatus = (): Promise<TgStatus> => invoke<TgStatus>("tg_status");
 export const telegramConfigSave = (apiId: string, apiHash: string): Promise<TgStatus> =>
   invoke<TgStatus>("tg_config_save", { apiId, apiHash });

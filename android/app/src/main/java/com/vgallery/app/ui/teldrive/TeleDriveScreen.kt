@@ -393,15 +393,6 @@ fun TeleDriveScreen(
                                 EmptyLibrary()
                             }
                         }
-                        // Captured: the item content composes in a later frame, when `progress`
-                        // may already be null again (the transfer finished) - `progress!!` there
-                        // would crash. The snapshot value is what this item was built for.
-                        val currentProgress = progress
-                        if (currentProgress != null) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
-                                ProgressBar(currentProgress)
-                            }
-                        }
                     }
                 }
             }

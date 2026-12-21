@@ -550,6 +550,35 @@ pub async fn tg_config_save(app: AppHandle, api_id: String, api_hash: String) ->
     tg_status(app).await
 }
 
+/// The status as far as the saved config alone can tell, with no network call: a channel that
+/// was picked or created before means the account was connected on this install. Used to paint
+/// the TeleDrive tab at once while a long upload keeps the Telegram connection busy.
+fn local_status(config: &StoredConfig) -> TgStatus {
+    TgStatus {
+        api_id: config.api_id.clone(),
+        api_hash_set: !config.api_hash.is_empty(),
+        authorized: !config.api_id.is_empty() && config.channel_id.is_some(),
+        user_name: None,
+        channel_title: config.channel_title.clone(),
+    }
+}
+
+/// Instant, offline status (see [`local_status`]). Reads never wait on an upload.
+#[tauri::command]
+pub fn tg_status_local(app: AppHandle) -> TgStatus {
+    local_status(&load_config(&app))
+}
+
+/// The cached index on disk, with no Telegram round trip (never waits on an upload).
+#[tauri::command]
+pub fn tg_index_local(app: AppHandle) -> DriveIndex {
+    let mut index = read_local_index(&app);
+    if index.version == 0 {
+        index.version = 1;
+    }
+    index
+}
+
 #[tauri::command]
 pub async fn tg_status(app: AppHandle) -> Result<TgStatus, String> {
     let config = load_config(&app);
@@ -2623,6 +2652,19 @@ pub async fn scheme_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_status_needs_no_network_and_requires_a_known_channel() {
+        let mut config = StoredConfig::default();
+        assert!(!local_status(&config).authorized);
+        config.api_id = "123".into();
+        assert!(!local_status(&config).authorized);
+        config.channel_id = Some(42);
+        config.channel_title = Some("VGallery Drive".into());
+        let status = local_status(&config);
+        assert!(status.authorized);
+        assert_eq!(status.channel_title.as_deref(), Some("VGallery Drive"));
+    }
+
     use super::*;
 
     #[test]

@@ -41,6 +41,7 @@ import { openFeed, type FeedHandle } from "./views/feed";
 import { renderSettings } from "./views/settings";
 import { renderTeleDrive, syncPathsToTeleDrive } from "./views/teldrive";
 import { renderTrash } from "./views/trash";
+import { initSyncOverlay } from "./lib/sync-overlay";
 
 type Tab = "photos" | "videos" | "teldrive" | "browser" | "downloads";
 type LibraryTab = "photos" | "videos";
@@ -2125,6 +2126,7 @@ document.addEventListener("keydown", (event) => {
 // ---------------------------------------------------------------------------
 
 async function boot(): Promise<void> {
+  initSyncOverlay();
   history.scrollRestoration = "manual";
   history.replaceState({ i: 0 }, "");
   let lastPop = 0;
