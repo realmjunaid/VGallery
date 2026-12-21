@@ -72,7 +72,29 @@ struct StoredConfig {
     channel_title: Option<String>,
     #[serde(default)]
     index_msg_id: Option<i32>,
+    /// True when the user picked the channel by hand (Settings): it is then
+    /// never swapped for the automatically chosen "VGallery Drive".
+    #[serde(default)]
+    channel_manual: bool,
+    /// Index messages whose content is already merged here (newest last), so
+    /// a concurrent upload from another device is never skipped or re-read.
+    #[serde(default)]
+    merged_index_msgs: Vec<i32>,
 }
+
+/// How many merged index message ids are remembered.
+const MERGED_INDEX_MSGS_KEEP: usize = 40;
+/// How many recent index copies one sync merges (Android merges 10 too).
+const INDEX_MERGE_MAX: usize = 10;
+/// The cheap "did anything change in the channel" probe is trusted this long;
+/// after that a full check runs anyway.
+const PROBE_TRUST_SECS: u64 = 45;
+/// How long the automatically chosen channel is trusted before the choice is
+/// re-evaluated (a second "VGallery Drive" may have appeared on another device).
+const CHANNEL_RECHECK_SECS: u64 = 10 * 60;
+/// TDLib (Android) shifts server message ids by 20 bits; an old Android index
+/// holds them unshifted-in-storage as multiples of this.
+const TD_SERVER_ID_MULTIPLIER: i64 = 1 << 20;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,12 +267,23 @@ struct TgInner {
     qr: Option<QrLogin>,
     /// Set when Telegram sends `updateLoginToken` (the QR code was scanned).
     login_seen: Option<Arc<AtomicBool>>,
+    /// When the automatic channel choice was last verified against Telegram.
+    channel_checked: Option<std::time::Instant>,
+}
+
+/// What the channel looked like at the last full index sync: when it is
+/// unchanged, a poll costs two small requests instead of a full scan.
+struct SyncProbe {
+    top_message: i32,
+    pinned: Option<i32>,
+    at: std::time::Instant,
 }
 
 /// Telegram connection shared by every TeleDrive command.
 #[derive(Default)]
 pub struct TelegramState {
     inner: tokio::sync::Mutex<TgInner>,
+    probe: std::sync::Mutex<Option<SyncProbe>>,
     /// Serializes index read-merge-write cycles (poll, save, upload, delete) so
     /// two commands cannot merge the same remote copy and overwrite each other.
     index_lock: tokio::sync::Mutex<()>,
@@ -270,6 +303,27 @@ fn updates_contain_login_token(updates: &grammers_client::tl::enums::Updates) ->
         Updates::UpdateShort(short) => matches!(short.update, Update::LoginToken),
         Updates::Updates(list) => contains(&list.updates),
         Updates::Combined(list) => contains(&list.updates),
+        _ => false,
+    }
+}
+
+/// True when an update batch says a channel's messages changed (a new upload
+/// or index from another device): the UI syncs at once instead of waiting.
+fn updates_touch_channel(updates: &grammers_client::tl::enums::Updates) -> bool {
+    use grammers_client::tl::enums::{Update, Updates};
+    let hit = |item: &Update| {
+        matches!(
+            item,
+            Update::NewChannelMessage(_)
+                | Update::EditChannelMessage(_)
+                | Update::DeleteChannelMessages(_)
+                | Update::PinnedChannelMessages(_)
+        )
+    };
+    match updates {
+        Updates::UpdateShort(short) => hit(&short.update),
+        Updates::Updates(list) => list.updates.iter().any(hit),
+        Updates::Combined(list) => list.updates.iter().any(hit),
         _ => false,
     }
 }
@@ -304,11 +358,17 @@ async fn connect(app: &AppHandle, state: &TelegramState) -> Result<Client, Strin
     {
         let mut updates = pool.updates;
         let flag = login_seen.clone();
+        let notifier = app.clone();
         tauri::async_runtime::spawn(async move {
             while let Some(update) = updates.recv().await {
                 if let UpdatesLike::Updates(updates) = &update {
                     if updates_contain_login_token(updates) {
                         flag.store(true, Ordering::Relaxed);
+                    }
+                    // Telegram pushes channel changes: tell the UI right away.
+                    // (The poll stays as the fallback if no push arrives.)
+                    if updates_touch_channel(updates) {
+                        let _ = notifier.emit("vgallery:tg-changed", ());
                     }
                 }
             }
@@ -483,6 +543,9 @@ pub async fn tg_config_save(app: AppHandle, api_id: String, api_hash: String) ->
     config.channel_id = None;
     config.channel_hash = None;
     config.channel_title = None;
+    config.channel_manual = false;
+    config.index_msg_id = None;
+    config.merged_index_msgs.clear();
     save_config(&app, &config)?;
     tg_status(app).await
 }
@@ -607,10 +670,13 @@ pub async fn tg_logout(app: AppHandle) -> Result<(), String> {
     let mut inner = state.inner.lock().await;
     inner.peer = None;
     inner.qr = None;
+    inner.channel_checked = None;
     let mut config = load_config(&app);
     config.channel_id = None;
     config.channel_hash = None;
     config.channel_title = None;
+    config.channel_manual = false;
+    forget_channel_cache(&app, &state, &mut config);
     save_config(&app, &config)?;
     Ok(())
 }
@@ -823,66 +889,113 @@ async fn find_channel(client: &Client) -> Result<Option<(i64, i64, String)>, Str
         .map(|(id, hash)| (*id, *hash, CHANNEL_TITLE.to_string())))
 }
 
+/// Forgets everything cached for the previous channel (its index copies and
+/// message ids mean nothing in another channel).
+fn forget_channel_cache(app: &AppHandle, state: &TelegramState, config: &mut StoredConfig) {
+    config.index_msg_id = None;
+    config.merged_index_msgs.clear();
+    if let Ok(path) = index_cache_path(app) {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Ok(mut probe) = state.probe.lock() {
+        *probe = None;
+    }
+}
+
+async fn remember_channel(state: &TelegramState, peer: &PeerRef) {
+    let mut inner = state.inner.lock().await;
+    inner.peer = Some(peer.clone());
+    inner.channel_checked = Some(std::time::Instant::now());
+}
+
 async fn ensure_channel(app: &AppHandle) -> Result<(PeerRef, String), String> {
     let client = authorized_client(app).await?;
     let state = app.state::<TelegramState>();
     {
         let inner = state.inner.lock().await;
         if let Some(peer) = &inner.peer {
-            return Ok((peer.clone(), load_config(app).channel_title.unwrap_or_else(|| CHANNEL_TITLE.into())));
+            // A hand-picked channel is final; the automatic one is re-verified
+            // now and then, so a second "VGallery Drive" made on another device
+            // can never leave this PC syncing into a different channel.
+            let fresh = inner
+                .channel_checked
+                .map(|at| at.elapsed() < Duration::from_secs(CHANNEL_RECHECK_SECS))
+                .unwrap_or(false);
+            let config = load_config(app);
+            if config.channel_manual || fresh {
+                return Ok((peer.clone(), config.channel_title.unwrap_or_else(|| CHANNEL_TITLE.into())));
+            }
         }
     }
     let mut config = load_config(app);
+
+    // The channel saved in the config, if it still exists.
+    let mut configured: Option<(i64, i64, String)> = None;
     if let (Some(id), Some(hash)) = (config.channel_id, config.channel_hash) {
-        let peer = peer_of_channel(id, hash)?;
-        if client.resolve_peer(peer.clone()).await.is_ok() {
-            let title = config.channel_title.clone().unwrap_or_else(|| CHANNEL_TITLE.into());
-            let mut inner = state.inner.lock().await;
-            inner.peer = Some(peer.clone());
+        if let Ok(peer) = peer_of_channel(id, hash) {
+            if client.resolve_peer(peer).await.is_ok() {
+                configured = Some((
+                    id,
+                    hash,
+                    config.channel_title.clone().unwrap_or_else(|| CHANNEL_TITLE.into()),
+                ));
+            }
+        }
+    }
+    if config.channel_manual {
+        if let Some((id, hash, title)) = configured.clone() {
+            let peer = peer_of_channel(id, hash)?;
+            remember_channel(&state, &peer).await;
             return Ok((peer, title));
         }
-        // The channel is gone (deleted on the phone); find or create it again.
-        config.channel_id = None;
-        config.channel_hash = None;
+        // The hand-picked channel is gone: go back to the automatic one.
+        config.channel_manual = false;
     }
 
-    if let Some((id, hash, title)) = find_channel(&client).await? {
-        config.channel_id = Some(id);
-        config.channel_hash = Some(hash);
-        config.channel_title = Some(title.clone());
-        save_config(app, &config)?;
-        let peer = peer_of_channel(id, hash)?;
-        let mut inner = state.inner.lock().await;
-        inner.peer = Some(peer.clone());
-        return Ok((peer, title));
+    // Automatic: the same rule Android uses (the channel whose newest index
+    // upload is the newest), so both devices always land in one channel.
+    let found = match find_channel(&client).await {
+        Ok(found) => found,
+        // A network hiccup must not break a channel that already works.
+        Err(_) if configured.is_some() => None,
+        Err(error) => return Err(error),
+    };
+    let chosen = match found.or(configured.clone()) {
+        Some(chosen) => chosen,
+        None => {
+            // Create the storage channel, then find it in the dialog list.
+            use grammers_client::tl;
+            client
+                .invoke(&tl::functions::channels::CreateChannel {
+                    broadcast: true,
+                    megagroup: false,
+                    title: CHANNEL_TITLE.to_string(),
+                    about: CHANNEL_ABOUT.to_string(),
+                    geo_point: None,
+                    address: None,
+                    for_import: false,
+                    forum: false,
+                    ttl_period: None,
+                })
+                .await
+                .map_err(|e| format!("Could not create the storage channel: {e}"))?;
+            find_channel(&client)
+                .await?
+                .ok_or_else(|| "The storage channel was created but could not be found.".to_string())?
+        }
+    };
+    let (id, hash, title) = chosen;
+    if config.channel_id != Some(id) {
+        // A different channel than before: its index is not this one's.
+        forget_channel_cache(app, &state, &mut config);
+        let _ = app.emit("vgallery:tg-channel-changed", title.clone());
     }
-
-    // Create the storage channel, then find it in the dialog list.
-    use grammers_client::tl;
-    client
-        .invoke(&tl::functions::channels::CreateChannel {
-            broadcast: true,
-            megagroup: false,
-            title: CHANNEL_TITLE.to_string(),
-            about: CHANNEL_ABOUT.to_string(),
-            geo_point: None,
-            address: None,
-            for_import: false,
-            forum: false,
-            ttl_period: None,
-        })
-        .await
-        .map_err(|e| format!("Could not create the storage channel: {e}"))?;
-    let (id, hash, title) = find_channel(&client)
-        .await?
-        .ok_or_else(|| "The storage channel was created but could not be found.".to_string())?;
     config.channel_id = Some(id);
     config.channel_hash = Some(hash);
     config.channel_title = Some(title.clone());
     save_config(app, &config)?;
     let peer = peer_of_channel(id, hash)?;
-    let mut inner = state.inner.lock().await;
-    inner.peer = Some(peer.clone());
+    remember_channel(&state, &peer).await;
     Ok((peer, title))
 }
 
@@ -962,13 +1075,13 @@ pub async fn tg_channel_set(
     config.channel_id = Some(id);
     config.channel_hash = Some(hash);
     config.channel_title = Some(title);
-    config.index_msg_id = None;
-    save_config(&app, &config)?;
-    // The cached index belongs to the previous channel.
-    let _ = std::fs::remove_file(index_cache_path(&app)?);
+    // A hand-picked channel is never swapped for the automatic choice.
+    config.channel_manual = true;
     let state = app.state::<TelegramState>();
-    let mut inner = state.inner.lock().await;
-    inner.peer = Some(peer);
+    // The cached index belongs to the previous channel.
+    forget_channel_cache(&app, &state, &mut config);
+    save_config(&app, &config)?;
+    remember_channel(&state, &peer).await;
     Ok(())
 }
 
@@ -979,13 +1092,14 @@ pub async fn tg_channel_reset(app: AppHandle) -> Result<String, String> {
     config.channel_id = None;
     config.channel_hash = None;
     config.channel_title = None;
-    config.index_msg_id = None;
-    save_config(&app, &config)?;
-    let _ = std::fs::remove_file(index_cache_path(&app)?);
+    config.channel_manual = false;
     {
         let state = app.state::<TelegramState>();
+        forget_channel_cache(&app, &state, &mut config);
+        save_config(&app, &config)?;
         let mut inner = state.inner.lock().await;
         inner.peer = None;
+        inner.channel_checked = None;
     }
     let (_, title) = ensure_channel(&app).await?;
     Ok(title)
@@ -1284,31 +1398,252 @@ async fn newest_index_message(client: &Client, peer: PeerRef) -> Result<Option<M
     index_in_history(client, peer, INDEX_SCAN_LIMIT).await
 }
 
-/// Loads the index: local cache first, then the newest copy in the channel.
+/// The channel's index document messages, newest first, up to `limit`: the
+/// pinned one plus any recent unpinned copy (a failed pin, or another device
+/// that uploaded at the same moment).
+async fn recent_index_messages(
+    client: &Client,
+    peer: PeerRef,
+    limit: usize,
+) -> Result<Vec<Message>, String> {
+    let mut found: std::collections::BTreeMap<i32, Message> = std::collections::BTreeMap::new();
+    if let Some(pinned_id) = pinned_message_id(client, peer.clone()).await {
+        let pinned = client
+            .get_messages_by_id(peer.clone(), &[pinned_id])
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .flatten()
+            .find(is_index_message);
+        if let Some(pinned) = pinned {
+            found.insert(pinned.id(), pinned);
+        }
+    }
+    let mut messages = client.iter_messages(peer.clone()).limit(INDEX_RECENT_SCAN);
+    while let Some(message) = messages.next().await.map_err(|e| e.to_string())? {
+        if is_index_message(&message) {
+            found.insert(message.id(), message);
+        }
+    }
+    if found.is_empty() {
+        // Nothing pinned and nothing recent: look deeper before concluding the
+        // channel has no library (a wrong "empty" would be overwritten).
+        if let Some(message) = index_in_history(client, peer, INDEX_SCAN_LIMIT).await? {
+            found.insert(message.id(), message);
+        }
+    }
+    Ok(found.into_values().rev().take(limit).collect())
+}
+
+/// Result of merging the channel's index copies into the local one.
+struct RemoteMerge {
+    index: DriveIndex,
+    /// Index message ids whose content is now merged.
+    merged_now: Vec<i32>,
+    /// The first copy that could not be read (shown to the user, never silent).
+    error: Option<String>,
+    /// Newest index message in the channel, if any.
+    newest: Option<i32>,
+}
+
+/// Merges every recent index copy in the channel that was not merged before.
+/// Merging only the newest would lose an edit another device uploaded at the
+/// same moment (its copy is older but holds changes the newest lacks).
+async fn merge_remote_copies(
+    client: &Client,
+    peer: PeerRef,
+    mut index: DriveIndex,
+    config: &StoredConfig,
+) -> RemoteMerge {
+    let mut merged_now = Vec::new();
+    let mut error = None;
+    let mut newest = None;
+    let messages = match recent_index_messages(client, peer, INDEX_MERGE_MAX).await {
+        Ok(messages) => messages,
+        Err(e) => {
+            return RemoteMerge { index, merged_now, error: Some(format!("Could not list the TeleDrive index: {e}")), newest };
+        }
+    };
+    newest = messages.first().map(|message| message.id());
+    // Oldest first, so a newer copy wins any tie.
+    for message in messages.iter().rev() {
+        let id = message.id();
+        if config.index_msg_id == Some(id) || config.merged_index_msgs.contains(&id) {
+            continue;
+        }
+        let Some(media) = message.media() else { continue };
+        match download_media_bytes(client, &media).await {
+            Ok(bytes) => match parse_remote_index(&bytes) {
+                Ok(remote) => {
+                    index = merge_index(index, remote);
+                    merged_now.push(id);
+                }
+                Err(e) => error = error.or(Some(e)),
+            },
+            Err(e) => error = error.or(Some(format!("Could not download the TeleDrive index: {e}"))),
+        }
+    }
+    RemoteMerge { index, merged_now, error, newest }
+}
+
+/// Reads an index copy written by either app. An old Android build wrote
+/// TDLib's shifted message ids; they are converted to server ids here (the same
+/// rule Android applies), because they do not even fit this app's `i32` ids and
+/// the whole copy would otherwise be silently unreadable.
+fn parse_remote_index(bytes: &[u8]) -> Result<DriveIndex, String> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("The TeleDrive index in Telegram is not valid JSON: {e}"))?;
+    migrate_legacy_ids(&mut value);
+    let mut index: DriveIndex = serde_json::from_value(value)
+        .map_err(|e| format!("The TeleDrive index in Telegram could not be read: {e}"))?;
+    // Whatever it held, the ids are server ids now.
+    index.id_space = Some("server".to_string());
+    Ok(index)
+}
+
+fn migrate_legacy_ids(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    if value.get("idSpace").and_then(Value::as_str) == Some("server") {
+        return;
+    }
+    let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    for entry in entries.iter() {
+        ids.extend(entry.get("msgId").and_then(Value::as_i64));
+        ids.extend(entry.get("thumbMsgId").and_then(Value::as_i64));
+        if let Some(parts) = entry.get("parts").and_then(Value::as_array) {
+            ids.extend(parts.iter().filter_map(|part| part.get("msgId").and_then(Value::as_i64)));
+        }
+    }
+    ids.retain(|id| *id > 0);
+    // Only an index whose every id is a TDLib id is converted; one ordinary
+    // server id proves it is already in the shared space.
+    let tdlib_shaped = !ids.is_empty()
+        && ids.iter().all(|id| id % TD_SERVER_ID_MULTIPLIER == 0)
+        && ids.iter().any(|id| *id >= TD_SERVER_ID_MULTIPLIER);
+    if !tdlib_shaped {
+        return;
+    }
+    let shift = |field: &mut Value| {
+        if let Some(id) = field.as_i64() {
+            if id > 0 {
+                *field = Value::from(id / TD_SERVER_ID_MULTIPLIER);
+            }
+        }
+    };
+    for entry in entries.iter_mut() {
+        if let Some(field) = entry.get_mut("msgId") {
+            shift(field);
+        }
+        if let Some(field) = entry.get_mut("thumbMsgId") {
+            shift(field);
+        }
+        let mut first_part = None;
+        if let Some(parts) = entry.get_mut("parts").and_then(Value::as_array_mut) {
+            for part in parts.iter_mut() {
+                if let Some(field) = part.get_mut("msgId") {
+                    shift(field);
+                    first_part = first_part.or(field.as_i64());
+                }
+            }
+        }
+        if let Some(first) = first_part {
+            entry["id"] = Value::from(format!("m{first}"));
+        }
+    }
+}
+
+/// The channel's newest message id and pinned message id: two small requests
+/// that tell whether anything at all happened since the last full sync.
+async fn channel_probe(client: &Client, peer: PeerRef) -> Option<(i32, Option<i32>)> {
+    let mut messages = client.iter_messages(peer.clone()).limit(1);
+    let top = messages.next().await.ok()??.id();
+    Some((top, pinned_message_id(client, peer).await))
+}
+
+fn remember_probe(state: &TelegramState, probe: Option<(i32, Option<i32>)>) {
+    if let Ok(mut slot) = state.probe.lock() {
+        *slot = probe.map(|(top_message, pinned)| SyncProbe {
+            top_message,
+            pinned,
+            at: std::time::Instant::now(),
+        });
+    }
+}
+
+fn probe_unchanged(state: &TelegramState, probe: (i32, Option<i32>)) -> bool {
+    state
+        .probe
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref().map(|last| {
+                last.top_message == probe.0
+                    && last.pinned == probe.1
+                    && last.at.elapsed() < Duration::from_secs(PROBE_TRUST_SECS)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Tells the UI whether the last sync could read the channel's library (an
+/// empty message means healthy). Failures used to be swallowed, which looked
+/// exactly like "the other device's files never arrive".
+fn report_sync(app: &AppHandle, error: Option<&str>) {
+    let _ = app.emit("vgallery:tg-sync-error", error.unwrap_or(""));
+}
+
+/// Loads the index: local cache first, then every recent copy in the channel.
 #[tauri::command]
 pub async fn tg_index_get(app: AppHandle) -> Result<DriveIndex, String> {
     let client = authorized_client(&app).await?;
     let (peer, _) = ensure_channel(&app).await?;
-    // The read-merge-write below must not interleave with a save.
     let state = app.state::<TelegramState>();
-    let _guard = state.index_lock.lock().await;
-    let mut index = read_local_index(&app);
-    if let Some(message) = newest_index_message(&client, peer).await? {
-        let mut config = load_config(&app);
-        if config.index_msg_id != Some(message.id()) {
-            if let Some(media) = message.media() {
-                // Only mark the message as synced once it was really merged;
-                // a failed download must be retried on the next poll.
-                if let Ok(bytes) = download_media_bytes(&client, &media).await {
-                    if let Ok(remote) = serde_json::from_slice::<DriveIndex>(&bytes) {
-                        index = merge_index(index, remote);
-                        write_local_index(&app, &index)?;
-                        config.index_msg_id = Some(message.id());
-                        save_config(&app, &config)?;
-                    }
-                }
-            }
+    // Unchanged channel since the last full sync: answer from the cache. This
+    // runs outside the index lock so a poll never waits behind an upload.
+    let probe = channel_probe(&client, peer.clone()).await;
+    if let Some(probe) = probe {
+        if probe_unchanged(&state, probe) {
+            return Ok(read_local_index(&app));
         }
+    }
+    // The read-merge-write below must not interleave with a save.
+    let _guard = state.index_lock.lock().await;
+    let mut config = load_config(&app);
+    let merge = merge_remote_copies(&client, peer.clone(), read_local_index(&app), &config).await;
+    let mut index = merge.index;
+    if !merge.merged_now.is_empty() {
+        write_local_index(&app, &index)?;
+        config.merged_index_msgs.extend(merge.merged_now.iter().copied());
+        let keep_from = config.merged_index_msgs.len().saturating_sub(MERGED_INDEX_MSGS_KEEP);
+        config.merged_index_msgs.drain(..keep_from);
+        config.index_msg_id = merge.merged_now.iter().copied().max().max(config.index_msg_id);
+        save_config(&app, &config)?;
+    }
+    // Older installs uploaded without pinning: pin the newest copy (best effort).
+    if let (Some(newest), Some((_, pinned))) = (merge.newest, probe) {
+        if pinned != Some(newest) {
+            let _ = invoke_retry(
+                &client,
+                &grammers_client::tl::functions::messages::UpdatePinnedMessage {
+                    silent: true,
+                    unpin: false,
+                    pm_oneside: false,
+                    peer: peer.clone().into(),
+                    id: newest,
+                },
+            )
+            .await;
+        }
+    }
+    report_sync(&app, merge.error.as_deref());
+    // A copy that could not be read must be retried on the next poll, so no
+    // "unchanged" shortcut is stored for it.
+    remember_probe(&state, if merge.error.is_none() { probe } else { None });
+    if index.version == 0 {
+        index.version = 1;
     }
     Ok(index)
 }
@@ -1452,6 +1787,15 @@ impl Drop for TempPath {
     }
 }
 
+/// Removes a temp folder however the operation ends.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Deletes upload part files left behind by a crash or a failed upload.
 fn clear_stale_upload_parts(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -1469,7 +1813,11 @@ fn clear_stale_upload_parts(dir: &Path) {
             .map(|age| age.as_secs() > UPLOAD_PART_TTL_SECS)
             .unwrap_or(false);
         if stale {
-            let _ = std::fs::remove_file(path);
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
         }
     }
 }
@@ -1499,32 +1847,47 @@ async fn upload_one(
     let mut offset = 0u64;
     for index in 0..part_count {
         let part_size = (size - offset).min(PART_SIZE);
-        // The guard deletes the part file however this iteration ends.
-        let temp = TempPath(telegram_dir(app)?.join(format!(
-            "upload-part-{}-{}-{}.bin",
-            std::process::id(),
-            now_ms(),
-            index
-        )));
-        {
-            let mut out = std::fs::File::create(&temp.0).map_err(|e| e.to_string())?;
-            std::io::copy(&mut (&mut reader).take(part_size), &mut out)
-                .map_err(|e| e.to_string())?;
-        }
-        let uploaded = upload_file_retry(client, &temp.0).await?;
+        // The file Telegram sees carries the real name (Android shows and plays
+        // it by that name, and sniffs the type from the extension). A single
+        // part is uploaded in place; only a split file needs temporary parts,
+        // each in its own folder so the name stays the real one.
+        let part_dir;
+        let uploaded = if part_count == 1 {
+            part_dir = None;
+            upload_file_retry(client, path).await?
+        } else {
+            let dir = TempDir(telegram_dir(app)?.join(format!(
+                "upload-part-{}-{}-{}",
+                std::process::id(),
+                now_ms(),
+                index
+            )));
+            std::fs::create_dir_all(&dir.0).map_err(|e| e.to_string())?;
+            let part_path = dir.0.join(&name);
+            {
+                let mut out = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+                std::io::copy(&mut (&mut reader).take(part_size), &mut out)
+                    .map_err(|e| e.to_string())?;
+            }
+            let uploaded = upload_file_retry(client, &part_path).await?;
+            part_dir = Some(dir);
+            uploaded
+        };
         let caption = if part_count > 1 {
             format!("{label} (part {}/{})", index + 1, part_count)
         } else {
             label.clone()
         };
-        // Documents keep the original bytes; Telegram never recompresses them.
-        // (Sending as photo/video media would re-encode the file.)
+        // A plain document file (`file`, not `document`) with the real mime type:
+        // the bytes are never recompressed and Android always sees a document,
+        // never a half-recognised video/photo message.
         let message = send_message_retry(
             client,
             peer.clone(),
-            InputMessage::new().text(caption).document(uploaded),
+            InputMessage::new().text(caption).mime_type(&mime).file(uploaded),
         )
         .await?;
+        drop(part_dir);
         parts.push(DrivePart { msg_id: message.id(), size: part_size as i64 });
         offset += part_size;
         emit_progress(app, "upload", &name, offset, size);
@@ -1541,7 +1904,10 @@ async fn upload_one(
                 if let Ok(thumb_msg) = send_message_retry(
                     client,
                     peer,
-                    InputMessage::new().text("#vgallery-thumb").document(uploaded_thumb),
+                    InputMessage::new()
+                        .text("#vgallery-thumb")
+                        .mime_type("image/jpeg")
+                        .file(uploaded_thumb),
                 )
                 .await
                 {
@@ -1721,26 +2087,22 @@ async fn save_index_remote_locked(
     // window wrote in between), so merge the cache in before anything else:
     // saving a stale copy would drop those changes.
     index = merge_index(read_local_index(app), index);
-    // Merge whatever another device uploaded since our last sync, so two PCs
-    // uploading at once do not clobber each other's files.
+    // Merge whatever another device uploaded since our last sync (every recent
+    // copy, not only the newest), so two devices uploading at once do not
+    // clobber each other's changes.
     let mut config = load_config(app);
+    let merge = merge_remote_copies(client, peer.clone(), index, &config).await;
+    index = merge.index;
+    report_sync(app, merge.error.as_deref());
     // Only index messages whose content was really merged may be deleted;
     // a concurrent device's copy is never touched.
-    let mut merged: Vec<i32> = config.index_msg_id.into_iter().collect();
-    if let Ok(Some(message)) = newest_index_message(client, peer.clone()).await {
-        if config.index_msg_id != Some(message.id()) {
-            if let Some(media) = message.media() {
-                if let Ok(bytes) = download_media_bytes(client, &media).await {
-                    if let Ok(remote) = serde_json::from_slice::<DriveIndex>(&bytes) {
-                        index = merge_index(index, remote);
-                        merged.push(message.id());
-                    }
-                }
-            }
-        }
-    }
+    let mut merged: Vec<i32> = config.merged_index_msgs.clone();
+    merged.extend(config.index_msg_id);
+    merged.extend(merge.merged_now.iter().copied());
     index.rev += 1;
     index.updated_at = now_ms();
+    // These are server message ids: say so, so Android never "migrates" them.
+    index.id_space = Some("server".to_string());
     write_local_index(app, &index)?;
     let temp = TempPath(telegram_dir(app)?.join(INDEX_FILE_NAME));
     std::fs::write(&temp.0, serde_json::to_string(&index).map_err(|e| e.to_string())?)
@@ -1780,15 +2142,23 @@ async fn save_index_remote_locked(
         }
     }
     config.index_msg_id = Some(message.id());
-    save_config(app, &config)?;
-    if pinned {
-        merged.sort_unstable();
-        merged.dedup();
-        merged.retain(|id| Some(*id) != config.index_msg_id);
-        if !merged.is_empty() {
-            let _ = delete_channel_messages(client, peer, merged).await;
+    merged.sort_unstable();
+    merged.dedup();
+    merged.retain(|id| *id != message.id());
+    if pinned && !merged.is_empty() {
+        // Gone from Telegram, so nothing to remember about them any more.
+        if delete_channel_messages(client, peer, merged.clone()).await.is_ok() {
+            merged.clear();
         }
     }
+    // Unpinned (or not deleted) copies stay remembered as merged; our own copy
+    // is merged by definition.
+    merged.push(message.id());
+    let keep_from = merged.len().saturating_sub(MERGED_INDEX_MSGS_KEEP);
+    config.merged_index_msgs = merged.split_off(keep_from);
+    save_config(app, &config)?;
+    // The channel just changed by our own hand: re-probe on the next poll.
+    remember_probe(&app.state::<TelegramState>(), None);
     Ok(index)
 }
 
@@ -2294,6 +2664,70 @@ mod tests {
         let merged = merge_index(local, remote);
         assert_eq!(merged.entries.len(), 1);
         assert_eq!(merged.entries[0].name, "new.jpg");
+    }
+
+    fn android_index(id_space: Option<&str>, ids: [i64; 2]) -> Vec<u8> {
+        let mut value = serde_json::json!({
+            "version": 1, "rev": 3, "updatedAt": 9,
+            "entries": [{
+                "id": format!("m{}", ids[0]), "folder": "/", "name": "clip.mp4",
+                "mime": "video/mp4", "kind": "video", "size": 10,
+                "msgId": ids[0], "thumbMsgId": ids[1],
+                "createdAt": 1, "modifiedAt": 2, "deleted": false,
+                "parts": [{ "msgId": ids[0], "size": 10 }]
+            }],
+            "tags": [], "folders": []
+        });
+        if let Some(space) = id_space {
+            value["idSpace"] = space.into();
+        }
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    #[test]
+    fn android_index_with_server_ids_is_read() {
+        let index = parse_remote_index(&android_index(Some("server"), [2051, 2052])).unwrap();
+        assert_eq!(index.entries[0].msg_id, 2051);
+        assert_eq!(index.entries[0].thumb_msg_id, Some(2052));
+        assert_eq!(index.id_space.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn legacy_tdlib_ids_are_converted_instead_of_failing_the_whole_copy() {
+        // 2051 << 20 does not fit an i32: this copy used to be dropped silently.
+        let tdlib = [2051 * TD_SERVER_ID_MULTIPLIER, 2052 * TD_SERVER_ID_MULTIPLIER];
+        let index = parse_remote_index(&android_index(None, tdlib)).unwrap();
+        assert_eq!(index.entries[0].msg_id, 2051);
+        assert_eq!(index.entries[0].thumb_msg_id, Some(2052));
+        assert_eq!(index.entries[0].parts[0].msg_id, 2051);
+        assert_eq!(index.entries[0].id, "m2051");
+    }
+
+    #[test]
+    fn ordinary_ids_without_a_marker_are_left_alone() {
+        // One id that is not a multiple of 2^20 proves the index is already shared ids.
+        let index = parse_remote_index(&android_index(None, [2051, 2052])).unwrap();
+        assert_eq!(index.entries[0].msg_id, 2051);
+        assert_eq!(index.entries[0].id, "m2051");
+    }
+
+    #[test]
+    fn unreadable_index_reports_why() {
+        let error = parse_remote_index(b"{ nope").err().unwrap();
+        assert!(error.contains("not valid JSON"), "{error}");
+        let broken = serde_json::json!({ "entries": [{ "id": "x" }] }).to_string();
+        let error = parse_remote_index(broken.as_bytes()).err().unwrap();
+        assert!(error.contains("could not be read"), "{error}");
+    }
+
+    #[test]
+    fn channel_pushes_are_recognised() {
+        use grammers_client::tl;
+        let none = tl::enums::Updates::UpdateShort(tl::types::UpdateShort {
+            update: tl::enums::Update::DialogFilters,
+            date: 0,
+        });
+        assert!(!updates_touch_channel(&none));
     }
 
     #[test]

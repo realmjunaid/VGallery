@@ -23,7 +23,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -76,6 +80,8 @@ data class BrowserUiState(
     val popupHosts: Set<String> = emptySet(),
     val showPopupSitesManager: Boolean = false,
     val popupSession: BrowserPopupSession? = null,
+    val searchEngine: SearchEngine = SearchEngine.GOOGLE,
+    val showSearchEnginePicker: Boolean = false,
 )
 
 data class BrowserPopupSession(
@@ -96,6 +102,7 @@ private fun initialBrowserState(): BrowserUiState {
     )
 }
 
+@OptIn(FlowPreview::class)
 @HiltViewModel
 class BrowserViewModel @Inject constructor(
     private val downloadRepository: DownloadRepository,
@@ -157,8 +164,62 @@ class BrowserViewModel @Inject constructor(
                 _uiState.update { it.copy(activeDownloadCount = active) }
             }
         }
+        viewModelScope.launch {
+            preferences.browserSearchEngine.collect { id ->
+                val engine = SearchEngine.fromId(id)
+                activeSearchEngine = engine
+                _uiState.update { it.copy(searchEngine = engine) }
+            }
+        }
+        // Bring back last session's tabs, but only while this one is still untouched.
+        viewModelScope.launch {
+            val saved = SavedSession.parse(preferences.browserSessionJson.first())
+            if (saved != null) restoreSession(saved)
+            // Save the open tabs whenever they settle, so a restart (or a killed app) keeps them.
+            _uiState
+                .map { state -> sessionOf(state) }
+                .distinctUntilChanged()
+                .debounce(SESSION_SAVE_DEBOUNCE_MS)
+                .collect { session ->
+                    preferences.setBrowserSessionJson(session?.toJson().orEmpty())
+                }
+        }
         // Desktop UA is applied only when the user toggles it or commits a new address —
         // auto-flipping UA on every in-page navigation breaks WebView history / back.
+    }
+
+    private fun sessionOf(state: BrowserUiState): SavedSession? {
+        val tabs = state.tabs.filter { SavedSession.isRestorable(it.url) }
+        if (tabs.isEmpty()) return null
+        val active = tabs.indexOfFirst { it.id == state.activeTabId }.coerceAtLeast(0)
+        return SavedSession(tabs.map { SavedTab(it.url, it.title, it.muted) }, active)
+    }
+
+    private fun restoreSession(saved: SavedSession) {
+        _uiState.update { state ->
+            val untouched = state.tabs.size == 1 && BrowserViewModel.isNewTabPage(state.tabs[0].url)
+            if (!untouched) return@update state
+            val tabs = saved.tabs.map { BrowserTab(url = it.url, title = it.title.ifBlank { hostLabel(it.url) }, muted = it.muted) }
+            val active = tabs[saved.activeIndex.coerceIn(0, tabs.lastIndex)]
+            state.copy(
+                tabs = tabs,
+                activeTabId = active.id,
+                addressBar = active.url,
+                pageTitle = active.title,
+                // The active tab's WebView is created with tab.url; nothing else to load.
+                pendingLoadUrl = null,
+            )
+        }
+    }
+
+    fun setSearchEngine(engine: SearchEngine) {
+        activeSearchEngine = engine
+        _uiState.update { it.copy(searchEngine = engine, showSearchEnginePicker = false) }
+        viewModelScope.launch { preferences.setBrowserSearchEngine(engine.id) }
+    }
+
+    fun setShowSearchEnginePicker(show: Boolean) {
+        _uiState.update { it.copy(showSearchEnginePicker = show) }
     }
 
     /** Apply remembered desktop preference for a host without mutating mid-navigation state. */
@@ -1133,6 +1194,7 @@ class BrowserViewModel @Inject constructor(
         private const val MAX_HISTORY = 200
         private const val MAX_SAVED_PAGES = 50
         const val MAX_HOME_SHORTCUTS = 7
+        private const val SESSION_SAVE_DEBOUNCE_MS = 1_000L
 
         fun defaultHomeShortcuts(): List<BrowserHomeShortcut> = listOf(
             BrowserHomeShortcut("def-yt", "YouTube", "https://www.youtube.com/"),
@@ -1188,15 +1250,18 @@ class BrowserViewModel @Inject constructor(
                 lower.startsWith("about:blank#")
         }
 
-        fun normalizeUrl(input: String): String {
+        /** The engine plain-text queries go to; kept in step with the saved preference. */
+        @Volatile
+        var activeSearchEngine: SearchEngine = SearchEngine.GOOGLE
+
+        fun normalizeUrl(input: String, engine: SearchEngine = activeSearchEngine): String {
             val trimmed = input.trim()
             if (trimmed.isEmpty() || isNewTabPage(trimmed)) return DEFAULT_HOME_URL
             if (trimmed.contains(' ') && !trimmed.contains("://")) {
-                val query = Uri.encode(trimmed)
-                return "https://www.google.com/search?q=$query"
+                return engine.searchUrl(trimmed)
             }
             if (!trimmed.contains("://") && !trimmed.contains('.') && trimmed.any { it.isLetter() }) {
-                return "https://www.google.com/search?q=${Uri.encode(trimmed)}"
+                return engine.searchUrl(trimmed)
             }
             return if (trimmed.contains("://")) trimmed else "https://$trimmed"
         }

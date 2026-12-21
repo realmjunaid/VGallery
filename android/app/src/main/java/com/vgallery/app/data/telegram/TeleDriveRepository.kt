@@ -11,6 +11,9 @@ import android.provider.OpenableColumns
 import com.vgallery.app.di.ApplicationScope
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -26,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.TdApi
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -64,6 +68,7 @@ class TeleDriveRepository @Inject constructor(
     private val uploadMutex = Mutex()
     private val channelMutex = Mutex()
     private val indexFile = File(context.filesDir, "telegram/index.json")
+    private val channelFile = File(context.filesDir, "telegram/channel.json")
     private val uploadDir = File(context.cacheDir, "teldrive-upload")
     private val mediaDir = File(context.cacheDir, "teldrive-media")
     private val thumbDir = File(context.cacheDir, "teldrive-thumbs")
@@ -115,6 +120,9 @@ class TeleDriveRepository @Inject constructor(
                     is TelegramClient.AuthState.LoggingOut,
                     is TelegramClient.AuthState.Closed,
                     -> {
+                        if (state is TelegramClient.AuthState.LoggingOut) {
+                            withContext(Dispatchers.IO) { runCatching { channelFile.delete() } }
+                        }
                         chatId = null
                         indexMessageId = null
                         mergedIndexMessages.clear()
@@ -146,7 +154,12 @@ class TeleDriveRepository @Inject constructor(
 
     // ── The storage channel ────────────────────────────────────────────────────────────────
 
-    /** Finds "VGallery Drive", creating it on first use, and returns its chat id. */
+    /**
+     * Finds "VGallery Drive", creating it only when it really does not exist, and returns its
+     * chat id. A channel is never created while the chat list may simply not be loaded yet (a
+     * fresh login, a slow connection): that made a second, empty "VGallery Drive" that the
+     * other device never saw, so nothing synced.
+     */
     suspend fun ensureChannel(): Long {
         if (client.authState.value !is TelegramClient.AuthState.Ready) {
             throw IllegalStateException("Connect your Telegram account first.")
@@ -155,12 +168,41 @@ class TeleDriveRepository @Inject constructor(
         // Serialized: concurrent thumbnails must not each create their own channel.
         return channelMutex.withLock {
             chatId?.let { return@withLock it }
-            val chat = client.findChannel(CHANNEL_TITLE, INDEX_FILE_NAME)
-                ?: client.createChannel(CHANNEL_TITLE, CHANNEL_ABOUT)
-            chatId = chat.id
-            _channelTitle.value = chat.title
-            chat.id
+            val me = client.currentUserId()
+            var chat = client.findChannel(CHANNEL_TITLE, INDEX_FILE_NAME)
+            if (chat == null) chat = savedChannel(me)
+            if (chat == null) {
+                // Not found: wait for a real connection and look once more before creating.
+                if (!client.awaitConnected(CONNECT_WAIT_MS)) {
+                    throw IllegalStateException("Telegram is not connected")
+                }
+                delay(RECHECK_DELAY_MS)
+                chat = client.findChannel(CHANNEL_TITLE, INDEX_FILE_NAME)
+            }
+            val resolved = chat ?: client.createChannel(CHANNEL_TITLE, CHANNEL_ABOUT)
+            chatId = resolved.id
+            _channelTitle.value = resolved.title
+            withContext(Dispatchers.IO) { runCatching { saveChannelChoice(resolved.id, me) } }
+            resolved.id
         }
+    }
+
+    /** The channel remembered from an earlier run, if this account can still open it. */
+    private suspend fun savedChannel(userId: Long?): TdApi.Chat? {
+        val raw = withContext(Dispatchers.IO) {
+            runCatching { channelFile.readText() }.getOrNull()
+        } ?: return null
+        val saved = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return null
+        if (userId != null && saved.optLong("userId", 0L) != userId) return null
+        val chat = runCatching { client.getChat(saved.optLong("chatId", 0L)) }.getOrNull() ?: return null
+        return chat.takeIf { it.title == CHANNEL_TITLE && it.type is TdApi.ChatTypeSupergroup }
+    }
+
+    private fun saveChannelChoice(chat: Long, userId: Long?) {
+        channelFile.parentFile?.mkdirs()
+        channelFile.writeText(
+            org.json.JSONObject().put("chatId", chat).put("userId", userId ?: 0L).toString(),
+        )
     }
 
     // ── Cache ─────────────────────────────────────────────────────────────────────────────
@@ -217,13 +259,73 @@ class TeleDriveRepository @Inject constructor(
         _index.value
     }
 
-    /** Polls the channel index while the screen is visible (near-real-time cross-device sync). */
+    /**
+     * Keeps the index in sync while the screen is visible: a poll every [intervalMs], plus an
+     * immediate refresh the moment Telegram reports a new index document in the channel (the
+     * channel is "opened" so TDLib receives its updates live). Repeated failures surface in
+     * [indexWarning] instead of leaving the screen silently stale.
+     */
     fun pollIndex(intervalMs: Long = POLL_INTERVAL_MS): Flow<DriveIndex> = flow {
-        while (currentCoroutineContext().isActive) {
-            emit(runCatching { loadIndex() }.getOrDefault(_index.value))
-            delay(intervalMs)
+        val trigger = Channel<Unit>(Channel.CONFLATED)
+        coroutineScope {
+            val watcher = launch {
+                client.incomingMessages.collect { message ->
+                    if (message.chatId == chatId && message.documentFileName() == INDEX_FILE_NAME) {
+                        trigger.trySend(Unit)
+                    }
+                }
+            }
+            var opened: Long? = null
+            var failures = 0
+            try {
+                while (currentCoroutineContext().isActive) {
+                    val result = runCatching { loadIndex() }
+                    result.onSuccess {
+                        failures = 0
+                        clearSyncWarning()
+                    }.onFailure { error ->
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        failures++
+                        // Not signed in is a state, not a sync failure: the screen already
+                        // asks the user to connect.
+                        val signedIn = client.authState.value is TelegramClient.AuthState.Ready
+                        if (signedIn && failures >= SYNC_FAILURES_BEFORE_WARNING) {
+                            raiseSyncWarning("TeleDrive can't sync: ${error.message ?: "unknown error"}")
+                        }
+                    }
+                    val current = chatId
+                    if (current != null && current != opened) {
+                        opened?.let { client.closeChat(it) }
+                        client.openChat(current)
+                        opened = current
+                    }
+                    emit(result.getOrDefault(_index.value))
+                    // A failing sync retries sooner than a healthy one polls.
+                    val wait = if (result.isSuccess) intervalMs else RETRY_INTERVAL_MS
+                    withTimeoutOrNull(wait) { trigger.receive() }
+                }
+            } finally {
+                watcher.cancel()
+                withContext(NonCancellable) { opened?.let { client.closeChat(it) } }
+            }
         }
     }.conflate()
+
+    @Volatile
+    private var syncWarningActive = false
+
+    private fun raiseSyncWarning(text: String) {
+        syncWarningActive = true
+        _indexWarning.value = text
+    }
+
+    /** Clears only a warning the sync itself raised; a pin warning stays until dismissed. */
+    private fun clearSyncWarning() {
+        if (syncWarningActive) {
+            syncWarningActive = false
+            _indexWarning.value = null
+        }
+    }
 
     /**
      * Merges the channel's recent copies, bumps the revision, uploads and pins the index.
@@ -241,7 +343,7 @@ class TeleDriveRepository @Inject constructor(
         for (message in client.indexMessages(chat, INDEX_FILE_NAME, INDEX_MESSAGES_TO_MERGE)) {
             // Its content is already in the local index: download it only once per session.
             if (message.id in mergedIndexMessages) continue
-            val remote = downloadIndex(message) ?: continue
+            val remote = runCatching { downloadIndex(message) }.getOrNull() ?: continue
             mergedIndexMessages += message.id
             mergedRev = maxOf(mergedRev, remote.rev)
             next = mergeIndex(next, remote)
@@ -305,8 +407,9 @@ class TeleDriveRepository @Inject constructor(
 
     private suspend fun downloadIndex(message: TdApi.Message?): DriveIndex? {
         if (message == null) return null
-        val file = (message.content as? TdApi.MessageDocument)?.document?.document ?: return null
-        val local = client.download(file) ?: return null
+        val file = message.media()?.file ?: return null
+        val local = client.download(file)
+            ?: throw IllegalStateException("The TeleDrive index could not be downloaded from Telegram.")
         val parsed = withContext(Dispatchers.IO) { DriveIndex.parse(local.readText()) }
         if (parsed == null) {
             // One banner, not one per poll: a StateFlow only emits when the value changes.
@@ -552,9 +655,9 @@ class TeleDriveRepository @Inject constructor(
                             continue
                         }
                         val message = client.getMessage(chat, serverToTdlibId(part.msgId))
-                        val document = (message.content as? TdApi.MessageDocument)?.document
+                        val media = message.media()
                             ?: throw IllegalStateException("Part ${part.msgId} has no file in Telegram.")
-                        val local = client.download(document.document)
+                        val local = client.download(media.file)
                             ?: throw IllegalStateException("Telegram could not download ${entry.name}.")
                         val skip = (resumeAt - partStart).coerceIn(0L, local.length())
                         written += copySkipping(local, out, skip)
@@ -612,12 +715,11 @@ class TeleDriveRepository @Inject constructor(
         val out = ByteArrayOutputStream()
         for (slice in entry.partSlices(start, length)) {
             val message = client.getMessage(chat, serverToTdlibId(slice.part.msgId))
-            val document = (message.content as? TdApi.MessageDocument)?.document
-                ?: continue
+            val media = message.media() ?: continue
             var done = 0L
             while (done < slice.length) {
                 val chunk = minOf(slice.length - done, RANGE_BUFFER)
-                val bytes = client.readFileRange(document.document, slice.partOffset + done, chunk)
+                val bytes = client.readFileRange(media.file, slice.partOffset + done, chunk)
                 if (bytes.isEmpty()) break
                 out.write(bytes)
                 done += bytes.size
@@ -640,15 +742,16 @@ class TeleDriveRepository @Inject constructor(
             if (target.exists() && target.length() > 0) return@withLock target
             val chat = ensureChannel()
             val message = runCatching { client.getMessage(chat, serverToTdlibId(entry.msgId)) }.getOrNull()
-            val document = (message?.content as? TdApi.MessageDocument)?.document
+            val document = message?.media()
             // Our own thumbnail message first, then Telegram's preview of the document.
             val ownThumbnail = entry.thumbMsgId?.takeIf { it > 0 }?.let { thumbId ->
                 runCatching { client.getMessage(chat, serverToTdlibId(thumbId)) }.getOrNull()
-                    ?.let { (it.content as? TdApi.MessageDocument)?.document?.document }
+                    ?.let { it.media()?.file }
             }
-            val thumbnailFile: TdApi.File? = ownThumbnail ?: document?.thumbnail?.file
+            val thumbnailFile: TdApi.File? = ownThumbnail ?: document?.thumbnail
             if (thumbnailFile != null) {
-                val local = client.download(thumbnailFile) ?: return@withLock null
+                val local = runCatching { client.download(thumbnailFile) }.getOrNull()
+                    ?: return@withLock null
                 withContext(Dispatchers.IO) {
                     target.parentFile?.mkdirs()
                     local.copyTo(target, overwrite = true)
@@ -657,7 +760,7 @@ class TeleDriveRepository @Inject constructor(
                 return@withLock target
             }
             // No Telegram thumbnail: the minithumbnail is a tiny blurred JPEG preview.
-            val mini = document?.minithumbnail?.data
+            val mini = document?.minithumbnail
             if (mini != null && mini.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
                     target.parentFile?.mkdirs()
@@ -886,7 +989,11 @@ class TeleDriveRepository @Inject constructor(
             "VGallery TeleDrive storage. Do not delete messages here. #vgallery-teledrive-v1"
         const val INDEX_FILE_NAME = "vgallery-indice.json"
         const val INDEX_CAPTION = "#vgallery-teledrive-v1 index"
-        const val POLL_INTERVAL_MS = 6_000L
+        const val POLL_INTERVAL_MS = 3_000L
+        private const val RETRY_INTERVAL_MS = 3_000L
+        private const val SYNC_FAILURES_BEFORE_WARNING = 3
+        private const val CONNECT_WAIT_MS = 20_000L
+        private const val RECHECK_DELAY_MS = 2_000L
 
         /** How many recent index copies a save merges before uploading its own. */
         private const val INDEX_MESSAGES_TO_MERGE = 10

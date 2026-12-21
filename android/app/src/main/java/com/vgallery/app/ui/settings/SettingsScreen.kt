@@ -351,7 +351,9 @@ fun SettingsScreen(
             // Each page fades and lifts into place; keyed on the page, so it replays only
             // when the page actually changes, never on a preference refresh.
             key(page) {
-                androidx.compose.foundation.layout.Box(Modifier.animateEntrance()) {
+                // A Column, not a Box: each page emits several sections, which a Box would
+                // stack on top of one another.
+                Column(Modifier.animateEntrance()) {
                     when (page) {
                         null -> SettingsMenu(
                             updateSummary = updateSummary,
@@ -394,7 +396,7 @@ fun SettingsScreen(
                         fontSize = 16.sp
                     )
                     Text(
-                        text = "v${BuildConfig.VERSION_NAME}",
+                        text = "v${versionWithAbi(BuildConfig.VERSION_NAME)}",
                         color = TextDisabled,
                         fontSize = 12.sp
                     )
@@ -770,7 +772,7 @@ private fun AboutAppPage() {
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Version ${BuildConfig.VERSION_NAME}",
+                    text = "Version ${versionWithAbi(BuildConfig.VERSION_NAME)}",
                     fontSize = 11.sp, lineHeight = 15.sp,
                     color = TextMuted
                 )

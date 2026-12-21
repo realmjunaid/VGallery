@@ -10,8 +10,11 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -79,6 +82,14 @@ class TelegramClient @Inject constructor(
 
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
+
+    /**
+     * Every message TDLib reports as new (from any device). TeleDrive listens for the index
+     * document in its channel, so a change made on another device is merged at once instead
+     * of waiting for the next poll.
+     */
+    private val _incomingMessages = MutableSharedFlow<TdApi.Message>(extraBufferCapacity = 64)
+    val incomingMessages: SharedFlow<TdApi.Message> = _incomingMessages.asSharedFlow()
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
@@ -247,8 +258,30 @@ class TelegramClient @Inject constructor(
 
     // ── Drive helpers ───────────────────────────────────────────────────────────────────────
 
-    suspend fun getMessage(chatId: Long, messageId: Long): TdApi.Message =
-        send(TdApi.GetMessage(chatId, messageId))
+    /**
+     * A message by id. A file another device (Windows) uploaded is not in TDLib's local
+     * database yet, and GetMessage can answer "not found" for it; the chat history asked from
+     * that id is fetched from the server and does contain it, so it is the fallback.
+     */
+    suspend fun getMessage(chatId: Long, messageId: Long): TdApi.Message {
+        try {
+            return send(TdApi.GetMessage(chatId, messageId))
+        } catch (first: TdException) {
+            val history = runCatching {
+                send(TdApi.GetChatHistory(chatId, messageId, -1, 5, false))
+            }.getOrNull()
+            return history?.messages?.firstOrNull { it.id == messageId } ?: throw first
+        }
+    }
+
+    suspend fun getChat(chatId: Long): TdApi.Chat = send(TdApi.GetChat(chatId))
+
+    /** Waits (up to [timeoutMs]) until TDLib has a live connection to Telegram. */
+    suspend fun awaitConnected(timeoutMs: Long): Boolean {
+        // No TDLib client at all: waiting would never end, fail at once.
+        if (client == null) return false
+        return withTimeoutOrNull(timeoutMs) { connected.first { it } } == true
+    }
 
     /**
      * The storage channel with exactly [title], or null. Only channels this account owns or
@@ -262,6 +295,10 @@ class TelegramClient @Inject constructor(
      */
     suspend fun findChannel(title: String, indexFileName: String? = null): TdApi.Chat? {
         val ids = LinkedHashSet<Long>()
+        // A fresh login (or a cleared TDLib database) knows no chats yet: without loading the
+        // list first the channel looks missing and a second "VGallery Drive" would be created,
+        // splitting the library from the one the other device uses.
+        loadAllChats()
         // Local search first, then the server's (also on an empty local result, or a
         // fresh install whose chat list is not built yet would never find the channel).
         runCatching { send(TdApi.SearchChats(title, null, 50)) }
@@ -286,8 +323,37 @@ class TelegramClient @Inject constructor(
                     ?: Long.MIN_VALUE
                 chat to indexId
             }
+            // Ties go to the smaller channel number, as on Windows: a supergroup's chat id is
+            // -1000000000000 minus that number, so that is the HIGHEST chat id.
             .maxWithOrNull(compareBy({ it.second }, { it.first.id }))
             ?.first
+    }
+
+    /**
+     * Loads the main chat list from the server, page by page, until TDLib reports that every
+     * chat is loaded (error 404) or the cap is reached. Errors other than 404 stop quietly.
+     */
+    suspend fun loadAllChats() {
+        repeat(LOAD_CHATS_MAX_ROUNDS) {
+            try {
+                send(TdApi.LoadChats(TdApi.ChatListMain(), 100))
+            } catch (e: TdException) {
+                return
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return
+            }
+        }
+    }
+
+    /** Tells TDLib the channel is on screen: it then receives its updates live. */
+    suspend fun openChat(chatId: Long) {
+        runCatching { send(TdApi.OpenChat(chatId)) }
+    }
+
+    suspend fun closeChat(chatId: Long) {
+        runCatching { send(TdApi.CloseChat(chatId)) }
     }
 
     /**
@@ -310,7 +376,7 @@ class TelegramClient @Inject constructor(
     }
 
     /** This account's user id, asked from TDLib once if the update has not delivered it yet. */
-    private suspend fun currentUserId(): Long? {
+    suspend fun currentUserId(): Long? {
         myUserId.takeIf { it != 0L }?.let { return it }
         val me = runCatching { send(TdApi.GetMe()) }.getOrNull() ?: return null
         myUserId = me.id
@@ -355,24 +421,41 @@ class TelegramClient @Inject constructor(
     ): List<TdApi.Message> {
         if (limit <= 0) return emptyList()
         val found = LinkedHashMap<Long, TdApi.Message>()
-        pinnedMessage(chatId)?.takeIf { it.documentFileName() == indexFileName }
-            ?.let { found[it.id] = it }
+        fun keep(message: TdApi.Message) {
+            if (message.documentFileName() == indexFileName) found[message.id] = message
+        }
+        // 1. The pinned message (TDLib's cached copy: can lag behind another device's pin).
+        pinnedMessage(chatId)?.let(::keep)
+        // 2. Server-side document search: always asks Telegram, so an index another device
+        // just uploaded is found even when this device missed the live update and the
+        // history it holds locally is partial.
+        for (query in listOf(indexFileName, INDEX_SEARCH_TAG)) {
+            val hits = runCatching {
+                send(
+                    TdApi.SearchChatMessages(
+                        chatId, null, query, null, 0L, 0, INDEX_SEARCH_LIMIT,
+                        TdApi.SearchMessagesFilterDocument(),
+                    ),
+                )
+            }.getOrNull()
+            hits?.messages?.forEach(::keep)
+        }
+        // 3. The newest history pages. TDLib may answer a page with fewer messages than asked
+        // while it still has older ones, so only an empty page (or no progress) ends the walk.
         var fromId = 0L
         var pages = 0
-        var scanned = 0
-        // Newest page first: once [limit] matches are seen, older pages cannot beat them.
-        while (pages < INDEX_MAX_PAGES && scanned < limit) {
+        var matches = found.size
+        while (pages < INDEX_MAX_PAGES && matches < limit) {
             val history = runCatching {
                 send(TdApi.GetChatHistory(chatId, fromId, 0, INDEX_PAGE_SIZE, false))
             }.getOrNull() ?: break
+            if (history.messages.isEmpty()) break
             history.messages.forEach { message ->
-                if (message.documentFileName() == indexFileName) {
-                    found[message.id] = message
-                    scanned++
-                }
+                if (message.id !in found) keep(message)
             }
-            val oldest = history.messages.lastOrNull()?.id ?: break
-            if (oldest == fromId || history.messages.size < INDEX_PAGE_SIZE) break
+            matches = found.size
+            val oldest = history.messages.last().id
+            if (oldest == fromId) break
             fromId = oldest
             pages++
         }
@@ -384,30 +467,46 @@ class TelegramClient @Inject constructor(
      * Uses TDLib's synchronous download so the caller can simply await the file.
      */
     suspend fun download(file: TdApi.File): File? {
-        files[file.id] = file
-        file.local?.takeIf { it.isDownloadingCompleted && it.path.isNotEmpty() }
-            ?.let { return File(it.path) }
-        runCatching { send(TdApi.DownloadFile(file.id, DOWNLOAD_PRIORITY, 0, 0, true)) }
+        completedLocalFile(files[file.id] ?: file)?.let { return it }
+        // The synchronous request answers with the finished file or the real error: it is
+        // never swallowed, or a failed request looks like a stalled download of a stale copy.
+        val finished = try {
+            send(TdApi.DownloadFile(file.id, DOWNLOAD_PRIORITY, 0, 0, true))
+        } catch (e: TdException) {
+            _lastError.value = "Telegram could not download file ${file.id}: ${e.message}"
+            throw e
+        }
+        files[file.id] = finished
+        completedLocalFile(finished)?.let { return it }
+        // Rare: the request returned before the last bytes were flushed. Poll briefly.
         val deadline = System.currentTimeMillis() + DOWNLOAD_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
-            val current = files[file.id]
-                ?: runCatching { send(TdApi.GetFile(file.id)) }.getOrNull()?.also { files[file.id] = it }
-            val local = current?.local
-            if (local != null) {
-                // Only a completed download is a whole file: a stalled one with some bytes
-                // would hand the caller a truncated document.
-                if (local.isDownloadingCompleted && local.path.isNotEmpty()) return File(local.path)
-                if (!local.isDownloadingActive && local.downloadedSize < current.expectedSize) {
-                    _lastError.value =
-                        "Telegram stopped downloading ${file.id} at ${local.downloadedSize} of " +
-                            "${current.expectedSize} bytes."
-                    return null
+            val current = runCatching { send(TdApi.GetFile(file.id)) }.getOrNull()
+                ?: files[file.id]
+            if (current != null) {
+                files[file.id] = current
+                completedLocalFile(current)?.let { return it }
+                val local = current.local
+                if (local != null && !local.isDownloadingActive && local.canBeDownloaded.not()) {
+                    break
+                }
+                if (local != null && !local.isDownloadingActive) {
+                    // Idle and incomplete: ask again once, then keep waiting for the result.
+                    runCatching { send(TdApi.DownloadFile(file.id, DOWNLOAD_PRIORITY, 0, 0, true)) }
+                        .getOrNull()?.let { files[file.id] = it }
                 }
             }
             delay(200)
         }
-        _lastError.value = "Telegram did not finish downloading file ${file.id} in time."
+        _lastError.value = "Telegram did not finish downloading file ${file.id}."
         return null
+    }
+
+    /** The local path of a fully downloaded file that still exists on disk, or null. */
+    private fun completedLocalFile(file: TdApi.File): File? {
+        val local = file.local ?: return null
+        if (!local.isDownloadingCompleted || local.path.isEmpty()) return null
+        return File(local.path).takeIf { it.exists() }
     }
 
     /**
@@ -416,7 +515,7 @@ class TelegramClient @Inject constructor(
      * demand, then read back from TDLib's local cache with ReadFilePart.
      */
     suspend fun readFileRange(file: TdApi.File, offset: Long, length: Long): ByteArray {
-        files[file.id] = file
+        files.putIfAbsent(file.id, file)
         if (length <= 0) return ByteArray(0)
         val aligned = (offset / RANGE_ALIGNMENT) * RANGE_ALIGNMENT
         val extra = offset - aligned
@@ -457,7 +556,9 @@ class TelegramClient @Inject constructor(
     /** Sends a local file as a document and returns the server-confirmed message. */
     suspend fun sendDocument(chatId: Long, file: File, caption: String): TdApi.Message {
         val input = TdApi.InputMessageDocument(
-            TdApi.InputDocument(TdApi.InputFileLocal(file.absolutePath), null, false),
+            // Content detection off: Telegram must keep the original bytes as a plain document
+            // (otherwise an mp4/jpg becomes a re-encoded video/photo message).
+            TdApi.InputDocument(TdApi.InputFileLocal(file.absolutePath), null, true),
             TdApi.FormattedText(caption, emptyArray()),
         )
         val sent: TdApi.Message = send(TdApi.SendMessage(chatId, null, null, null, null, input))
@@ -500,6 +601,7 @@ class TelegramClient @Inject constructor(
                 is TdApi.UpdateConnectionState ->
                     _connected.value = update.state is TdApi.ConnectionStateReady
                 is TdApi.UpdateFile -> files[update.file.id] = update.file
+                is TdApi.UpdateNewMessage -> _incomingMessages.tryEmit(update.message)
                 is TdApi.UpdateMessageSendSucceeded -> {
                     val waiter = sentMessages.remove(update.oldMessageId)
                     if (waiter != null) waiter.complete(update.message.id)
@@ -686,9 +788,46 @@ class TelegramClient @Inject constructor(
         const val CLOSE_TIMEOUT_MS = 10_000L
         const val INDEX_PAGE_SIZE = 100
         const val INDEX_MAX_PAGES = 30
+        const val INDEX_SEARCH_LIMIT = 50
+        const val INDEX_SEARCH_TAG = "vgallery-teledrive-v1"
+        const val LOAD_CHATS_MAX_ROUNDS = 20
     }
 }
 
 /** The document's file name, for messages that carry a document. */
-internal fun TdApi.Message.documentFileName(): String? =
-    (content as? TdApi.MessageDocument)?.document?.fileName
+internal fun TdApi.Message.documentFileName(): String? = media()?.fileName
+
+/**
+ * The downloadable file of a message plus its previews. Another device (or an older upload
+ * with content detection on) may have stored the file as a video, photo, animation or audio
+ * message rather than a plain document; all of them are the same file for TeleDrive.
+ */
+internal class MessageMedia(
+    val file: TdApi.File,
+    val thumbnail: TdApi.File?,
+    val minithumbnail: ByteArray?,
+    val fileName: String?,
+)
+
+internal fun TdApi.Message.media(): MessageMedia? = when (val c = content) {
+    is TdApi.MessageDocument -> c.document?.let {
+        MessageMedia(it.document, it.thumbnail?.file, it.minithumbnail?.data, it.fileName)
+    }
+    is TdApi.MessageVideo -> c.video?.let {
+        MessageMedia(it.video, it.thumbnail?.file, it.minithumbnail?.data, it.fileName)
+    }
+    is TdApi.MessageAnimation -> c.animation?.let {
+        MessageMedia(it.animation, it.thumbnail?.file, it.minithumbnail?.data, it.fileName)
+    }
+    is TdApi.MessageAudio -> c.audio?.let {
+        MessageMedia(it.audio, it.albumCoverThumbnail?.file, it.albumCoverMinithumbnail?.data, it.fileName)
+    }
+    is TdApi.MessagePhoto -> c.photo?.let { photo ->
+        val sizes = photo.sizes.sortedBy { it.width.toLong() * it.height }
+        val biggest = sizes.lastOrNull()
+        biggest?.let {
+            MessageMedia(it.photo, sizes.firstOrNull()?.photo?.takeIf { s -> s.id != it.photo.id }, photo.minithumbnail?.data, null)
+        }
+    }
+    else -> null
+}

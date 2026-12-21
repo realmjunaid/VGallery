@@ -781,6 +781,11 @@ fun BrowserScreen(
                             popupForSite = viewModel.currentHostUsesPopup(),
                             readerMode = uiState.readerMode,
                             muted = viewModel.isActiveTabMuted(),
+                            searchEngineLabel = uiState.searchEngine.label,
+                            onSearchEngine = {
+                                menuExpanded = false
+                                viewModel.setShowSearchEnginePicker(true)
+                            },
                             onBack = {
                                 menuExpanded = false
                                 viewModel.exitReaderMode()
@@ -1316,6 +1321,37 @@ fun BrowserScreen(
                         },
                     )
                     if (cache) webView?.reload()
+                },
+            )
+        }
+
+        if (uiState.showSearchEnginePicker) {
+            AlertDialog(
+                onDismissRequest = { viewModel.setShowSearchEnginePicker(false) },
+                title = { Text("Search engine") },
+                text = {
+                    androidx.compose.foundation.layout.Column {
+                        SearchEngine.entries.forEach { engine ->
+                            androidx.compose.foundation.layout.Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { viewModel.setSearchEngine(engine) }
+                                    .padding(vertical = 4.dp),
+                            ) {
+                                androidx.compose.material3.RadioButton(
+                                    selected = engine == uiState.searchEngine,
+                                    onClick = { viewModel.setSearchEngine(engine) },
+                                )
+                                Text(engine.label)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { viewModel.setShowSearchEnginePicker(false) },
+                    ) { Text("Close") }
                 },
             )
         }
@@ -2838,6 +2874,8 @@ private fun ChromeOverflowMenu(
     popupForSite: Boolean,
     readerMode: Boolean,
     muted: Boolean,
+    searchEngineLabel: String,
+    onSearchEngine: () -> Unit,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onBookmark: () -> Unit,
@@ -2974,6 +3012,11 @@ private fun ChromeOverflowMenu(
         DropdownMenuItem(
             text = { Text(if (readerMode) "Reader mode ✓" else "Reader mode", color = TextPrimary) },
             onClick = onReader,
+        )
+        DropdownMenuItem(
+            text = { Text("Search engine: $searchEngineLabel", color = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.Search, null, tint = TextPrimary) },
+            onClick = onSearchEngine,
         )
         DropdownMenuItem(
             text = { Text(if (muted) "Unmute tab" else "Mute tab", color = TextPrimary) },

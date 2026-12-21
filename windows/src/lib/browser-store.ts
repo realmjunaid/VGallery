@@ -118,15 +118,145 @@ export function isNtp(url: string): boolean {
   );
 }
 
+// --- search engines --------------------------------------------------------
+
+export interface SearchEngine {
+  id: string;
+  name: string;
+  /** `%s` is replaced by the encoded query. */
+  url: string;
+}
+
+export const SEARCH_ENGINES: SearchEngine[] = [
+  { id: "google", name: "Google", url: "https://www.google.com/search?q=%s" },
+  { id: "duckduckgo", name: "DuckDuckGo", url: "https://duckduckgo.com/?q=%s" },
+  { id: "bing", name: "Bing", url: "https://www.bing.com/search?q=%s" },
+  { id: "brave", name: "Brave", url: "https://search.brave.com/search?q=%s" },
+  { id: "startpage", name: "Startpage", url: "https://www.startpage.com/do/search?q=%s" },
+];
+
+const ENGINE_KEY = "vgallery.browser.engine.v1";
+
+export function currentEngine(): SearchEngine {
+  const id = localStorage.getItem(ENGINE_KEY);
+  return SEARCH_ENGINES.find((engine) => engine.id === id) ?? SEARCH_ENGINES[0];
+}
+
+export function setEngine(id: string): SearchEngine {
+  const engine = SEARCH_ENGINES.find((entry) => entry.id === id) ?? SEARCH_ENGINES[0];
+  localStorage.setItem(ENGINE_KEY, engine.id);
+  return engine;
+}
+
+export function searchUrl(query: string): string {
+  return currentEngine().url.replace("%s", encodeURIComponent(query));
+}
+
 export function resolveOmnibox(input: string): string {
   const raw = input.trim();
   if (!raw) return "about:blank";
   if (isNtp(raw)) return "about:blank";
   if (/^https?:\/\//i.test(raw)) return raw;
-  if (/\s/.test(raw) || !raw.includes(".")) {
-    return `https://www.google.com/search?q=${encodeURIComponent(raw)}`;
-  }
+  if (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(raw)) return `http://${raw}`;
+  if (/\s/.test(raw) || !raw.includes(".")) return searchUrl(raw);
   return `https://${raw}`;
+}
+
+// --- omnibox suggestions ---------------------------------------------------
+
+export interface Suggestion {
+  title: string;
+  url: string;
+  source: "bookmark" | "history";
+}
+
+/** Bookmarks first, then history, matched on title or address. */
+export function suggest(query: string, limit = 6): Suggestion[] {
+  const q = query.trim().toLowerCase();
+  if (q.length < 1) return [];
+  const seen = new Set<string>();
+  const out: Suggestion[] = [];
+  const take = (list: BrowserLink[], source: Suggestion["source"]) => {
+    for (const entry of list) {
+      if (out.length >= limit) return;
+      if (seen.has(entry.url)) continue;
+      if (!entry.url.toLowerCase().includes(q) && !entry.title.toLowerCase().includes(q)) continue;
+      seen.add(entry.url);
+      out.push({ title: entry.title || hostOf(entry.url), url: entry.url, source });
+    }
+  };
+  take(loadBookmarks(), "bookmark");
+  take(loadHistory(), "history");
+  return out;
+}
+
+export function searchLinks(list: BrowserLink[], query: string): BrowserLink[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return list;
+  return list.filter((entry) => entry.title.toLowerCase().includes(q) || entry.url.toLowerCase().includes(q));
+}
+
+// --- session restore and per-site zoom -------------------------------------
+
+export interface SavedTab {
+  id: string;
+  url: string;
+  title: string;
+  mobile?: boolean;
+}
+
+const SESSION_KEY = "vgallery.browser.session.v1";
+const ZOOM_KEY = "vgallery.browser.zoom.v1";
+
+export function saveSession(tabs: SavedTab[], activeId: string | null): void {
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ tabs: tabs.slice(0, 40), activeId }));
+  } catch {
+    // Storage full or unavailable: restoring is a convenience, never a requirement.
+  }
+}
+
+export function loadSession(): { tabs: SavedTab[]; activeId: string | null } | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { tabs?: SavedTab[]; activeId?: string | null };
+    const tabs = Array.isArray(parsed.tabs)
+      ? parsed.tabs.filter((tab) => tab && typeof tab.id === "string" && typeof tab.url === "string")
+      : [];
+    return tabs.length ? { tabs, activeId: parsed.activeId ?? null } : null;
+  } catch {
+    return null;
+  }
+}
+
+function readZoom(): Record<string, number> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ZOOM_KEY) || "{}") as Record<string, number>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+
+export function zoomFor(url: string): number {
+  return readZoom()[hostOf(url)] ?? 1;
+}
+
+export function setZoomFor(url: string, factor: number): void {
+  const map = readZoom();
+  if (Math.abs(factor - 1) < 0.001) delete map[hostOf(url)];
+  else map[hostOf(url)] = factor;
+  localStorage.setItem(ZOOM_KEY, JSON.stringify(map));
+}
+
+export function stepZoom(current: number, direction: 1 | -1): number {
+  const index = ZOOM_STEPS.findIndex((step) => step >= current - 0.001);
+  const base = index === -1 ? ZOOM_STEPS.length - 1 : index;
+  const next = Math.min(ZOOM_STEPS.length - 1, Math.max(0, base + direction));
+  return ZOOM_STEPS[next];
 }
 
 export function hostOf(url: string): string {

@@ -370,6 +370,81 @@ fn png_data(json: &str) -> Result<String, String> {
     Ok(rest[..end].to_string())
 }
 
+/// Runs one DevTools-protocol method on a tab and returns its result JSON.
+///
+/// This is the single door the front end uses for page scripting (find in page,
+/// reader mode, media scan, user-agent override): `Runtime.evaluate` with
+/// `returnByValue` gives results back, which `WebView::eval` cannot.
+fn cdp_call(webview: &tauri::Webview, method: String, params: String) -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    webview
+        .with_webview(move |platform| {
+            use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+
+            let start = (|| -> Result<(), String> {
+                let core = unsafe { platform.controller().CoreWebView2() }.map_err(|e| e.to_string())?;
+                let done = tx.clone();
+                let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |status, json| {
+                        let _ = done.send(match status {
+                            Ok(()) => Ok(json),
+                            Err(error) => Err(error.message()),
+                        });
+                        Ok(())
+                    },
+                ));
+                unsafe {
+                    core.CallDevToolsProtocolMethod(
+                        &HSTRING::from(method.as_str()),
+                        &HSTRING::from(params.as_str()),
+                        &handler,
+                    )
+                }
+                .map_err(|e| e.to_string())
+            })();
+            if let Err(error) = start {
+                let _ = tx.send(Err(error));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(15))
+        .map_err(|e| e.to_string())?
+}
+
+/// Calls a DevTools method (e.g. `Runtime.evaluate`) on a tab; returns the raw result JSON.
+#[tauri::command]
+pub async fn browser_cdp(
+    app: AppHandle,
+    label: String,
+    method: String,
+    params: String,
+) -> Result<String, String> {
+    // Only the methods the browser UI needs; this is not a general debugging door.
+    const ALLOWED: [&str; 4] = [
+        "Runtime.evaluate",
+        "Emulation.setUserAgentOverride",
+        "Emulation.setEmulatedMedia",
+        "Page.reload",
+    ];
+    if !ALLOWED.contains(&method.as_str()) {
+        return Err(format!("{method} is not available."));
+    }
+    let webview = webview(&app, &label)?;
+    cdp_call(&webview, method, params)
+}
+
+/// Page zoom for one tab (1.0 = 100%), kept by WebView2 across navigations.
+#[tauri::command]
+pub async fn browser_set_zoom(app: AppHandle, label: String, factor: f64) -> Result<(), String> {
+    let webview = webview(&app, &label)?;
+    let factor = factor.clamp(0.25, 5.0);
+    webview
+        .with_webview(move |platform| unsafe {
+            let _ = platform.controller().SetZoomFactor(factor);
+        })
+        .map_err(|e| e.to_string())
+}
+
 /// Clears the shared WebView2 cache and cookies for the browser.
 #[tauri::command]
 pub async fn browser_clear_data(app: AppHandle, label: String) -> Result<(), String> {

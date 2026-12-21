@@ -296,6 +296,28 @@ export const browserCapture = (label: string): Promise<string> =>
 export const browserClearData = (label: string): Promise<void> =>
   invoke<void>("browser_clear_data", { label });
 
+/** Runs a DevTools method on a tab; resolves with the raw result JSON. */
+export const browserCdp = (label: string, method: string, params: unknown): Promise<string> =>
+  invoke<string>("browser_cdp", { label, method, params: JSON.stringify(params) });
+/**
+ * Evaluates JavaScript in a tab's page and returns its (JSON-able) value.
+ * Wrap multi-statement scripts in an IIFE that returns the value.
+ */
+export async function browserEval<T = unknown>(label: string, expression: string): Promise<T | undefined> {
+  const raw = await browserCdp(label, "Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+    userGesture: true,
+  });
+  const parsed = JSON.parse(raw) as { result?: { value?: T }; exceptionDetails?: { text?: string } };
+  if (parsed.exceptionDetails) throw new Error(parsed.exceptionDetails.text || "The page script failed.");
+  return parsed.result?.value;
+}
+/** Page zoom of one tab (1 = 100%). */
+export const browserSetZoom = (label: string, factor: number): Promise<void> =>
+  invoke<void>("browser_set_zoom", { label, factor });
+
 // ---------------------------------------------------------------------------
 // Browser extensions (unpacked Chrome extensions in the shared WebView2 profile)
 // ---------------------------------------------------------------------------

@@ -59,6 +59,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.CheckBox
@@ -383,16 +384,34 @@ fun DownloadsScreen(
                     animationSpec = motionSpec(Motion.Standard),
                     label = "downloadsEmpty",
                 ) { currentTab ->
-                    Text(
-                        text = when (currentTab) {
-                            DownloadsTab.ALL -> "No downloads yet"
-                            DownloadsTab.DOWNLOADING -> "Nothing downloading"
-                            DownloadsTab.FINISHED -> "No finished downloads"
-                            DownloadsTab.ERROR -> "No errors"
-                        },
-                        color = DmMuted,
-                        fontSize = 14.sp,
-                    )
+                    androidx.compose.foundation.layout.Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                    ) {
+                        androidx.compose.material3.Icon(
+                            imageVector = androidx.compose.material.icons.Icons.Outlined.Download,
+                            contentDescription = null,
+                            tint = DmMuted.copy(alpha = 0.6f),
+                            modifier = Modifier.size(40.dp),
+                        )
+                        Text(
+                            text = when (currentTab) {
+                                DownloadsTab.ALL -> "No downloads yet"
+                                DownloadsTab.DOWNLOADING -> "Nothing downloading"
+                                DownloadsTab.FINISHED -> "No finished downloads"
+                                DownloadsTab.ERROR -> "No errors"
+                            },
+                            color = DmMuted,
+                            fontSize = 14.sp,
+                        )
+                        if (currentTab == DownloadsTab.ALL) {
+                            Text(
+                                text = "Tap + to add a link, or save media from the browser",
+                                color = DmMuted.copy(alpha = 0.7f),
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
                 }
             }
         } else {

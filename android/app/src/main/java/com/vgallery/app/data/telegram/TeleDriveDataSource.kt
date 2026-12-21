@@ -31,6 +31,13 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
     /** What is left of the requested window, or null when the player asked for everything. */
     private var bytesRemaining: Long? = null
 
+    /** The whole file's size: reads stop here whatever the player asks for. */
+    private var totalSize = 0L
+
+    /** Read-ahead: the player reads in small pieces, Telegram answers best in big ranges. */
+    private var chunk = ByteArray(0)
+    private var chunkStart = 0L
+
     private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
@@ -42,12 +49,23 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
                     "Not a TeleDrive URI: ${dataSpec.uri}", PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
                 )
             }
+            val size = runBlocking { repository.entrySize(id) }
+            if (dataSpec.position > size) {
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
             entryId = id
             uri = dataSpec.uri
             position = dataSpec.position
+            totalSize = size
+            chunk = ByteArray(0)
+            chunkStart = 0L
+            // The contract: the bytes available FROM the position. Returning the whole file's
+            // size for a ranged open inflated the length the player computed (position +
+            // length) and broke seeks and MP4s whose index sits at the end of the file.
+            val available = (size - dataSpec.position).coerceAtLeast(0L)
             val window = dataSpec.length.takeIf { it != C.LENGTH_UNSET.toLong() }
-            bytesRemaining = window
-            val length = window ?: runBlocking { repository.entrySize(id) }
+            val length = if (window != null) minOf(window, available) else available
+            bytesRemaining = length
             opened = true
             transferStarted(dataSpec)
             length
@@ -58,20 +76,27 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        val remaining = bytesRemaining
-        if (remaining != null && remaining <= 0) return C.RESULT_END_OF_INPUT
-        val want = minOf(remaining ?: Long.MAX_VALUE, length.toLong())
+        val remaining = bytesRemaining ?: return C.RESULT_END_OF_INPUT
+        if (remaining <= 0 || position >= totalSize) return C.RESULT_END_OF_INPUT
         val id = entryId ?: return C.RESULT_END_OF_INPUT
-        val bytes = try {
-            runBlocking { repository.readRange(id, position, want) }
-        } catch (e: Exception) {
-            throw asDataSourceException(e)
+        val buffered = position >= chunkStart && position < chunkStart + chunk.size
+        if (!buffered) {
+            val want = maxOf(length.toLong(), FETCH_SIZE)
+                .coerceAtMost(totalSize - position)
+                .coerceAtMost(maxOf(remaining, length.toLong()))
+            chunk = try {
+                runBlocking { repository.readRange(id, position, want) }
+            } catch (e: Exception) {
+                throw asDataSourceException(e)
+            }
+            chunkStart = position
+            if (chunk.isEmpty()) return C.RESULT_END_OF_INPUT
         }
-        if (bytes.isEmpty()) return C.RESULT_END_OF_INPUT
-        val take = minOf(bytes.size, length)
-        System.arraycopy(bytes, 0, buffer, offset, take)
+        val inChunk = (position - chunkStart).toInt()
+        val take = minOf(chunk.size - inChunk, length, remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        System.arraycopy(chunk, inChunk, buffer, offset, take)
         position += take
-        if (remaining != null) bytesRemaining = remaining - take
+        bytesRemaining = remaining - take
         bytesTransferred(take)
         return take
     }
@@ -87,6 +112,9 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
         entryId = null
         position = 0
         bytesRemaining = null
+        chunk = ByteArray(0)
+        chunkStart = 0L
+        totalSize = 0L
     }
 
     /** Every TeleDrive failure is an I/O error to the player, never an uncaught exception. */
@@ -108,6 +136,9 @@ class TeleDriveDataSource(private val repository: TeleDriveRepository) : BaseDat
 
     companion object {
         const val SCHEME = "teldrive"
+
+        /** How much one Telegram range request fetches ahead of what the player asked for. */
+        const val FETCH_SIZE = 1L shl 20
 
         /** The streaming URI of an entry: `teldrive://<entryId>`. */
         fun uri(entryId: String): Uri = Uri.Builder().scheme(SCHEME).authority(entryId).build()

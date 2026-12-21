@@ -172,7 +172,7 @@ class SettingsAboutTest {
 
         compose.onNodeWithText("About VGallery").performScrollTo().performClick()
 
-        compose.onNodeWithText("Version ${BuildConfig.VERSION_NAME}").assertExists()
+        compose.onNodeWithText("Version ${BuildConfig.VERSION_NAME} · ", substring = true).assertExists()
         compose.onNodeWithText("Folder-wise gallery").assertExists()
         compose.onNodeWithText("Online for updates only").assertExists()
         compose.onNodeWithText("Your photos stay yours").assertExists()

@@ -1606,7 +1606,34 @@ export async function renderTeleDrive(
         if (seq === pollSeq) pollInFlight = false;
       });
   }
-  pollTimer = window.setInterval(() => pollIndex(), 6000);
+  // Backend probes the channel with two tiny requests when nothing changed, so
+  // a 3 s poll is cheap; Telegram's own push (below) makes it near-instant.
+  pollTimer = window.setInterval(() => pollIndex(), 3000);
+  let pushTimer = 0;
+  track(
+    listen("vgallery:tg-changed", () => {
+      // A burst of pushes (a whole folder uploading) syncs once.
+      window.clearTimeout(pushTimer);
+      pushTimer = window.setTimeout(() => pollIndex(true), 700);
+    }),
+  );
+  track(
+    listen<string>("vgallery:tg-channel-changed", (event) => {
+      toast(`TeleDrive now syncs with "${event.payload}"`, "info");
+      cachedIndex = null;
+      pollIndex(true);
+    }),
+  );
+  // A library that cannot be read used to look exactly like "the other
+  // device's files never arrive": say it, once per distinct problem.
+  let lastSyncError = "";
+  track(
+    listen<string>("vgallery:tg-sync-error", (event) => {
+      const message = event.payload ?? "";
+      if (message && message !== lastSyncError) toast(message, "error");
+      lastSyncError = message;
+    }),
+  );
   // Coming back to the window is the moment the user expects fresh data.
   const refreshWhenVisible = () => {
     if (document.visibilityState === "visible") pollIndex(true);
@@ -1620,6 +1647,7 @@ export async function renderTeleDrive(
     disposed = true;
     bootSeq += 1;
     window.clearInterval(pollTimer);
+    window.clearTimeout(pushTimer);
     document.removeEventListener("visibilitychange", refreshWhenVisible);
     window.removeEventListener("focus", refreshWhenVisible);
     stopQr();

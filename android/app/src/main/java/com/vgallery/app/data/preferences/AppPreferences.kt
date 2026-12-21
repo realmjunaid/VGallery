@@ -87,6 +87,8 @@ class AppPreferences @Inject constructor(
         val ADBLOCK_EXCEPTIONS = stringSetPreferencesKey("adblock_exceptions")
         val DESKTOP_SITE_HOSTS = stringSetPreferencesKey("desktop_site_hosts")
         val POPUP_SITE_HOSTS = stringSetPreferencesKey("popup_site_hosts")
+        val BROWSER_SEARCH_ENGINE = stringPreferencesKey("browser_search_engine")
+        val BROWSER_SESSION = stringPreferencesKey("browser_session_json")
         val TAG_FOLDERS_JSON = stringPreferencesKey("tag_folders_json")
         val BROWSER_SAVED_PAGES = stringPreferencesKey("browser_saved_pages_json")
         // Telegram / TeleDrive. api_hash and the TDLib database key are stored encrypted
@@ -272,6 +274,22 @@ class AppPreferences @Inject constructor(
 
     suspend fun setDesktopSiteHosts(hosts: Set<String>): Boolean =
         safeEdit { it[Keys.DESKTOP_SITE_HOSTS] = hosts }
+
+    /** Id of the search engine the omnibox uses for plain-text queries (see SearchEngine). */
+    val browserSearchEngine: Flow<String> = data.map { prefs ->
+        prefs[Keys.BROWSER_SEARCH_ENGINE] ?: ""
+    }
+
+    suspend fun setBrowserSearchEngine(id: String): Boolean =
+        safeEdit { it[Keys.BROWSER_SEARCH_ENGINE] = id }
+
+    /** The open browser tabs as JSON, so they come back after the app restarts. */
+    val browserSessionJson: Flow<String> = data.map { prefs ->
+        prefs[Keys.BROWSER_SESSION] ?: ""
+    }
+
+    suspend fun setBrowserSessionJson(json: String): Boolean =
+        safeEdit { it[Keys.BROWSER_SESSION] = json }
 
     /** Hostnames that open target=_blank in an in-app borderless popup instead of a new tab. */
     val popupSiteHosts: Flow<Set<String>> = data.map { prefs ->

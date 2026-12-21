@@ -1411,7 +1411,7 @@ private fun AlbumGroupHeading(family: AlbumGroup) {
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
-            text = "${family.albums.size} folders",
+            text = if (family.albums.size == 1) "1 folder" else "${family.albums.size} folders",
             color = TextMuted,
             fontSize = 12.sp,
             maxLines = 1
@@ -1432,12 +1432,12 @@ private fun AlbumCard(
     val interactionSource = remember { MutableInteractionSource() }
     // Selection is a state change, so the ring eases in instead of snapping.
     val borderWidth by animateDpAsState(
-        targetValue = if (isSelected) 2.dp else 1.dp,
+        targetValue = if (isSelected) 2.dp else 0.dp,
         animationSpec = motionSpec(Motion.Standard),
         label = "albumBorderWidth",
     )
     val borderColor by animateColorAsState(
-        targetValue = if (isSelected) Violet500 else TextPrimary.copy(alpha = 0.08f),
+        targetValue = if (isSelected) Violet500 else Color.Transparent,
         animationSpec = motionSpec(Motion.Standard),
         label = "albumBorderColor",
     )
@@ -1456,7 +1456,7 @@ private fun AlbumCard(
                 onClick = { onAlbumClick(album) },
                 onLongClick = { onAlbumLongClick(album) }
             )
-            .padding(4.dp)
+            .padding(2.dp)
     ) {
         Box {
             StaticGalleryImage(
@@ -1482,8 +1482,11 @@ private fun AlbumCard(
                 )
             }
         }
-        Spacer(modifier = Modifier.height(5.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Spacer(modifier = Modifier.height(7.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 2.dp),
+        ) {
             Icon(
                 imageVector = Icons.Outlined.Folder,
                 contentDescription = null,
@@ -1501,8 +1504,15 @@ private fun AlbumCard(
                 modifier = Modifier.weight(1f)
             )
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(text = "${album.count} items", color = TextMuted, fontSize = 10.sp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 21.dp, end = 2.dp, bottom = 2.dp),
+        ) {
+            Text(
+                text = if (album.count == 1) "1 item" else "${album.count} items",
+                color = TextMuted,
+                fontSize = 10.sp,
+            )
             if (album.sizeBytes > 0L) {
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(

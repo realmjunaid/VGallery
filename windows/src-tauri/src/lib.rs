@@ -1444,6 +1444,8 @@ pub fn run() {
             browser::browser_close,
             browser::browser_capture,
             browser::browser_clear_data,
+            browser::browser_cdp,
+            browser::browser_set_zoom,
             browser::browser_extensions_list,
             browser::browser_extensions_add,
             browser::browser_extensions_set_enabled,

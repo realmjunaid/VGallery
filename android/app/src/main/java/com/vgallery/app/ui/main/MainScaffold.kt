@@ -21,6 +21,12 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,11 +40,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
@@ -95,7 +101,7 @@ private data class DestSpec(
 
 private val Destinations = listOf(
     DestSpec(MainDestination.LOCAL, Icons.Outlined.Image, Icons.Filled.Image, "Local"),
-    DestSpec(MainDestination.TELEDRIVE, Icons.Outlined.Send, Icons.Filled.Send, "TeleDrive"),
+    DestSpec(MainDestination.TELEDRIVE, Icons.Outlined.Cloud, Icons.Filled.Cloud, "TeleDrive"),
     DestSpec(MainDestination.BROWSER, Icons.Outlined.Language, Icons.Filled.Language, "Browser"),
     DestSpec(MainDestination.DOWNLOADS, Icons.Outlined.Download, Icons.Filled.Download, "Downloads"),
 )
@@ -288,38 +294,37 @@ internal fun VGalleryBottomBar(
             .fillMaxWidth()
             .glassDock()
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 4.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+                .height(52.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Destinations.forEach { spec ->
                 val isSelected = selected == spec.dest
                 val interactionSource = remember { MutableInteractionSource() }
-                val itemBackground by animateColorAsState(
-                    targetValue = if (isSelected) Violet500.copy(alpha = 0.08f) else Color.Transparent,
-                    animationSpec = motionSpec(Motion.Standard),
-                    label = "dockBackground",
-                )
                 val tint by animateColorAsState(
                     targetValue = if (isSelected) Violet500 else TextMuted,
                     animationSpec = motionSpec(Motion.Standard),
                     label = "dockTint",
                 )
+                val indicatorAlpha by animateFloatAsState(
+                    targetValue = if (isSelected) 1f else 0f,
+                    animationSpec = motionSpec(Motion.Standard),
+                    label = "dockIndicator",
+                )
                 val iconScale by animateFloatAsState(
-                    targetValue = if (isSelected) 1.08f else 1f,
+                    targetValue = if (isSelected) 1.06f else 1f,
                     animationSpec = motionSpec(Motion.Standard),
                     label = "dockIconScale",
                 )
                 Box(
                     modifier = Modifier
-                        .size(width = 48.dp, height = 32.dp)
-                        .pressScale(interactionSource, pressedScale = 0.92f)
-                        .background(itemBackground)
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .pressScale(interactionSource, pressedScale = 0.94f)
                         .selectable(
                             selected = isSelected,
                             role = Role.Tab,
@@ -328,22 +333,43 @@ internal fun VGalleryBottomBar(
                         ) { onSelect(spec.dest) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    // The outlined icon becomes the filled one through a crossfade, and
-                    // the selected icon rests a touch larger: alive, not jumpy.
-                    Crossfade(
-                        targetState = isSelected,
-                        animationSpec = motionSpec(Motion.Fast),
-                        modifier = Modifier.graphicsLayer {
-                            scaleX = iconScale
-                            scaleY = iconScale
-                        },
-                        label = "dockIcon",
-                    ) { active ->
-                        Icon(
-                            imageVector = if (active) spec.filled else spec.outlined,
-                            contentDescription = spec.label,
-                            tint = tint,
-                            modifier = Modifier.size(19.dp),
+                    // A thin line on the top edge marks the current place: square, flat and
+                    // legible in every theme, with no filled block behind the icon.
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .width(28.dp)
+                            .height(2.dp)
+                            .graphicsLayer { alpha = indicatorAlpha }
+                            .background(Violet500),
+                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        // The outlined icon becomes the filled one through a crossfade.
+                        Crossfade(
+                            targetState = isSelected,
+                            animationSpec = motionSpec(Motion.Fast),
+                            modifier = Modifier.graphicsLayer {
+                                scaleX = iconScale
+                                scaleY = iconScale
+                            },
+                            label = "dockIcon",
+                        ) { active ->
+                            Icon(
+                                imageVector = if (active) spec.filled else spec.outlined,
+                                contentDescription = null,
+                                tint = tint,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Text(
+                            text = spec.label,
+                            color = tint,
+                            fontSize = 10.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
                         )
                     }
                 }

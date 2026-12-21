@@ -24,7 +24,7 @@ internal fun formatResolution(width: Int, height: Int): String =
  * out rather than shown as a dash when the device reports none.
  */
 internal fun homeSummary(items: Int, folders: Int, totalBytes: Long): String {
-    val base = "$items items • $folders folders"
+    val base = "$items ${if (items == 1) "item" else "items"} • $folders ${if (folders == 1) "folder" else "folders"}"
     return if (totalBytes > 0L) "$base • ${formatBytes(totalBytes)}" else base
 }
 

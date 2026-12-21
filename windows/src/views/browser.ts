@@ -5,6 +5,9 @@ import {
   browserCapture,
   browserClearData,
   browserClose,
+  browserEval,
+  browserCdp,
+  browserSetZoom,
   browserForward,
   browserNavigate,
   browserOpen,
@@ -28,19 +31,39 @@ import {
 import {
   addBookmark,
   addShortcut,
+  SEARCH_ENGINES,
   clearHistory,
+  currentEngine,
   faviconUrl,
   hostOf,
   isNtp,
   loadBookmarks,
   loadHistory,
+  loadSession,
   loadShortcuts,
   pushHistory,
   removeBookmark,
   removeShortcut,
   resolveOmnibox,
+  saveSession,
+  searchLinks,
+  setEngine,
+  setZoomFor,
+  stepZoom,
+  suggest,
+  zoomFor,
   type BrowserLink,
+  type Suggestion,
 } from "../lib/browser-store";
+import {
+  MOBILE_UA,
+  clearFindScript,
+  findScript,
+  mediaScanScript,
+  readerScript,
+  type FindResult,
+  type PageMedia,
+} from "../lib/browser-scripts";
 import {
   findPopupRule,
   loadPopupSites,
@@ -59,6 +82,8 @@ export interface BrowserTab {
   id: string;
   url: string;
   title: string;
+  /** Asks sites for their phone layout (mobile user agent). */
+  mobile?: boolean;
 }
 
 export interface BrowserContext {
@@ -76,6 +101,16 @@ let extensionItems: BrowserExtensionInfo[] = [];
 /** Extension id whose Chrome-style menu is open, if any. */
 let extensionMenuId: string | null = null;
 let paintHook: (() => void) | null = null;
+/** Recently closed tabs, newest last, for Ctrl+Shift+T. */
+const closedTabs: BrowserTab[] = [];
+let sessionRestored = false;
+
+function persistSession(): void {
+  saveSession(
+    [...tabs.values()].map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, mobile: tab.mobile })),
+    activeId,
+  );
+}
 
 // Embedded webview state: one native WebView2 per tab, so switching tabs
 // keeps every page alive. Only the active tab's webview is visible.
@@ -111,6 +146,17 @@ function uid(): string {
 }
 
 function ensureSeedTab(): BrowserTab {
+  if (tabs.size === 0 && !sessionRestored) {
+    // First time the browser opens in this run: bring back last session's tabs.
+    sessionRestored = true;
+    const saved = loadSession();
+    if (saved) {
+      for (const entry of saved.tabs) {
+        tabs.set(entry.id, { id: entry.id, url: entry.url, title: entry.title, mobile: entry.mobile });
+      }
+      activeId = saved.activeId && tabs.has(saved.activeId) ? saved.activeId : saved.tabs[0].id;
+    }
+  }
   if (tabs.size === 0) {
     const id = uid();
     tabs.set(id, { id, url: "about:blank", title: "New tab" });
@@ -133,6 +179,13 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   /** Last frame of the page, shown while an HTML overlay covers the webview. */
   let freezeFrame: string | null = null;
   let capturing = false;
+  /** Find-in-page bar state; lives for as long as this browser view is mounted. */
+  let findOpen = false;
+  let findQuery = "";
+  let findStatus = "";
+  let findInput: HTMLInputElement | null = null;
+  /** True while the omnibox suggestion list is showing (the native page is hidden). */
+  let suggestOpen = false;
 
   // --- embedded page synchronization -------------------------------------
 
@@ -182,7 +235,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     if (!inTauri()) return;
     if (owner !== embedOwner || !shell.isConnected) return;
     const tab = ensureSeedTab();
-    const shouldShow = !showSwitcher && !menuOpen && !hasOverlay() && !isNtp(tab.url);
+    const shouldShow = !showSwitcher && !menuOpen && !suggestOpen && !hasOverlay() && !isNtp(tab.url);
     if (!shouldShow) {
       await hideVisibleTab();
       return;
@@ -211,6 +264,8 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
         liveTabs.add(tab.id);
         tabBounds.set(tab.id, key);
         await browserOpen(label, tab.url, bounds);
+        void applyZoom(tab);
+        if (tab.mobile) void applyUserAgent(tab, false);
       } else if (tabBounds.get(tab.id) !== key) {
         tabBounds.set(tab.id, key);
         await browserSetBounds(label, bounds);
@@ -275,10 +330,14 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       if (!id || !url) return;
       const tab = tabs.get(id);
       if (!tab) return;
+      const hostChanged = hostOf(tab.url) !== hostOf(url);
       tab.url = url;
       if (!tab.title || tab.title === "New tab") tab.title = hostOf(url);
       updateChipTitle(tab);
       syncPopup(tab);
+      if (hostChanged) void applyZoom(tab);
+      persistSession();
+      if (id === visibleTabId) updateSecurityChip(tab);
       if (id === visibleTabId && omniboxLive && document.activeElement !== omniboxLive) {
         omniboxLive.value = url;
       }
@@ -293,6 +352,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       if (!tab) return;
       tab.title = title;
       updateChipTitle(tab);
+      persistSession();
     }),
   );
   track(
@@ -343,11 +403,60 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   document.addEventListener("pointerdown", onDocPointer);
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || (!menuOpen && !extensionMenuId)) return;
-    event.preventDefault();
-    menuOpen = false;
-    extensionMenuId = null;
-    paint();
+    if (!shell.isConnected || owner !== embedOwner || hasOverlay()) return;
+    if (event.key === "Escape" && (menuOpen || extensionMenuId)) {
+      event.preventDefault();
+      menuOpen = false;
+      extensionMenuId = null;
+      paint();
+      return;
+    }
+    const mod = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    const typing = (event.target as HTMLElement | null)?.closest("input, textarea");
+    if (event.altKey && !mod && (key === "arrowleft" || key === "arrowright") && !typing) {
+      event.preventDefault();
+      void (key === "arrowleft" ? goBack() : goForward());
+      return;
+    }
+    if (key === "f5" || (mod && key === "r" && !event.shiftKey)) {
+      event.preventDefault();
+      void reload();
+      return;
+    }
+    if (!mod) return;
+    const run = (action: () => void) => {
+      event.preventDefault();
+      action();
+    };
+    if (key === "l") run(() => { omniboxLive?.focus(); omniboxLive?.select(); });
+    else if (key === "t" && event.shiftKey) run(reopenClosed);
+    else if (key === "t") run(newTab);
+    else if (key === "w") run(() => void closeTab(ensureSeedTab().id));
+    else if (key === "f") run(openFind);
+    else if (key === "d") run(() => {
+      const tab = ensureSeedTab();
+      if (isNtp(tab.url)) return;
+      const existing = loadBookmarks().find((entry) => entry.url === tab.url);
+      if (existing) removeBookmark(existing.id);
+      else addBookmark(tab.title || hostOf(tab.url), tab.url);
+      toast(existing ? "Bookmark removed" : "Bookmarked");
+      paint();
+    });
+    else if (key === "=" || key === "+") run(() => changeZoom(1));
+    else if (key === "-") run(() => changeZoom(-1));
+    else if (key === "0") run(() => changeZoom(0));
+    else if (key === "tab" || key === "pageup" || key === "pagedown") {
+      const ids = [...tabs.keys()];
+      if (ids.length < 2) return;
+      const forward = key === "pagedown" || (key === "tab" && !event.shiftKey);
+      const at = ids.indexOf(activeId ?? "");
+      run(() => {
+        activeId = ids[(at + (forward ? 1 : -1) + ids.length) % ids.length];
+        showSwitcher = false;
+        paint();
+      });
+    }
   };
   document.addEventListener("keydown", onKeyDown);
 
@@ -358,6 +467,277 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     paint();
   };
   window.addEventListener("blur", onWindowBlur);
+
+  // --- find in page, zoom, reader, media, user agent ------------------------
+
+  /** Label of the visible tab's webview, when there is a real page to script. */
+  function pageLabel(): string | null {
+    const tab = ensureSeedTab();
+    return inTauri() && liveTabs.has(tab.id) && !isNtp(tab.url) ? webviewLabel(tab.id) : null;
+  }
+
+  function updateFindStatus(): void {
+    const el = shell.querySelector(".find-status");
+    if (!el) return;
+    el.textContent = findStatus;
+    el.classList.toggle("none", findStatus === "No matches");
+  }
+
+  async function runFind(backwards: boolean, fresh = false): Promise<void> {
+    const label = pageLabel();
+    if (!label) return;
+    try {
+      if (!findQuery) {
+        findStatus = "";
+        updateFindStatus();
+        await browserEval(label, clearFindScript);
+        return;
+      }
+      // A changed query starts again from the top instead of from the old match.
+      if (fresh) await browserEval(label, clearFindScript);
+      const result = await browserEval<FindResult>(label, findScript(findQuery, backwards, true));
+      findStatus = !result || !result.found ? "No matches" : `${result.index} of ${result.total}`;
+    } catch {
+      findStatus = "Can\u2019t search this page";
+    }
+    updateFindStatus();
+  }
+
+  function openFind(): void {
+    if (showSwitcher || isNtp(ensureSeedTab().url)) return;
+    menuOpen = false;
+    findOpen = true;
+    paint();
+    window.requestAnimationFrame(() => {
+      findInput?.focus();
+      findInput?.select();
+    });
+  }
+
+  function closeFind(): void {
+    if (!findOpen) return;
+    findOpen = false;
+    findStatus = "";
+    const label = pageLabel();
+    if (label) void browserEval(label, clearFindScript).catch(() => undefined);
+    paint();
+  }
+
+  async function applyZoom(tab: BrowserTab): Promise<void> {
+    if (!inTauri() || !liveTabs.has(tab.id) || isNtp(tab.url)) return;
+    await browserSetZoom(webviewLabel(tab.id), zoomFor(tab.url)).catch(() => undefined);
+  }
+
+  function changeZoom(direction: 1 | -1 | 0): void {
+    const tab = ensureSeedTab();
+    if (isNtp(tab.url)) return;
+    const next = direction === 0 ? 1 : stepZoom(zoomFor(tab.url), direction);
+    setZoomFor(tab.url, next);
+    void applyZoom(tab);
+    updateZoomChip(tab);
+    if (!menuOpen) toast(`Zoom ${Math.round(next * 100)}%`);
+  }
+
+  function updateZoomChip(tab: BrowserTab): void {
+    const chip = shell.querySelector<HTMLElement>(".omnibox-zoom");
+    const factor = zoomFor(tab.url);
+    if (chip) {
+      chip.hidden = Math.abs(factor - 1) < 0.001;
+      chip.textContent = `${Math.round(factor * 100)}%`;
+    }
+    const readout = shell.querySelector(".menu-zoom-value");
+    if (readout) readout.textContent = `${Math.round(factor * 100)}%`;
+  }
+
+  function updateSecurityChip(tab: BrowserTab): void {
+    const chip = shell.querySelector<HTMLElement>(".omnibox-security");
+    if (!chip) return;
+    const next = securityChip(tab);
+    chip.replaceWith(next);
+  }
+
+  function securityChip(tab: BrowserTab): HTMLElement {
+    const secure = tab.url.startsWith("https://");
+    const plain = tab.url.startsWith("http://");
+    const ntp = isNtp(tab.url);
+    return h(
+      "span",
+      {
+        class: `omnibox-security ${plain ? "insecure" : secure ? "secure" : ""}`.trim(),
+        title: secure ? `Connection to ${hostOf(tab.url)} is encrypted` : plain ? "This page is not encrypted" : "Search or type a URL",
+      },
+      icon(secure ? "lock" : ntp ? "search" : "info", 14),
+      plain ? h("span", { class: "omnibox-security-label" }, "Not secure") : null,
+    );
+  }
+
+  async function readerMode(): Promise<void> {
+    const label = pageLabel();
+    if (!label) return toast("Open a page first");
+    try {
+      const result = await browserEval<{ ok: boolean }>(label, readerScript);
+      toast(result?.ok ? "Reader view \u2014 reload to go back" : "No article found on this page");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }
+
+  async function applyUserAgent(tab: BrowserTab, reloadAfter: boolean): Promise<void> {
+    if (!inTauri() || !liveTabs.has(tab.id)) return;
+    const label = webviewLabel(tab.id);
+    await browserCdp(
+      label,
+      "Emulation.setUserAgentOverride",
+      tab.mobile ? { userAgent: MOBILE_UA, platform: "Android" } : { userAgent: "" },
+    ).catch(() => undefined);
+    if (reloadAfter) await browserReload(label).catch(() => undefined);
+  }
+
+  function toggleMobile(): void {
+    const tab = ensureSeedTab();
+    tab.mobile = !tab.mobile;
+    persistSession();
+    void applyUserAgent(tab, true);
+    toast(tab.mobile ? "Mobile site" : "Desktop site");
+  }
+
+  function printPage(): void {
+    const label = pageLabel();
+    if (!label) return;
+    void browserEval(label, "window.print(); true").catch(() => undefined);
+  }
+
+  function reopenClosed(): void {
+    const closed = closedTabs.pop();
+    if (!closed) return void toast("No recently closed tabs");
+    const id = uid();
+    tabs.set(id, { ...closed, id });
+    activeId = id;
+    showSwitcher = false;
+    menuOpen = false;
+    paint();
+  }
+
+  /** Lists every image and video in the page and queues the picked ones in Downloads. */
+  async function saveMedia(): Promise<void> {
+    const label = pageLabel();
+    const tab = ensureSeedTab();
+    if (!label) return void toast("Open a page first");
+    let found: PageMedia[] = [];
+    try {
+      found = (await browserEval<PageMedia[]>(label, mediaScanScript)) ?? [];
+    } catch (error) {
+      return void toast(error instanceof Error ? error.message : String(error), "error");
+    }
+    if (found.length === 0) return void toast("No images or videos found on this page");
+    const picked = new Set(found.map((item) => item.url));
+    openSheet(
+      `Page media`,
+      (close) => {
+        const count = h("span", { class: "media-count" });
+        const go = h("button", { class: "btn btn-primary", type: "button" }) as HTMLButtonElement;
+        const sync = () => {
+          count.textContent = `${picked.size} of ${found.length} selected`;
+          go.textContent = picked.size ? `Download ${picked.size}` : "Download";
+          go.disabled = picked.size === 0;
+        };
+        const grid = h("div", { class: "media-grid" });
+        found.forEach((item, index) => {
+          const cell = h(
+            "button",
+            { class: "media-cell selected", type: "button", title: item.url },
+            item.kind === "image"
+              ? h("img", { src: item.url, alt: "", loading: "lazy", referrerPolicy: "no-referrer" })
+              : h("span", { class: "media-video" }, icon("videos", 22)),
+            item.width && item.height ? h("small", {}, `${item.width}\u00d7${item.height}`) : null,
+            h("span", { class: "media-tick" }, icon("check", 12)),
+          );
+          const img = cell.querySelector("img");
+          img?.addEventListener("error", () => img.replaceWith(h("span", { class: "media-video" }, icon("photos", 22))));
+          cell.addEventListener("click", () => {
+            if (picked.has(item.url)) picked.delete(item.url);
+            else picked.add(item.url);
+            cell.classList.toggle("selected", picked.has(item.url));
+            sync();
+          });
+          grid.append(enterNow(cell, index));
+        });
+        go.addEventListener("click", () => {
+          const urls = found.filter((item) => picked.has(item.url));
+          close();
+          void (async () => {
+            const results = await Promise.allSettled(
+              urls.map((item) => downloadsAdd({ url: item.url, referer: tab.url })),
+            );
+            const ok = results.filter((r) => r.status === "fulfilled").length;
+            toast(ok === urls.length ? `Queued ${ok} in Downloads` : `Queued ${ok} of ${urls.length}`);
+            if (ok) ctx.onOpenDownloads?.();
+          })();
+        });
+        sync();
+        return h(
+          "div",
+          { class: "sheet-body" },
+          h(
+            "div",
+            { class: "media-bar" },
+            count,
+            h(
+              "button",
+              {
+                class: "btn btn-ghost",
+                type: "button",
+                onclick: () => {
+                  const all = picked.size === found.length;
+                  picked.clear();
+                  if (!all) found.forEach((item) => picked.add(item.url));
+                  grid.querySelectorAll(".media-cell").forEach((cell, i) =>
+                    cell.classList.toggle("selected", picked.has(found[i].url)),
+                  );
+                  sync();
+                },
+              },
+              "Select all / none",
+            ),
+          ),
+          grid,
+          h("div", { class: "dialog-actions" }, go),
+        );
+      },
+      { wide: true },
+    );
+  }
+
+  function showEngines(): void {
+    openSheet("Search engine", (close) =>
+      h(
+        "div",
+        { class: "sheet-body" },
+        h(
+          "div",
+          { class: "engine-list" },
+          ...SEARCH_ENGINES.map((engine) =>
+            h(
+              "button",
+              {
+                class: `engine-row ${currentEngine().id === engine.id ? "active" : ""}`.trim(),
+                type: "button",
+                onclick: () => {
+                  setEngine(engine.id);
+                  close();
+                  toast(`Searching with ${engine.name}`);
+                  paint();
+                },
+              },
+              h("strong", {}, engine.name),
+              h("span", {}, hostOf(engine.url)),
+              currentEngine().id === engine.id ? icon("check", 16) : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   // --- painting ------------------------------------------------------------
 
@@ -371,7 +751,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       class: "browser-omnibox",
       type: "text",
       value: isNtp(tab.url) ? "" : tab.url,
-      placeholder: "Search Google or type URL",
+      placeholder: `Search ${currentEngine().name} or type URL`,
       "aria-label": "Address bar",
       spellcheck: "false",
     }) as HTMLInputElement;
@@ -397,11 +777,81 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       else void ensureEmbed();
     };
 
+    // --- suggestions (bookmarks, history, search) ---------------------------
+    type Row = Omit<Suggestion, "source"> & { source: Suggestion["source"] | "search" };
+    const dropdown = h("div", { class: "omnibox-suggest", role: "listbox" });
+    dropdown.hidden = true;
+    let rows: Row[] = [];
+    let highlighted = -1;
+    const setSuggestOpen = (open: boolean) => {
+      dropdown.hidden = !open;
+      if (suggestOpen !== open) {
+        suggestOpen = open;
+        void ensureEmbed();
+      }
+    };
+    const choose = (row: Row) => {
+      omnibox.value = row.url;
+      setSuggestOpen(false);
+      go();
+      omnibox.blur();
+    };
+    const paintRows = () => {
+      while (dropdown.firstChild) dropdown.removeChild(dropdown.firstChild);
+      rows.forEach((row, index) => {
+        const item = h(
+          "div",
+          {
+            class: `suggest-row ${index === highlighted ? "active" : ""}`.trim(),
+            role: "option",
+            // mousedown, not click: the input must not blur (and close the list) first.
+            onmousedown: (event: MouseEvent) => {
+              event.preventDefault();
+              choose(row);
+            },
+          },
+          icon(row.source === "bookmark" ? "star" : row.source === "history" ? "clock" : "search", 14),
+          h("strong", {}, row.title),
+          row.source === "search" ? null : h("span", {}, hostOf(row.url)),
+        );
+        dropdown.append(item);
+      });
+    };
+    const refreshSuggest = () => {
+      const query = omnibox.value.trim();
+      rows = [];
+      if (query && query !== tab.url) {
+        const looksLikeUrl = !/\s/.test(query) && (query.includes(".") || /^https?:/i.test(query));
+        if (!looksLikeUrl) {
+          rows.push({ title: `Search ${currentEngine().name} for \u201c${query}\u201d`, url: resolveOmnibox(query), source: "search" });
+        }
+        rows.push(...suggest(query));
+      }
+      highlighted = -1;
+      paintRows();
+      setSuggestOpen(rows.length > 0 && document.activeElement === omnibox);
+    };
+    omnibox.addEventListener("input", refreshSuggest);
+    omnibox.addEventListener("blur", () => setSuggestOpen(false));
     omnibox.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        if (rows.length === 0) return;
         event.preventDefault();
-        go();
+        highlighted = (highlighted + (event.key === "ArrowDown" ? 1 : -1) + rows.length + 1) % (rows.length + 1);
+        if (highlighted === rows.length) highlighted = -1;
+        paintRows();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        if (highlighted >= 0 && rows[highlighted]) choose(rows[highlighted]);
+        else {
+          setSuggestOpen(false);
+          go();
+        }
       } else if (event.key === "Escape") {
+        if (!dropdown.hidden) {
+          setSuggestOpen(false);
+          return;
+        }
         omnibox.value = isNtp(tab.url) ? "" : tab.url;
         omnibox.blur();
       }
@@ -458,18 +908,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     const navBtn = (name: Parameters<typeof icon>[0], title: string, action: () => void) =>
       h("button", { class: "browser-nav-btn", type: "button", title, "aria-label": title, onclick: action }, icon(name, 18));
 
-    const secure = h(
-      "span",
-      {
-        class: "omnibox-security",
-        title: tab.url.startsWith("https://")
-          ? "Connection is secure"
-          : isNtp(tab.url)
-            ? "Search or type a URL"
-            : "Connection is not secure",
-      },
-      icon(tab.url.startsWith("https://") ? "lock" : isNtp(tab.url) ? "search" : "info", 14),
-    );
+    const secure = securityChip(tab);
 
     const bookmarkMatch = !isNtp(tab.url) ? loadBookmarks().find((entry) => entry.url === tab.url) : undefined;
     const star = h(
@@ -489,7 +928,19 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       icon("star", 16),
     );
 
-    const omniboxWrap = h("div", { class: "browser-omnibox-wrap" }, secure, omnibox, star);
+    const zoomNow = zoomFor(tab.url);
+    const zoomChip = h(
+      "button",
+      {
+        class: "omnibox-zoom",
+        type: "button",
+        title: "Reset zoom",
+        onclick: () => changeZoom(0),
+      },
+      `${Math.round(zoomNow * 100)}%`,
+    );
+    zoomChip.hidden = Math.abs(zoomNow - 1) < 0.001 || isNtp(tab.url);
+    const omniboxWrap = h("div", { class: "browser-omnibox-wrap" }, secure, omnibox, zoomChip, star, dropdown);
 
     const toolbar = h(
       "div",
@@ -537,12 +988,14 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
           h("img", { class: "browser-freeze", src: freezeFrame, alt: "", draggable: "false" }),
         );
       }
+      if (findOpen) page.append(renderFindBar());
       page.append(host);
     } else {
       page.append(renderPreviewHint(tab));
     }
 
     shell.append(toolbar, h("div", { class: "browser-body" }, strip, page));
+    persistSession();
 
     if (menuOpen) shell.append(renderMenu(tab));
 
@@ -551,6 +1004,53 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     requestAnimationFrame(() => {
       if (token === paintToken && owner === embedOwner) void ensureEmbed();
     });
+  }
+
+  function renderFindBar(): HTMLElement {
+    const input = h("input", {
+      class: "find-input",
+      type: "text",
+      value: findQuery,
+      placeholder: "Find in page",
+      "aria-label": "Find in page",
+      spellcheck: "false",
+    }) as HTMLInputElement;
+    findInput = input;
+    input.addEventListener("input", () => {
+      findQuery = input.value;
+      void runFind(false, true);
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void runFind(event.shiftKey);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeFind();
+      }
+    });
+    const step = (name: string, rotate: string, backwards: boolean) =>
+      h(
+        "button",
+        {
+          class: `find-btn ${rotate}`,
+          type: "button",
+          title: name,
+          "aria-label": name,
+          onclick: () => void runFind(backwards),
+        },
+        icon("chevron", 16),
+      );
+    return h(
+      "div",
+      { class: "find-bar", role: "search" },
+      icon("search", 15),
+      input,
+      h("span", { class: `find-status ${findStatus === "No matches" ? "none" : ""}`.trim() }, findStatus),
+      step("Previous match", "up", true),
+      step("Next match", "down", false),
+      h("button", { class: "find-btn", type: "button", title: "Close", "aria-label": "Close find", onclick: closeFind }, icon("close", 14)),
+    );
   }
 
   paintHook = paint;
@@ -650,6 +1150,11 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       if (visibleTabId === id) visibleTabId = null;
       await browserClose(webviewLabel(id)).catch(() => undefined);
     }
+    const closing = tabs.get(id);
+    if (closing && !isNtp(closing.url)) {
+      closedTabs.push({ ...closing });
+      if (closedTabs.length > 20) closedTabs.shift();
+    }
     tabs.delete(id);
     if (tabs.size === 0) ensureSeedTab();
     if (activeId === id) activeId = [...tabs.keys()][0];
@@ -680,7 +1185,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     const search = h("input", {
       class: "ntp-search",
       type: "search",
-      placeholder: "Search Google or type URL",
+      placeholder: `Search ${currentEngine().name} or type a URL`,
       value: omnibox.value,
       "aria-label": "Search or type URL",
     }) as HTMLInputElement;
@@ -691,6 +1196,49 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       }
     });
     const searchWrap = h("div", { class: "ntp-search-wrap" }, icon("search", 18), search);
+    window.requestAnimationFrame(() => search.focus({ preventScroll: true }));
+
+    const engines = h(
+      "div",
+      { class: "ntp-engines", role: "radiogroup", "aria-label": "Search engine" },
+      ...SEARCH_ENGINES.map((engine) =>
+        h(
+          "button",
+          {
+            class: `ntp-engine ${currentEngine().id === engine.id ? "active" : ""}`.trim(),
+            type: "button",
+            role: "radio",
+            "aria-checked": currentEngine().id === engine.id ? "true" : "false",
+            onclick: () => {
+              setEngine(engine.id);
+              paint();
+            },
+          },
+          engine.name,
+        ),
+      ),
+    );
+
+    const recent = loadHistory().slice(0, 5);
+    const recentList = recent.length
+      ? h(
+          "section",
+          { class: "ntp-recent" },
+          h("h3", {}, "Pick up where you left off"),
+          ...recent.map((entry, index) =>
+            enterNow(
+              h(
+                "button",
+                { class: "ntp-recent-row", type: "button", onclick: () => openUrlInTab(entry.url, entry.title) },
+                favicon(entry.url),
+                h("strong", {}, entry.title || hostOf(entry.url)),
+                h("span", {}, hostOf(entry.url)),
+              ),
+              index,
+            ),
+          ),
+        )
+      : null;
 
     const shortcuts = loadShortcuts();
     const grid = h("div", { class: "ntp-grid" });
@@ -756,9 +1304,11 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     return h(
       "div",
       { class: "ntp" },
-      h("div", { class: "ntp-logo" }, "Google"),
+      h("div", { class: "ntp-logo" }, "Browse"),
       searchWrap,
+      engines,
       grid,
+      recentList,
       h(
         "div",
         { class: "ntp-links" },
@@ -892,6 +1442,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     label: string,
     action: () => void,
     danger = false,
+    shortcut?: string,
   ): HTMLElement {
     return h(
       "button",
@@ -906,30 +1457,68 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
         },
       },
       icon(iconName, 16),
-      label,
+      h("span", { class: "browser-menu-label" }, label),
+      shortcut ? h("kbd", { class: "browser-menu-kbd" }, shortcut) : null,
     );
   }
 
   function renderMenu(tab: BrowserTab): HTMLElement {
     const sep = () => h("div", { class: "browser-menu-sep", role: "separator" });
+    const live = !isNtp(tab.url);
+    const zoom = Math.round(zoomFor(tab.url) * 100);
+    const zoomBtn = (label: string, title: string, action: () => void) =>
+      h(
+        "button",
+        { class: "menu-zoom-btn", type: "button", title, "aria-label": title, onclick: action },
+        label,
+      );
     return h(
       "div",
       { class: "browser-menu", role: "menu" },
-      menuItem("plus", "New tab", newTab),
+      menuItem("plus", "New tab", newTab, false, "Ctrl+T"),
+      menuItem("restore", "Reopen closed tab", reopenClosed, false, "Ctrl+Shift+T"),
       menuItem("tabs", "Tab switcher", () => {
         showSwitcher = true;
         switcherFresh = true;
         paint();
       }),
       sep(),
-      !isNtp(tab.url)
+      live ? menuItem("search", "Find in page", openFind, false, "Ctrl+F") : null,
+      live
+        ? h(
+            "div",
+            { class: "menu-zoom", role: "group", "aria-label": "Zoom" },
+            h("span", {}, "Zoom"),
+            zoomBtn("\u2212", "Zoom out", () => {
+              changeZoom(-1);
+              updateZoomChip(tab);
+            }),
+            h("span", { class: "menu-zoom-value" }, `${zoom}%`),
+            zoomBtn("+", "Zoom in", () => {
+              changeZoom(1);
+              updateZoomChip(tab);
+            }),
+            zoomBtn("Reset", "Reset zoom", () => {
+              changeZoom(0);
+              updateZoomChip(tab);
+            }),
+          )
+        : null,
+      live ? menuItem("captions", "Reader view", () => void readerMode()) : null,
+      live
+        ? menuItem("globe", tab.mobile ? "Request desktop site" : "Request mobile site", toggleMobile)
+        : null,
+      live ? menuItem("photos", "Save images & videos\u2026", () => void saveMedia()) : null,
+      live ? menuItem("share", "Print\u2026", printPage) : null,
+      sep(),
+      live
         ? menuItem("bookmark", "Bookmark this page", () => {
             addBookmark(tab.title || hostOf(tab.url), tab.url);
             toast("Bookmarked");
             paint();
-          })
+          }, false, "Ctrl+D")
         : null,
-      !isNtp(tab.url)
+      live
         ? menuItem("download", "Download page", () => {
             void downloadsAdd({ url: tab.url, referer: tab.url })
               .then(() => {
@@ -939,7 +1528,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
               .catch((error) => toast(String(error), "error"));
           })
         : null,
-      !isNtp(tab.url)
+      live
         ? menuItem("external", "Open in system browser", () => {
             void openUrl(tab.url).catch((error) => toast(String(error), "error"));
           })
@@ -950,6 +1539,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       menuItem("download", "Downloads", () => ctx.onOpenDownloads?.()),
       menuItem("puzzle", "Extensions", () => showExtensions()),
       menuItem("expand", "Popup windows", () => showPopupSheet()),
+      menuItem("search", `Search engine \u00b7 ${currentEngine().name}`, showEngines),
       sep(),
       menuItem(
         "trash",
@@ -979,59 +1569,89 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     toast("History and cache cleared");
   }
 
-  function showBookmarks(): void {
-    const list = loadBookmarks();
-    let close = () => {};
-    close = openSheet("Bookmarks", () =>
-      h(
+  /** A searchable list sheet shared by Bookmarks and History. */
+  function showLinkSheet(
+    title: string,
+    load: () => BrowserLink[],
+    empty: string,
+    options: { onRemove?: (link: BrowserLink) => void; onClear?: () => void } = {},
+  ): void {
+    openSheet(title, (close) => {
+      const list = h("div", { class: "link-list" });
+      const search = h("input", {
+        class: "dialog-input sheet-search",
+        type: "search",
+        placeholder: `Search ${title.toLowerCase()}`,
+        "aria-label": `Search ${title.toLowerCase()}`,
+      }) as HTMLInputElement;
+      const render = () => {
+        while (list.firstChild) list.removeChild(list.firstChild);
+        const all = load();
+        const items = searchLinks(all, search.value);
+        if (items.length === 0) {
+          list.append(h("p", { class: "sheet-note" }, all.length === 0 ? empty : "Nothing matches."));
+          return;
+        }
+        items.slice(0, 200).forEach((entry, index) => {
+          const row: HTMLElement = enterNow(
+            linkRow(
+              entry,
+              options.onRemove
+                ? () => {
+                    void animateOut(row).then(() => {
+                      options.onRemove?.(entry);
+                      render();
+                    });
+                  }
+                : undefined,
+              () => {
+                close();
+                openUrlInTab(entry.url, entry.title);
+              },
+            ),
+            index,
+          );
+          list.append(row);
+        });
+      };
+      search.addEventListener("input", render);
+      render();
+      window.requestAnimationFrame(() => search.focus({ preventScroll: true }));
+      return h(
         "div",
         { class: "sheet-body" },
-        list.length === 0
-          ? h("p", { class: "sheet-note" }, "No bookmarks yet.")
-          : h(
+        search,
+        list,
+        options.onClear
+          ? h(
               "div",
-              { class: "link-list" },
-              ...list.map((b, index) => {
-                let row: HTMLElement;
-                row = enterNow(
-                  linkRow(b, () => {
-                    void animateOut(row).then(() => {
-                      removeBookmark(b.id);
-                      close();
-                      showBookmarks();
-                    });
-                  }),
-                  index,
-                );
-                return row;
-              }),
-            ),
-      ),
-    );
+              { class: "dialog-actions" },
+              h(
+                "button",
+                {
+                  class: "btn btn-ghost",
+                  type: "button",
+                  onclick: () => {
+                    options.onClear?.();
+                    render();
+                  },
+                },
+                "Clear all",
+              ),
+            )
+          : null,
+      );
+    });
+  }
+
+  function showBookmarks(): void {
+    showLinkSheet("Bookmarks", loadBookmarks, "No bookmarks yet.", {
+      onRemove: (entry) => removeBookmark(entry.id),
+    });
   }
 
   function showHistory(): void {
-    const list = loadHistory();
-    openSheet("History", () =>
-      h(
-        "div",
-        { class: "sheet-body" },
-        list.length === 0
-          ? h("p", { class: "sheet-note" }, "No history yet.")
-          : h(
-              "div",
-              { class: "link-list" },
-              ...list.map((b, index) =>
-                enterNow(
-                  linkRow(b, undefined, () => {
-                    openUrlInTab(b.url, b.title);
-                  }),
-                  index,
-                ),
-              ),
-            ),
-      ),
-    );
+    showLinkSheet("History", loadHistory, "No history yet.", { onClear: () => clearHistory() });
   }
 
   // --- extension toolbar icons --------------------------------------------
