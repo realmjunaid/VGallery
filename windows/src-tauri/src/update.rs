@@ -278,6 +278,103 @@ fn launch_installer(_path: &Path) -> Result<(), String> {
     Err("In-app updates are only available on Windows.".into())
 }
 
+const RELEASES: &str = "https://github.com/realmjunaid/vgallery/releases";
+const FEED_PROBES: usize = 8;
+
+#[derive(Serialize)]
+pub struct FeedAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Serialize)]
+pub struct FeedRelease {
+    tag: String,
+    url: String,
+    asset: FeedAsset,
+}
+
+/// Final release versions named in the Atom feed, newest first.
+fn feed_versions(xml: &str) -> Vec<(u32, u32, u32)> {
+    let mut versions: Vec<(u32, u32, u32)> = xml
+        .split("/releases/tag/v")
+        .skip(1)
+        .filter_map(|rest| {
+            let tag = rest.split(['"', '<', '\'']).next()?;
+            let mut parts = tag.split('.').map(|part| part.parse::<u32>().ok());
+            let version = (parts.next()??, parts.next()??, parts.next()??);
+            parts.next().is_none().then_some(version)
+        })
+        .collect();
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    versions.dedup();
+    versions
+}
+
+/// The newest release with a Windows installer, found without GitHub's REST API, which
+/// only allows 60 anonymous requests an hour per address. Some releases are Android only,
+/// so each candidate's installer is asked for before it is offered.
+pub fn latest_from_feed() -> Result<Option<FeedRelease>, String> {
+    let tls = std::sync::Arc::new(
+        ureq::native_tls::TlsConnector::new()
+            .map_err(|_| "Could not start a secure connection.".to_string())?,
+    );
+    let agent = ureq::AgentBuilder::new()
+        .https_only(true)
+        .redirects(0)
+        .timeout(Duration::from_secs(20))
+        .tls_connector(tls)
+        .build();
+    let unreachable = || "Could not reach GitHub. Check your connection and try again.".to_string();
+    let xml = agent
+        .get(&format!("{RELEASES}.atom"))
+        .set("User-Agent", "VGallery")
+        .call()
+        .map_err(|_| unreachable())?
+        .into_string()
+        .map_err(|_| unreachable())?;
+    for (major, minor, patch) in feed_versions(&xml).into_iter().take(FEED_PROBES) {
+        let version = format!("{major}.{minor}.{patch}");
+        let name = format!("VGallery_{version}_x64-setup.exe");
+        let download = format!("{RELEASES}/download/v{version}/{name}");
+        // A published asset answers with a redirect to GitHub's CDN, a missing one with 404.
+        match agent.head(&download).set("User-Agent", "VGallery").call() {
+            Ok(response) if response.status() < 400 => {
+                return Ok(Some(FeedRelease {
+                    tag: format!("v{version}"),
+                    url: format!("{RELEASES}/tag/v{version}"),
+                    asset: FeedAsset { name, browser_download_url: download },
+                }));
+            }
+            Err(ureq::Error::Status(404, _)) => continue,
+            _ => return Err(unreachable()),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_lists_final_versions_newest_first() {
+        let xml = r#"<link href="https://github.com/r/v/releases/tag/v1.5.2"/>
+            <link href="https://github.com/r/v/releases/tag/v1.10.0"/>
+            <link href="https://github.com/r/v/releases/tag/v2.0.0-rc1"/>
+            <id>tag:github.com,2008:Repository/1/releases/tag/v1.5.3</id>"#;
+        assert_eq!(feed_versions(xml), vec![(1, 10, 0), (1, 5, 3), (1, 5, 2)]);
+    }
+
+    /// Talks to github.com: run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_live_feed_yields_an_installer() {
+        let release = latest_from_feed().unwrap().expect("a Windows release");
+        println!("{} {}", release.tag, release.asset.browser_download_url);
+    }
+}
+
 pub fn install_blocking(app: &AppHandle, url: &str) -> Result<(), String> {
     let dir = std::env::temp_dir().join("VGalleryUpdate");
     fs::create_dir_all(&dir).map_err(|error| format!("Could not prepare the update folder: {error}"))?;

@@ -848,7 +848,8 @@ export async function renderTeleDrive(
 
     const wrap = h("div", { class: "td-library" });
     const tagChips = renderTagChips(index, chromeMotion);
-    wrap.append(
+    // Photos / Videos sit on the header line, next to the title.
+    shell.querySelector(".td-head h1")?.after(
       h(
         "div",
         { class: `td-subtabs${chromeMotion ? " td-animate" : ""}` },
@@ -872,7 +873,9 @@ export async function renderTeleDrive(
           ),
         ),
       ),
-      renderBreadcrumb(chromeMotion),
+    );
+    wrap.append(
+      ...(currentFolder === "/" ? [] : [renderBreadcrumb(chromeMotion)]),
       ...(tagChips ? [tagChips] : []),
     );
 

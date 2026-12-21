@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -84,7 +85,8 @@ async function fetchLatestWindowsRelease(signal?: AbortSignal): Promise<WindowsR
     signal,
   });
   if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`GitHub answered ${response.status}. Try again later.`);
+  // 403/429 is the anonymous API limit (60 an hour per address): use the release feed instead.
+  if (!response.ok) return invoke<WindowsRelease | null>("latest_windows_release_from_feed");
   const data = (await response.json()) as Array<{
     tag_name?: string;
     html_url?: string;

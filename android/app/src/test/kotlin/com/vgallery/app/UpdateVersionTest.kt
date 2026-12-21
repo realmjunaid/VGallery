@@ -12,7 +12,7 @@ import com.vgallery.app.data.update.newestVersionName
 import com.vgallery.app.data.update.parseAtomReleaseTags
 import com.vgallery.app.data.update.parseVersion
 import com.vgallery.app.data.update.pickApkAsset
-import com.vgallery.app.data.update.releaseApkName
+import com.vgallery.app.data.update.releaseAbi
 import com.vgallery.app.data.update.sha256Hex
 import com.vgallery.app.ui.update.updateStateSummary
 import org.junit.Assert.assertEquals
@@ -84,14 +84,14 @@ class UpdateVersionTest {
             ReleaseAsset("vgallery_v1.0.8.apk", "https://github.com/x/debug.apk"),
             ReleaseAsset("vgallery_v1.0.8-release.apk", "https://github.com/x/release.apk"),
         )
-        assertEquals("https://github.com/x/release.apk", pickApkAsset(assets)?.url)
+        assertEquals("https://github.com/x/release.apk", pickApkAsset(assets, "arm64-v8a")?.url)
 
         val onlyDebug = listOf(
             ReleaseAsset("notes.md", "https://github.com/x/notes.md"),
             ReleaseAsset("vgallery_v1.0.8.apk", "https://github.com/x/debug.apk"),
         )
-        assertEquals("https://github.com/x/debug.apk", pickApkAsset(onlyDebug)?.url)
-        assertNull(pickApkAsset(emptyList()))
+        assertEquals("https://github.com/x/debug.apk", pickApkAsset(onlyDebug, "arm64-v8a")?.url)
+        assertNull(pickApkAsset(emptyList(), "arm64-v8a"))
     }
 
     @Test
@@ -107,12 +107,22 @@ class UpdateVersionTest {
 
     @Test
     fun theFallbackDownloadUrlMatchesThisProjectsApkName() {
-        assertEquals("vgallery_v1.0.8-release.apk", releaseApkName("1.0.8"))
         assertEquals(
-            "https://github.com/realmjunaid/vgallery/releases/download/v1.0.8/" +
-                "vgallery_v1.0.8-release.apk",
-            githubApkUrl("v1.0.8", "1.0.8")
+            "https://github.com/realmjunaid/vgallery/releases/download/v1.5.3/" +
+                "vgallery_v1.5.3-arm64-v8a-release.apk",
+            githubApkUrl("v1.5.3", "1.5.3", "arm64-v8a")
         )
+    }
+
+    @Test
+    fun aPhoneIsOnlyEverOfferedItsOwnAbi() {
+        val assets = listOf("arm64-v8a", "armeabi-v7a").map {
+            ReleaseAsset("vgallery_v1.5.3-$it-release.apk", "https://github.com/x/$it.apk")
+        }
+        assertEquals("https://github.com/x/armeabi-v7a.apk", pickApkAsset(assets, "armeabi-v7a")?.url)
+        assertNull(pickApkAsset(assets.take(1), "armeabi-v7a"))
+        assertEquals("armeabi-v7a", releaseAbi(listOf("armeabi-v7a", "armeabi")))
+        assertEquals("arm64-v8a", releaseAbi(listOf("x86_64", "arm64-v8a")))
     }
 
     @Test

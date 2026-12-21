@@ -1,5 +1,6 @@
 package com.vgallery.app.data.update
 
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -26,6 +27,8 @@ import javax.inject.Singleton
  */
 @Singleton
 class UpdateChecker @Inject constructor() {
+
+    private val abi = releaseAbi(Build.SUPPORTED_ABIS?.toList().orEmpty())
 
     /** The newest release, or null when no host could be reached or understood. */
     suspend fun latest(): AppRelease? = withContext(Dispatchers.IO) {
@@ -75,7 +78,7 @@ class UpdateChecker @Inject constructor() {
                 versionName = version,
                 tag = tag,
                 notes = null,
-                apkUrl = preferredApkUrl(null, tag, version),
+                apkUrl = preferredApkUrl(null, tag, version, abi),
                 apkSha256 = null,
                 source = "GitHub feed",
             )
@@ -130,7 +133,7 @@ class UpdateChecker @Inject constructor() {
                 versionName = version,
                 tag = tag,
                 notes = null,
-                apkUrl = gitlabApkUrl(tag, version),
+                apkUrl = gitlabApkUrl(tag, version, abi),
                 apkSha256 = null,
                 source = "GitLab tag",
             )
@@ -154,12 +157,12 @@ class UpdateChecker @Inject constructor() {
         val version = tag.removePrefix("v").removePrefix("V").trim()
         if (!isFinalReleaseName(version)) return null
         val canonicalTag = releaseTag(version)
-        val apk = pickApkAsset(assets)
+        val apk = pickApkAsset(assets, abi)
         val fromAsset = apk?.url?.takeIf(::isTrustedDownloadUrl)
         val apkUrl = when {
             fromAsset != null -> fromAsset
-            source.startsWith("GitLab") -> gitlabApkUrl(canonicalTag, version)
-            else -> preferredApkUrl(null, canonicalTag, version)
+            source.startsWith("GitLab") -> gitlabApkUrl(canonicalTag, version, abi)
+            else -> preferredApkUrl(null, canonicalTag, version, abi)
         }
         return AppRelease(
             versionName = version,

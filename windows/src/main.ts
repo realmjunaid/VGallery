@@ -868,7 +868,7 @@ function renderLibraryHome(content: HTMLElement, tab: LibraryTab): void {
     { class: "home-head" },
     h(
       "div",
-      {},
+      { class: "home-title" },
       h("h2", {}, "Local"),
       subTabs,
       h(

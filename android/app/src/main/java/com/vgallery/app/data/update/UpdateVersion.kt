@@ -124,10 +124,21 @@ fun newestRelease(releases: List<AppRelease>): AppRelease? = releases
     .maxWithOrNull { left, right -> compareVersions(left.second, right.second) }
     ?.first
 
-/** The one asset worth downloading: the release APK first, any other APK after that. */
-fun pickApkAsset(assets: List<ReleaseAsset>): ReleaseAsset? =
-    assets.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
-        ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+/** The ABI whose APK this device needs: its most preferred one among those the project builds. */
+fun releaseAbi(supported: List<String>): String =
+    supported.firstOrNull { it in RELEASE_ABIS } ?: RELEASE_ABIS.first()
+
+private val RELEASE_ABIS = listOf("arm64-v8a", "armeabi-v7a")
+
+/** The one asset worth downloading: this device's release APK, never another ABI's. */
+fun pickApkAsset(assets: List<ReleaseAsset>, abi: String): ReleaseAsset? {
+    val usable = assets.filter { asset ->
+        asset.name.endsWith(".apk", ignoreCase = true) &&
+            RELEASE_ABIS.none { it != abi && asset.name.contains(it) }
+    }
+    return usable.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
+        ?: usable.firstOrNull()
+}
 
 /** The bare lowercase hex of a host digest like `sha256:ab12…`; null for anything else. */
 fun sha256Hex(digest: String?): String? {
@@ -138,7 +149,8 @@ fun sha256Hex(digest: String?): String? {
 }
 
 /** The asset name this project's release build produces for [versionName]. */
-fun releaseApkName(versionName: String): String = "vgallery_v$versionName-release.apk"
+fun releaseApkName(versionName: String, abi: String): String =
+    "vgallery_v$versionName-$abi-release.apk"
 
 /** The tag a release for [versionName] is published under (`v1.0.8`). */
 fun releaseTag(versionName: String): String = "v$versionName"
@@ -150,20 +162,20 @@ fun isTrustedDownloadUrl(url: String?): Boolean {
 }
 
 /** GitHub release asset URL for [versionName] under [tag]. */
-fun githubApkUrl(tag: String, versionName: String): String =
-    "$UPDATE_HTTPS_PREFIX$GITHUB_HOST/$UPDATE_REPO/releases/download/$tag/${releaseApkName(versionName)}"
+fun githubApkUrl(tag: String, versionName: String, abi: String): String =
+    "$UPDATE_HTTPS_PREFIX$GITHUB_HOST/$UPDATE_REPO/releases/download/$tag/${releaseApkName(versionName, abi)}"
 
 /**
  * GitLab release permalink for an uploaded APK (`glab release create … file.apk`).
  * Used when GitHub assets cannot be listed; the same file is published on both hosts.
  */
-fun gitlabApkUrl(tag: String, versionName: String): String =
-    "$UPDATE_HTTPS_PREFIX$GITLAB_HOST/$UPDATE_REPO/-/releases/$tag/downloads/${releaseApkName(versionName)}"
+fun gitlabApkUrl(tag: String, versionName: String, abi: String): String =
+    "$UPDATE_HTTPS_PREFIX$GITLAB_HOST/$UPDATE_REPO/-/releases/$tag/downloads/${releaseApkName(versionName, abi)}"
 
 /** Prefer a live asset URL, else GitHub download, else GitLab download. */
-fun preferredApkUrl(assetUrl: String?, tag: String, versionName: String): String =
+fun preferredApkUrl(assetUrl: String?, tag: String, versionName: String, abi: String): String =
     assetUrl?.takeIf(::isTrustedDownloadUrl)
-        ?: githubApkUrl(tag, versionName)
+        ?: githubApkUrl(tag, versionName, abi)
 
 /** GitHub itself, its object CDN, and the GitLab mirror (releases + uploads). */
 private val TRUSTED_HOSTS = listOf(

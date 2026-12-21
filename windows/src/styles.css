@@ -6148,3 +6148,33 @@ body:has(.feed-overlay) .sync-pill {
 .td-selecting .td-item-more {
   display: none;
 }
+
+/* Local and TeleDrive: title, Photos / Videos and actions on one line. */
+.home-head {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.home-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.home-title p {
+  margin: 0;
+}
+
+.td-head {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.td-head .td-subtabs {
+  align-self: center;
+}
+
+.td-head-actions {
+  margin-left: auto;
+}

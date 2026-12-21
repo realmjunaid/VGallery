@@ -1314,6 +1314,13 @@ async fn read_subtitle(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn latest_windows_release_from_feed() -> Result<Option<update::FeedRelease>, String> {
+    tauri::async_runtime::spawn_blocking(update::latest_from_feed)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn install_windows_update(app: AppHandle, url: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || update::install_blocking(&app, &url))
         .await
@@ -1415,6 +1422,7 @@ pub fn run() {
             list_video_tracks,
             read_subtitle,
             install_windows_update,
+            latest_windows_release_from_feed,
             app_info,
             download::downloads_list,
             download::downloads_add,
