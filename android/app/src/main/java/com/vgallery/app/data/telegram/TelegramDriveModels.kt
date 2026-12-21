@@ -522,6 +522,33 @@ fun DriveIndex.tombstone(
     return copy(entries = nextEntries, folders = nextFolders, updatedAt = nowMs) to removed
 }
 
+/**
+ * The files that can stand for [folder] on its card, best first: its own files before those of
+ * its subfolders, by name. [kind] limits them to the tab being looked at.
+ */
+fun folderCoverCandidates(index: DriveIndex, folder: String, kind: String? = null): List<DriveEntry> {
+    val base = hostFolder(folder)
+    val prefix = if (base == "/") "/" else "$base/"
+    return index.entries
+        .filter {
+            val at = hostFolder(it.folder)
+            !it.deleted && (at == base || at.startsWith(prefix)) && (kind == null || it.kind == kind)
+        }
+        .sortedWith(compareBy<DriveEntry> { hostFolder(it.folder) != base }.thenBy { it.name.lowercase() })
+}
+
+/**
+ * The folders a Photos or Videos tab lists under [path]: those holding something of that [kind],
+ * and empty ones. The grid and "Select all" must agree on this, or a hidden folder gets deleted.
+ */
+fun folderChildrenOfKind(index: DriveIndex, path: String, kind: String): List<String> =
+    folderChildren(index, path).filter { child ->
+        val inside = index.entries.filter {
+            !it.deleted && (hostFolder(it.folder) == child || hostFolder(it.folder).startsWith("$child/"))
+        }
+        inside.isEmpty() || inside.any { it.kind == kind }
+    }
+
 // ── File kinds ───────────────────────────────────────────────────────────────────────────────
 
 /** The kind/mime pair Windows stores, decided from the file name. */

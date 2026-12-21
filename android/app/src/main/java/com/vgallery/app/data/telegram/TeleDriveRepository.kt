@@ -1,5 +1,9 @@
 package com.vgallery.app.data.telegram
 
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.runBlocking
+import android.media.MediaDataSource
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -777,48 +781,85 @@ class TeleDriveRepository @Inject constructor(
                 _cacheSize.update { it + target.length() }
                 return@withLock target
             }
-            // Last resort for a video already on disk: its first frame.
+            // A video with no thumbnail anywhere: take a frame from it, from disk if it is
+            // already there, else by reading just the parts the decoder asks for.
             if (entry.kind == "video") return@withLock firstFrame(entry, target)
             null
         }
     }
 
-    /** A folder tile's cover: the thumbnail of the first media inside that folder. */
-    suspend fun downloadFolderCover(folder: String): File? {
-        val base = hostFolder(folder)
-        val prefix = if (base == "/") "/" else "$base/"
-        val inside = _index.value.entries.filter {
-            !it.deleted && hostFolder(it.folder).startsWith(prefix)
-        }
-        val direct = inside.filter { hostFolder(it.folder) == base }
-        val pick = (direct.ifEmpty { inside }).minByOrNull { it.name.lowercase() } ?: return null
-        return downloadThumbnail(pick.id)
-    }
+    /** A folder tile's cover: the first thumbnail that can be had among the files inside it. */
+    suspend fun downloadFolderCover(folder: String, kind: String? = null): File? =
+        folderCoverCandidates(_index.value, folder, kind)
+            .take(COVER_ATTEMPTS)
+            .firstNotNullOfOrNull { downloadThumbnail(it.id) }
+
+    /** At most two videos are probed for a frame at a time: each one reads from Telegram. */
+    private val frameProbes = Semaphore(2)
 
     private suspend fun firstFrame(entry: DriveEntry, target: File): File? =
-        withContext(Dispatchers.IO) {
-            val media = File(mediaDir, "${entry.msgId}-${sanitizeFileName(entry.name)}")
-            if (!media.exists()) return@withContext null
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(media.absolutePath)
-                // A scaled frame, not a full 4K one: a full-size bitmap is tens of MB and
-                // an OOM would take the whole app down (this runs in the UI's thumbnail).
-                val frame = retriever.scaledFrame(THUMB_MAX_SIDE)
-                    ?: return@withContext null
-                target.parentFile?.mkdirs()
-                FileOutputStream(target).use { frame.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-                frame.recycle()
-                _cacheSize.update { it + target.length() }
-                target
-            } catch (_: Exception) {
-                null
-            } catch (_: OutOfMemoryError) {
-                null
-            } finally {
-                runCatching { retriever.release() }
+        frameProbes.withPermit {
+            withContext(Dispatchers.IO) {
+                val media = File(mediaDir, "${entry.msgId}-${sanitizeFileName(entry.name)}")
+                val retriever = MediaMetadataRetriever()
+                try {
+                    if (media.exists()) {
+                        retriever.setDataSource(media.absolutePath)
+                    } else {
+                        retriever.setDataSource(TelegramVideoSource(entry))
+                    }
+                    // A scaled frame, not a full 4K one: a full-size bitmap is tens of MB and
+                    // an OOM would take the whole app down (this runs in the UI's thumbnail).
+                    val frame = retriever.scaledFrame(THUMB_MAX_SIDE)
+                        ?: return@withContext null
+                    target.parentFile?.mkdirs()
+                    FileOutputStream(target).use { frame.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+                    frame.recycle()
+                    _cacheSize.update { it + target.length() }
+                    target
+                } catch (_: Exception) {
+                    null
+                } catch (_: OutOfMemoryError) {
+                    null
+                } finally {
+                    runCatching { retriever.release() }
+                }
             }
         }
+
+    /**
+     * A video in Telegram as the frame grabber sees it: ranged reads in blocks, stopping after
+     * [FRAME_PROBE_BUDGET] so an awkward file never turns a thumbnail into a full download.
+     */
+    private inner class TelegramVideoSource(private val entry: DriveEntry) : MediaDataSource() {
+        private val total = if (entry.size > 0) entry.size else entry.totalPartSize()
+        private var block = ByteArray(0)
+        private var blockStart = 0L
+        private var fetched = 0L
+
+        override fun getSize(): Long = total
+
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (position >= total) return -1
+            if (size == 0) return 0
+            if (position < blockStart || position >= blockStart + block.size) {
+                if (fetched >= FRAME_PROBE_BUDGET) return -1
+                val want = minOf(maxOf(size.toLong(), FRAME_PROBE_BLOCK), total - position)
+                block = runBlocking { readRange(entry.id, position, want) }
+                blockStart = position
+                fetched += block.size
+                if (block.isEmpty()) return -1
+            }
+            val from = (position - blockStart).toInt()
+            val count = minOf(size, block.size - from)
+            System.arraycopy(block, from, buffer, offset, count)
+            return count
+        }
+
+        override fun close() {
+            block = ByteArray(0)
+        }
+    }
 
     // ── Deleting ──────────────────────────────────────────────────────────────────────────
 
@@ -1011,6 +1052,9 @@ class TeleDriveRepository @Inject constructor(
         /** Telegram refuses files over 2 GB; each part stays under 1.9 GB. */
         const val MAX_PART_BYTES = 1900L * 1024 * 1024
 
+        private const val COVER_ATTEMPTS = 3
+        private const val FRAME_PROBE_BLOCK = 512L * 1024
+        private const val FRAME_PROBE_BUDGET = 24L * 1024 * 1024
         private const val THUMB_MAX_SIDE = 320
         private const val THUMB_QUALITY = 80
         private const val RANGE_BUFFER = 1L shl 20

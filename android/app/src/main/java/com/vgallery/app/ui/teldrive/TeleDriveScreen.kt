@@ -1,5 +1,8 @@
 package com.vgallery.app.ui.teldrive
 
+import com.vgallery.app.data.telegram.folderChildrenOfKind
+import com.vgallery.app.data.gallery.HomeTab
+import com.vgallery.app.ui.gallery.HomeTabs
 import com.vgallery.app.ui.gallery.AlbumCard
 import com.vgallery.app.data.gallery.DeviceAlbum
 import com.vgallery.app.ui.theme.SoftShape
@@ -274,7 +277,7 @@ fun TeleDriveScreen(
                     },
                     actions = {
                         TextButton(onClick = {
-                            pickedFolders = folderChildren(index, folder).toSet()
+                            pickedFolders = folderChildrenOfKind(index, folder, tab.kind).toSet()
                             pickedIds = viewModel.entries(folder, tab.kind, tagId).mapTo(HashSet()) { it.id }
                         }) { Text("Select all", color = TextPrimary, fontSize = 13.sp) }
                         IconButton(onClick = { confirmBulkDelete = true }) {
@@ -356,9 +359,15 @@ fun TeleDriveScreen(
                 )
             } else {
                 // Account, sign out and cache live in Settings; this screen is just the library.
-                TabRow(selected = tab, onSelect = { tab = it; tagId = null })
-                Spacer(Modifier.height(8.dp))
-                Breadcrumbs(folder = folder, onOpen = { folder = it })
+                // The very same Photos / Videos bar as the Local tab.
+                HomeTabs(
+                    selected = HomeTab.entries[tab.ordinal],
+                    onSelect = { tab = TeleDriveTab.entries[it.ordinal]; tagId = null },
+                )
+                if (folder != "/") {
+                    Spacer(Modifier.height(8.dp))
+                    Breadcrumbs(folder = folder, onOpen = { folder = it })
+                }
                 TagChips(
                     tags = index.tags.filter { !it.deleted },
                     selected = tagId,
@@ -388,13 +397,13 @@ fun TeleDriveScreen(
                 ) { location ->
                     // One list, read once: the grid and the viewer must show exactly the same
                     // items (same folder, tab kind and tag filter, same order).
-                    val subfolders = folderChildren(index, location.folder)
+                    val subfolders = folderChildrenOfKind(index, location.folder, location.tab.kind)
                     val entries = viewModel.entries(location.folder, location.tab.kind, location.tagId)
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(6),
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         if (location.folder != "/") {
@@ -415,7 +424,7 @@ fun TeleDriveScreen(
                                     !it.deleted && (it.folder == path || it.folder.startsWith("$path/")) &&
                                         it.kind == location.tab.kind
                                 },
-                                cover = { viewModel.folderCover(path) },
+                                cover = { viewModel.folderCover(path, location.tab.kind) },
                                 cacheGeneration = cacheGeneration,
                                 selected = path in pickedFolders,
                                 modifier = motionAnimateItem(),
@@ -805,48 +814,6 @@ private fun AccountBar(name: String?, channel: String?, onSignOut: () -> Unit) {
 }
 
 @Composable
-private fun TabRow(selected: TeleDriveTab, onSelect: (TeleDriveTab) -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        TeleDriveTab.entries.forEach { tab ->
-            val active = tab == selected
-            val interactionSource = remember { MutableInteractionSource() }
-            val background by animateColorAsState(
-                targetValue = if (active) Violet500 else SurfaceElevated,
-                animationSpec = motionSpec(Motion.Standard),
-                label = "tabBackground",
-            )
-            val textColor by animateColorAsState(
-                targetValue = if (active) OnAccent else TextSecondary,
-                animationSpec = motionSpec(Motion.Standard),
-                label = "tabText",
-            )
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .pressScale(interactionSource, pressedScale = 0.97f)
-                    .background(background)
-                    .clickable(
-                        interactionSource = interactionSource,
-                        indication = LocalIndication.current,
-                    ) { onSelect(tab) }
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = tab.label,
-                    color = textColor,
-                    fontSize = 13.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun Breadcrumbs(folder: String, onOpen: (String) -> Unit) {
     Row(
         modifier = Modifier
@@ -1120,7 +1087,8 @@ private fun DriveFolderCard(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val coverFile by produceState<File?>(initialValue = null, path, cacheGeneration) { value = cover() }
+    val first = entries.minByOrNull { it.name.lowercase() }?.id
+    val coverFile by produceState<File?>(initialValue = null, path, first, cacheGeneration) { value = cover() }
     AlbumCard(
         album = DeviceAlbum(
             name = folderParts(path).lastOrNull() ?: path,

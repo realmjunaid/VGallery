@@ -129,8 +129,8 @@ class TeleDriveViewModel @Inject constructor(
         guardedThumbnail("thumb:${entry.id}") { repository.downloadThumbnail(entry.id) }
 
     /** Cover for a folder tile: the thumbnail of the first media inside it. */
-    suspend fun folderCover(folder: String): File? =
-        guardedThumbnail("cover:$folder") { repository.downloadFolderCover(folder) }
+    suspend fun folderCover(folder: String, kind: String? = null): File? =
+        guardedThumbnail("cover:$folder:$kind") { repository.downloadFolderCover(folder, kind) }
 
     private suspend fun guardedThumbnail(key: String, block: suspend () -> File?): File? =
         try {
