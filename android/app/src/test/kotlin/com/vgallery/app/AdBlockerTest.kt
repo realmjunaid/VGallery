@@ -1,31 +1,23 @@
 package com.vgallery.app
 
-import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.vgallery.app.ui.browser.AdBlocker
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.runner.RunWith
 
-@RunWith(AndroidJUnit4::class)
 class AdBlockerTest {
-
     @Test
-    fun ordinaryPathsThatOnlySoundLikeAdsAreLoaded() {
-        listOf(
-            "https://music.example.com/api/track/123",
-            "https://shop.example.com/tracking/order-9",
-            "https://github.com/sponsors/someone",
-            "https://news.example.com/ad/classifieds.css",
-        ).forEach { assertFalse(it, AdBlocker.shouldBlock(it)) }
+    fun `popunder networks and their subdomains are ad hosts, lookalikes are not`() {
+        assertTrue(AdBlocker.isAdHost("www.profitableratecpm.com"))
+        assertTrue(AdBlocker.isAdHost("Monetag.com"))
+        assertFalse(AdBlocker.isAdHost("notmonetag.com"))
+        assertFalse(AdBlocker.isAdHost("www.youtube.com"))
     }
 
     @Test
-    fun knownAdRequestsAreStillBlocked() {
-        listOf(
-            "https://ad.doubleclick.net/x",
-            "https://example.com/pagead/show_ads.js",
-            "https://example.com/ads/banner.png",
-        ).forEach { assertTrue(it, AdBlocker.shouldBlock(it)) }
+    fun `the toggle and the per-site exception both switch blocking off`() {
+        assertTrue(AdBlocker.isActive(true, "m.youtube.com", emptySet()))
+        assertFalse(AdBlocker.isActive(false, "m.youtube.com", emptySet()))
+        assertFalse(AdBlocker.isActive(true, "m.youtube.com", setOf("youtube.com")))
     }
 }

@@ -25,6 +25,19 @@ object AdBlocker {
         return BLOCKED_PATH_MARKERS.any { marker -> pathAndQuery.contains(marker) }
     }
 
+    /** Blocking applies unless it is off or the user allowed ads on this site. */
+    fun isActive(enabled: Boolean, pageHost: String?, exceptions: Set<String>): Boolean {
+        if (!enabled) return false
+        val page = pageHost?.lowercase(Locale.US)
+        return page.isNullOrBlank() || exceptions.none { page == it || page.endsWith(".$it") }
+    }
+
+    /** True when [host] is one of the known ad or popunder networks. */
+    fun isAdHost(host: String?): Boolean {
+        val name = host?.lowercase(Locale.US) ?: return false
+        return BLOCKED_SUFFIXES.any { name == it || name.endsWith(".$it") }
+    }
+
     fun emptyResponse(): WebResourceResponse =
         WebResourceResponse(
             "text/plain",
@@ -41,11 +54,8 @@ object AdBlocker {
         pageHost: String? = null,
         exceptions: Set<String> = emptySet(),
     ): WebResourceResponse? {
-        if (!enabled) return null
+        if (!isActive(enabled, pageHost, exceptions)) return null
         val page = pageHost?.lowercase(Locale.US)
-        if (!page.isNullOrBlank() && exceptions.any { page == it || page.endsWith(".$it") }) {
-            return null
-        }
         val url = request.url?.toString() ?: return null
         // Never block the main document of the page itself — only subresources / navigations
         // that match ad hosts or ad path markers.
@@ -56,7 +66,28 @@ object AdBlocker {
             }
             return null
         }
-        return if (shouldBlock(url)) emptyResponse() else null
+        val listed = FilterLists.engine?.blocks(url, page, typeOf(request)) == true
+        return if (listed || shouldBlock(url)) emptyResponse() else null
+    }
+
+    /** True when a window opening on [url] is a popup ad. */
+    fun isPopupAd(url: String, pageHost: String?): Boolean =
+        isAdHost(runCatching { android.net.Uri.parse(url).host }.getOrNull()) ||
+            FilterLists.engine?.blocks(url, pageHost, "popup") == true
+
+    /** The WebView does not say what a request is for; its Accept header and extension do. */
+    private fun typeOf(request: WebResourceRequest): String {
+        val accept = request.requestHeaders?.get("Accept").orEmpty()
+        val path = request.url?.path.orEmpty().lowercase(Locale.US)
+        return when {
+            accept.startsWith("image/") -> "image"
+            accept.startsWith("text/css") || path.endsWith(".css") -> "stylesheet"
+            accept.startsWith("text/html") -> "subdocument"
+            path.endsWith(".js") -> "script"
+            path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".m3u8") -> "media"
+            path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") -> "font"
+            else -> "xhr"
+        }
     }
 
     /** Obvious ad/tracker path fragments (checked on non-main-frame requests). */
@@ -129,6 +160,22 @@ object AdBlocker {
         "mgid.com",
         "popads.net",
         "popcash.net",
+        "popmyads.com",
+        "onclickads.net",
+        "onclicka.com",
+        "adcash.com",
+        "hilltopads.net",
+        "clickadu.com",
+        "trafficjunky.net",
+        "monetag.com",
+        "highperformanceformat.com",
+        "profitableratecpm.com",
+        "effectiveratecpm.com",
+        "revenuecpmgate.com",
+        "bidvertiser.com",
+        "evadav.com",
+        "richads.com",
+        "galaksion.com",
         "propellerads.com",
         "adsterra.com",
         "exoclick.com",

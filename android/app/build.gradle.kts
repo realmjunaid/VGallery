@@ -224,6 +224,8 @@ dependencies {
     implementation(libs.coil.gif)
     // Video frame thumbnails in the grid and the viewer's covers.
     implementation(libs.coil.video)
+    // Without it Coil 3 cannot load http(s) images (site logos on the new-tab shortcuts).
+    implementation(libs.coil.network)
 
     // Hilt
     implementation(libs.hilt.android)

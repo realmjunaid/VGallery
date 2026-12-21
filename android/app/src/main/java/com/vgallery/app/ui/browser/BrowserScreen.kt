@@ -1,5 +1,6 @@
 package com.vgallery.app.ui.browser
 
+import androidx.webkit.WebViewCompat
 import com.vgallery.app.ui.theme.SoftShape
 
 import com.vgallery.app.ui.theme.SurfaceVariant
@@ -202,15 +203,12 @@ private val OmniboxStroke: Color
 private val ChromeBlue: Color
     @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 
-/** Chrome-style long-press target for links / images / selected text / paste / the current page. */
+/** Chrome-style long-press target: a link or an image. Text is left to the WebView's selection. */
 internal data class LinkContextMenu(
     val url: String = "",
     val isImage: Boolean = false,
     val pageUrl: String = "",
     val linkText: String? = null,
-    val selectedText: String? = null,
-    /** True when the long-press landed on an editable field and the clipboard has text. */
-    val allowPaste: Boolean = false,
 )
 
 @Composable
@@ -1104,7 +1102,10 @@ fun BrowserScreen(
                                 request: WebResourceRequest,
                             ): Boolean {
                                 val u = request.url.toString()
-                                if (u.isNotBlank() && u != "about:blank") {
+                                // A tapped link can still open an ad network (popunder).
+                                val ad = uiState.adBlockEnabled &&
+                                    AdBlocker.isPopupAd(u, BrowserViewModel.hostOf(parentUrl))
+                                if (u.isNotBlank() && u != "about:blank" && !ad) {
                                     viewModel.newTabWithUrl(u)
                                 }
                                 return true
@@ -1397,133 +1398,28 @@ fun BrowserScreen(
         }
 
         linkContextMenu?.let { menu ->
-            AlertDialog(
-                onDismissRequest = { linkContextMenu = null },
-                title = {
-                    Text(
-                        text = menu.selectedText?.takeIf { it.isNotBlank() }
-                            ?: menu.linkText?.takeIf { it.isNotBlank() }
-                            ?: menu.url.takeIf { it.isNotBlank() }
-                            ?: if (menu.allowPaste) "Paste" else "Page",
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        fontSize = 14.sp,
+            LinkMenuSheet(
+                menu = menu,
+                onDismiss = { linkContextMenu = null },
+                onOpenInNewTab = {
+                    // Keep popup open — only open the link in a background tab.
+                    viewModel.newTabWithUrl(menu.url, switchToTab = uiState.popupSession == null)
+                    linkContextMenu = null
+                },
+                onDownload = {
+                    ensureDownloadNotifications()
+                    val cookies = CookieManager.getInstance().getCookie(menu.url)
+                        ?: CookieManager.getInstance().getCookie(menu.pageUrl)
+                    viewModel.promptDownload(
+                        url = menu.url,
+                        suggestedFileName = null,
+                        mimeType = if (menu.isImage) "image/*" else null,
+                        userAgent = webView?.settings?.userAgentString,
+                        contentDisposition = null,
+                        cookies = cookies,
+                        referer = menu.pageUrl,
                     )
-                },
-                text = {
-                    Column {
-                        if (menu.allowPaste) {
-                            TextButton(
-                                onClick = {
-                                    val target = popupWebView
-                                        ?.takeIf { uiState.popupSession != null }
-                                        ?: webView
-                                    if (target != null) {
-                                        pasteClipboardIntoFocusedField(target)
-                                        Toast.makeText(context, "Pasted", Toast.LENGTH_SHORT).show()
-                                    }
-                                    linkContextMenu = null
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Paste", modifier = Modifier.fillMaxWidth())
-                            }
-                        }
-                        if (!menu.selectedText.isNullOrBlank()) {
-                            TextButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("text", menu.selectedText))
-                                    Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
-                                    linkContextMenu = null
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Copy", modifier = Modifier.fillMaxWidth())
-                            }
-                        }
-                        if (menu.url.isNotBlank()) {
-                            TextButton(
-                                onClick = {
-                                    // Keep popup open — only open the link in a background tab.
-                                    viewModel.newTabWithUrl(menu.url, switchToTab = uiState.popupSession == null)
-                                    linkContextMenu = null
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Open in new tab", modifier = Modifier.fillMaxWidth())
-                            }
-                            TextButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("link", menu.url))
-                                    Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
-                                    linkContextMenu = null
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    if (menu.isImage) "Copy image address" else "Copy link",
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                            if (!menu.isImage && !menu.linkText.isNullOrBlank()) {
-                                TextButton(
-                                    onClick = {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("text", menu.linkText))
-                                        Toast.makeText(context, "Link text copied", Toast.LENGTH_SHORT).show()
-                                        linkContextMenu = null
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("Copy link text", modifier = Modifier.fillMaxWidth())
-                                }
-                            }
-                            TextButton(
-                                onClick = {
-                                    ensureDownloadNotifications()
-                                    val cookies = CookieManager.getInstance().getCookie(menu.url)
-                                        ?: CookieManager.getInstance().getCookie(menu.pageUrl)
-                                    viewModel.promptDownload(
-                                        url = menu.url,
-                                        suggestedFileName = null,
-                                        mimeType = if (menu.isImage) "image/*" else null,
-                                        userAgent = webView?.settings?.userAgentString,
-                                        contentDisposition = null,
-                                        cookies = cookies,
-                                        referer = menu.pageUrl,
-                                    )
-                                    linkContextMenu = null
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    if (menu.isImage) "Download image" else "Download link",
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                            TextButton(
-                                onClick = {
-                                    context.startActivitySafely(
-                                        Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, menu.url)
-                                        },
-                                    )
-                                    linkContextMenu = null
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Share link", modifier = Modifier.fillMaxWidth())
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { linkContextMenu = null }) {
-                        Text("Cancel")
-                    }
+                    linkContextMenu = null
                 },
             )
         }
@@ -3374,6 +3270,16 @@ internal fun createTabWebView(
         }
         setInitialScale(if (desktopSite) 100 else 0)
 
+        val blocking = { host: String? ->
+            AdBlocker.isActive(adBlockEnabledState.value, host, exceptionsState.value)
+        }
+        if (adBlockEnabledState.value) FilterLists.refresh(context)
+        addJavascriptInterface(AdBridge { blocking(it) }, AdBridge.NAME)
+        val atDocumentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        if (atDocumentStart) {
+            WebViewCompat.addDocumentStartJavaScript(this, AdScripts.PAGE, setOf("*"))
+        }
+
         webViewClient = object : WebViewClient() {
             private fun sniff(url: String?) {
                 val before = MediaGrabber.sniffedCount(tabId)
@@ -3411,6 +3317,9 @@ internal fun createTabWebView(
                 super.onPageStarted(view, url, favicon)
                 MediaGrabber.clearSniffed(tabId)
                 mainHandler.post { onMediaSniffed() }
+                // Also the daily chance to fetch newer filter lists.
+                if (adBlockEnabledState.value) FilterLists.refresh(view.context)
+                if (!atDocumentStart) view.evaluateJavascript(AdScripts.PAGE, null)
                 if (desktopSiteState.value) {
                     view.evaluateJavascript(BrowserViewModel.DESKTOP_MODE_JS, null)
                 }
@@ -3425,6 +3334,12 @@ internal fun createTabWebView(
                 request: WebResourceRequest,
             ): Boolean {
                 val u = request.url?.toString().orEmpty()
+                // A redirect to an ad network is dropped, so the current page stays put.
+                if (AdBlocker.isAdHost(request.url?.host) &&
+                    blocking(BrowserViewModel.hostOf(tabUrlProvider()))
+                ) {
+                    return true
+                }
                 return u.startsWith("magnet:", ignoreCase = true) || openExternalLink(view, request)
             }
 
@@ -3456,7 +3371,11 @@ internal fun createTabWebView(
                 isDialog: Boolean,
                 isUserGesture: Boolean,
                 resultMsg: Message,
-            ): Boolean = onCreateWindow(view.url.orEmpty(), resultMsg)
+            ): Boolean {
+                // A window nobody tapped for is a popup ad.
+                if (!isUserGesture && blocking(BrowserViewModel.hostOf(view.url.orEmpty()))) return false
+                return onCreateWindow(view.url.orEmpty(), resultMsg)
+            }
 
             override fun onShowFileChooser(
                 webView: WebView,
@@ -3512,7 +3431,7 @@ private fun Context.findActivity(): Activity? {
  * Launching an intent the device may have no app for throws ActivityNotFoundException and
  * takes the app down with it; a browser with no share target is not a crash.
  */
-private fun Context.startActivitySafely(intent: Intent) {
+internal fun Context.startActivitySafely(intent: Intent) {
     if (intent.resolveActivity(packageManager) == null) {
         Toast.makeText(this, "No app can open this", Toast.LENGTH_SHORT).show()
         return
@@ -3572,77 +3491,20 @@ private fun applyDesktopUserAgentMetadata(
 }
 
 /**
- * Returns false so the system WebView ActionMode (Paste / Select / Cut) can run on text fields.
- * Otherwise shows our Chrome-style link / paste menu.
+ * Chrome-like long-press. A link or image gets our menu (Open in new tab / Copy / Download /
+ * Share). Anything else returns false, so the WebView selects the text itself and shows the
+ * system Copy / Paste / Select all / Share / Web search bar.
  */
 private fun handleChromeLongClick(
     webView: WebView,
     onMenu: (LinkContextMenu) -> Unit,
 ): Boolean {
-    if (webView.hitTestResult.type == WebView.HitTestResult.EDIT_TEXT_TYPE) {
-        // Native paste/select for <input> / <textarea>.
-        return false
-    }
-    showChromeLinkContextMenu(webView, onMenu)
-    return true
-}
-
-/** Insert clipboard text at the caret of the focused page field. */
-private fun pasteClipboardIntoFocusedField(webView: WebView) {
-    val cm = webView.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    val text = cm.primaryClip
-        ?.takeIf { it.itemCount > 0 }
-        ?.getItemAt(0)
-        ?.coerceToText(webView.context)
-        ?.toString()
-        ?.takeIf { it.isNotEmpty() }
-        ?: return
-    val quoted = org.json.JSONObject.quote(text)
-    webView.evaluateJavascript(
-        """
-        (function(t){
-          try {
-            var el = document.activeElement;
-            if (!el) return false;
-            var tag = (el.tagName || '').toLowerCase();
-            var editable = tag === 'input' || tag === 'textarea' || !!el.isContentEditable;
-            if (!editable) return false;
-            if (typeof el.setRangeText === 'function') {
-              el.setRangeText(t, el.selectionStart || 0, el.selectionEnd || 0, 'end');
-            } else if (el.isContentEditable) {
-              document.execCommand('insertText', false, t);
-            } else {
-              var start = el.selectionStart || 0, end = el.selectionEnd || 0, v = el.value || '';
-              el.value = v.slice(0, start) + t + v.slice(end);
-              try { el.selectionStart = el.selectionEnd = start + t.length; } catch (e) {}
-            }
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            return true;
-          } catch (e) { return false; }
-        })($quoted)
-        """.trimIndent(),
-        null,
-    )
-}
-
-private fun clipboardHasText(context: Context): Boolean {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    val clip = cm.primaryClip ?: return false
-    if (clip.itemCount <= 0) return false
-    return !clip.getItemAt(0).coerceToText(context).isNullOrEmpty()
-}
-
-/**
- * Chrome-like long-press: resolve href/src via [WebView.requestFocusNodeHref], then surface
- * Open in new tab / Copy link / Paste / Download / Share. Plain text selection → Copy.
- */
-private fun showChromeLinkContextMenu(
-    webView: WebView,
-    onMenu: (LinkContextMenu) -> Unit,
-) {
     val pageUrl = webView.url.orEmpty()
     val hit = webView.hitTestResult
+    val isLinkHit = hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ||
+        hit.type == WebView.HitTestResult.IMAGE_TYPE
+    if (!isLinkHit) return false
     val msg = Handler(Looper.getMainLooper()).obtainMessage()
     webView.requestFocusNodeHref(msg)
     val data: Bundle = msg.data
@@ -3650,50 +3512,6 @@ private fun showChromeLinkContextMenu(
     val imageSrc = data.getString("src")?.takeIf { it.isNotBlank() }
     val linkText = data.getString("title")?.takeIf { it.isNotBlank() }
     val extra = hit.extra?.takeIf { it.isNotBlank() }
-    val canPaste = clipboardHasText(webView.context)
-
-    val isLinkHit = hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ||
-        hit.type == WebView.HitTestResult.IMAGE_TYPE
-
-    if (!isLinkHit) {
-        webView.evaluateJavascript(
-            """
-            (function(){
-              try {
-                var el = document.activeElement;
-                var tag = el ? (el.tagName || '').toLowerCase() : '';
-                var editable = !!el && (tag === 'input' || tag === 'textarea' || !!el.isContentEditable);
-                var selected = '';
-                try { selected = window.getSelection().toString() || ''; } catch (e) {}
-                return JSON.stringify({ editable: editable, selected: selected });
-              } catch (e) { return '{"editable":false,"selected":""}'; }
-            })()
-            """.trimIndent(),
-        ) { raw ->
-            val json = raw
-                ?.trim()
-                ?.removeSurrounding("\"")
-                ?.replace("\\\"", "\"")
-                ?.replace("\\\\", "\\")
-                ?.takeIf { it.isNotBlank() && it != "null" }
-            val parsed = runCatching { org.json.JSONObject(json ?: "{}") }.getOrNull()
-            val editable = parsed?.optBoolean("editable") == true
-            val selected = parsed?.optString("selected").orEmpty().takeIf { it.isNotBlank() }
-            when {
-                editable && canPaste ->
-                    onMenu(LinkContextMenu(pageUrl = pageUrl, allowPaste = true, selectedText = selected))
-                !selected.isNullOrBlank() ->
-                    onMenu(LinkContextMenu(pageUrl = pageUrl, selectedText = selected, allowPaste = false))
-                else -> {
-                    val current = pageUrl.takeIf { it.isNotBlank() && it != "about:blank" }
-                        ?: return@evaluateJavascript
-                    onMenu(LinkContextMenu(url = current, pageUrl = pageUrl))
-                }
-            }
-        }
-        return
-    }
 
     val (url, isImage) = when (hit.type) {
         WebView.HitTestResult.SRC_ANCHOR_TYPE ->
@@ -3710,14 +3528,14 @@ private fun showChromeLinkContextMenu(
         }
         else -> null to false
     }
-    if (url.isNullOrBlank()) return
-    if (url.startsWith("javascript:", ignoreCase = true)) return
+    if (url.isNullOrBlank()) return true
+    if (url.startsWith("javascript:", ignoreCase = true)) return true
     val absolute = when {
         url.startsWith("http://", ignoreCase = true) ||
             url.startsWith("https://", ignoreCase = true) ||
             url.startsWith("blob:", ignoreCase = true) ||
             url.startsWith("data:", ignoreCase = true) -> url
-        else -> runCatching { java.net.URI(pageUrl).resolve(url).toString() }.getOrNull() ?: return
+        else -> runCatching { java.net.URI(pageUrl).resolve(url).toString() }.getOrNull() ?: return true
     }
     onMenu(
         LinkContextMenu(
@@ -3727,6 +3545,7 @@ private fun showChromeLinkContextMenu(
             linkText = linkText,
         ),
     )
+    return true
 }
 
 /** Scaled JPEG snapshot of a tab WebView for the Chrome-style switcher cards. */
