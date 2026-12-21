@@ -7,7 +7,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
   <a href="https://github.com/realmjunaid/VGallery/releases/latest">
     <img src="https://img.shields.io/badge/Download-Android_APK-7C3AED?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK">
   </a>
-  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.5.2">
+  <a href="https://github.com/realmjunaid/VGallery/releases/tag/v1.5.3">
     <img src="https://img.shields.io/badge/Download-Windows_Setup-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer">
   </a>
 </p>
@@ -15,7 +15,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 <p>
   <img src="https://img.shields.io/badge/Android-9.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 9.0+">
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/Android-1.5.2-7C3AED" alt="Android 1.5.2">
+  <img src="https://img.shields.io/badge/Android-1.5.3-7C3AED" alt="Android 1.5.3">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License">
   <img src="https://img.shields.io/badge/Offline-First-22c55e" alt="Offline First">
 </p>
@@ -34,7 +34,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 - **Themes** — System / Dark / Light + accent colours + pure black AMOLED.
 - **Private by design** — nothing leaves your device. No ads, no analytics.
 
-## 📱 Android highlights (1.5.2)
+## 📱 Android highlights (1.5.3)
 
 ### Gallery
 - Edge-to-edge glass chrome (no double status-bar gap)
@@ -65,8 +65,8 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 ## 📥 Download & Install
 
 ### Android
-1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.5.2**)
-2. Download `vgallery_v1.5.2-arm64-v8a-release.apk` (or the `armeabi-v7a` one for older phones)
+1. Go to the [latest release](https://github.com/realmjunaid/VGallery/releases/latest) (current: **v1.5.3**)
+2. Download `vgallery_v1.5.3-arm64-v8a-release.apk` (or the `armeabi-v7a` one for older phones)
 3. Install and allow photo access (and notifications if you want download progress in the shade). Requires **Android 9+**.
 
 ### Windows
@@ -74,7 +74,7 @@ VGallery is a free, **offline-first** photo & video gallery for **Android** and 
 
 Download `VGallery_1.5.2_x64-setup.exe`, run it, and VGallery opens. Requires **Windows 10/11** with WebView2 (already on most systems).
 
-> **Note:** Both platforms are at version **1.5.2** — TeleDrive has multi-select permanent delete, and on Android its folders and full view now match the Local tab. 1.5.1 before it: TeleDrive photos open full-screen in the same reels viewer as local files, tabs keep their scroll position, cards and buttons get a light rounded corner, folders sync from the phone with their names, video seeking is swipe-only. 1.5.0 before it: TeleDrive sync is fixed (one shared channel, new files from the other device appear within seconds and play), the browser gained search-engine choice, tab restore and more (Windows: find in page, zoom, reader view, mobile site, save images and videos), and Android Settings shows every section again.
+> **Note:** Android is at **1.5.3** (Windows stays at 1.5.2, nothing changed there) — Android TeleDrive now shows folder covers and video thumbnails and uses the same Photos/Videos bar as Local. 1.5.2 before it: TeleDrive has multi-select permanent delete, and on Android its folders and full view now match the Local tab. 1.5.1 before it: TeleDrive photos open full-screen in the same reels viewer as local files, tabs keep their scroll position, cards and buttons get a light rounded corner, folders sync from the phone with their names, video seeking is swipe-only. 1.5.0 before it: TeleDrive sync is fixed (one shared channel, new files from the other device appear within seconds and play), the browser gained search-engine choice, tab restore and more (Windows: find in page, zoom, reader view, mobile site, save images and videos), and Android Settings shows every section again.
 
 If you prefer a portable build or the source, build it yourself (see below).
 
@@ -117,7 +117,7 @@ The installer will be in:
 cd android
 ./gradlew :app:assembleRelease
 ```
-APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.5.2-arm64-v8a-release.apk`).
+APK will be in `android/app/build/outputs/apk/release/` (e.g. `vgallery_v1.5.3-arm64-v8a-release.apk`).
 
 ## 📄 License
 
