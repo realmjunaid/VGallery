@@ -226,6 +226,7 @@ fun MainScaffold(
                     )
                     MainDestination.TELEDRIVE -> TeleDriveScreen(
                         onBack = {},
+                        onViewerChromeVisible = { showBottomBar = it },
                         onOpenSettings = onSettingsClick,
                     )
                     else -> Unit

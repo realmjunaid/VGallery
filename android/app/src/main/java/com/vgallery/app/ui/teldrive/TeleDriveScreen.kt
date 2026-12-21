@@ -1,5 +1,15 @@
 package com.vgallery.app.ui.teldrive
 
+import com.vgallery.app.ui.gallery.AlbumCard
+import com.vgallery.app.data.gallery.DeviceAlbum
+import com.vgallery.app.ui.theme.SoftShape
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.activity.compose.BackHandler
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -158,6 +168,7 @@ fun TeleDriveScreen(
     onBack: () -> Unit,
     onOpenSettings: () -> Unit = {},
     viewModel: TeleDriveViewModel = hiltViewModel(),
+    onViewerChromeVisible: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val auth by viewModel.authState.collectAsStateWithLifecycle()
@@ -174,6 +185,13 @@ fun TeleDriveScreen(
     var folder by rememberSaveable { mutableStateOf("/") }
     var tagId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<DriveEntry?>(null) }
+    // Multi-select: started by a long press; cleared when the grid being looked at changes.
+    var pickedIds by remember(tab, folder, tagId) { mutableStateOf(emptySet<String>()) }
+    var pickedFolders by remember(tab, folder, tagId) { mutableStateOf(emptySet<String>()) }
+    var confirmBulkDelete by remember { mutableStateOf(false) }
+    val selecting = pickedIds.isNotEmpty() || pickedFolders.isNotEmpty()
+    fun clearSelection() { pickedIds = emptySet(); pickedFolders = emptySet() }
+    BackHandler(enabled = selecting) { clearSelection() }
     var confirmClearCache by remember { mutableStateOf(false) }
     // The in-app viewer overlay: the tapped entry's id (so a reshuffled list or a restored
     // process still opens that entry), or null when closed. Saved across rotations.
@@ -234,11 +252,39 @@ fun TeleDriveScreen(
         }
     }
 
+    Box(Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = Black,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopAppBar(
+            if (selecting) {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = "${pickedIds.size + pickedFolders.size} selected",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary,
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = { clearSelection() }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Cancel selection", tint = TextPrimary)
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = {
+                            pickedFolders = folderChildren(index, folder).toSet()
+                            pickedIds = viewModel.entries(folder, tab.kind, tagId).mapTo(HashSet()) { it.id }
+                        }) { Text("Select all", color = TextPrimary, fontSize = 13.sp) }
+                        IconButton(onClick = { confirmBulkDelete = true }) {
+                            Icon(Icons.Outlined.Delete, contentDescription = "Delete selected", tint = ErrorRed)
+                        }
+                    },
+                    windowInsets = WindowInsets.statusBars,
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                )
+            } else TopAppBar(
                 title = {
                     Text(
                         text = "TeleDrive",
@@ -345,14 +391,14 @@ fun TeleDriveScreen(
                     val subfolders = folderChildren(index, location.folder)
                     val entries = viewModel.entries(location.folder, location.tab.kind, location.tagId)
                     LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 104.dp),
+                        columns = GridCells.Fixed(6),
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         if (location.folder != "/") {
-                            item(key = "up") {
+                            item(key = "up", span = { GridItemSpan(2) }) {
                                 FolderTile(
                                     name = "Up",
                                     icon = Icons.AutoMirrored.Outlined.ArrowBack,
@@ -362,21 +408,39 @@ fun TeleDriveScreen(
                                 }
                             }
                         }
-                        items(subfolders, key = { "folder:$it" }) { path ->
-                            FolderTile(
-                                name = folderParts(path).lastOrNull() ?: path,
+                        items(subfolders, key = { "folder:$it" }, span = { GridItemSpan(3) }) { path ->
+                            DriveFolderCard(
+                                path = path,
+                                entries = index.entries.filter {
+                                    !it.deleted && (it.folder == path || it.folder.startsWith("$path/")) &&
+                                        it.kind == location.tab.kind
+                                },
                                 cover = { viewModel.folderCover(path) },
                                 cacheGeneration = cacheGeneration,
+                                selected = path in pickedFolders,
                                 modifier = motionAnimateItem(),
-                            ) { folder = path }
+                                onClick = {
+                                    if (!selecting) folder = path
+                                    else pickedFolders =
+                                        if (path in pickedFolders) pickedFolders - path else pickedFolders + path
+                                },
+                                onLongClick = { pickedFolders = pickedFolders + path },
+                            )
                         }
-                        items(entries, key = { it.id }) { entry ->
+                        items(entries, key = { it.id }, span = { GridItemSpan(2) }) { entry ->
                             MediaTile(
                                 entry = entry,
                                 cacheGeneration = cacheGeneration,
                                 thumbnail = { viewModel.thumbnail(entry) },
                                 modifier = motionAnimateItem(),
+                                selecting = selecting,
+                                selected = entry.id in pickedIds,
+                                onLongClick = { pickedIds = pickedIds + entry.id },
                                 onOpen = {
+                                    if (selecting) {
+                                        pickedIds =
+                                            if (entry.id in pickedIds) pickedIds - entry.id else pickedIds + entry.id
+                                    } else
                                     // Photos and videos open the in-app viewer over the grid;
                                     // everything else keeps the download + system chooser path.
                                     if (entry.kind == "image" || entry.kind == "video") {
@@ -397,6 +461,37 @@ fun TeleDriveScreen(
                 }
             }
         }
+    }
+
+    if (confirmBulkDelete) {
+        val count = pickedIds.size + pickedFolders.size
+        AlertDialog(
+            onDismissRequest = { confirmBulkDelete = false },
+            containerColor = SurfaceVariant,
+            title = { Text("Delete $count selected permanently?", color = TextPrimary) },
+            text = {
+                Text(
+                    (if (pickedFolders.isNotEmpty()) {
+                        "Folders are deleted with everything inside them, photos and videos. "
+                    } else {
+                        ""
+                    }) + "The files are removed from the Telegram channel too. This cannot be undone.",
+                    color = TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteSelection(pickedIds, pickedFolders)
+                    clearSelection()
+                    confirmBulkDelete = false
+                }) { Text("Delete", color = ErrorRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBulkDelete = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+        )
     }
 
     deleteTarget?.let { entry ->
@@ -457,14 +552,21 @@ fun TeleDriveScreen(
     // The in-app viewer over the grid: exactly the list the grid shows (current folder, tab
     // kind and tag filter, in grid order), starting at the tapped entry. An entry that is gone
     // from the index opens an empty viewer that reports it and closes.
-    viewerEntryId?.let { entryId ->
+    viewerEntryId?.let { openId ->
         val viewerEntries = viewModel.entries(folder, tab.kind, tagId)
-        val start = viewerEntries.indexOfFirst { it.id == entryId }
-        TeleDriveViewer(
-            entries = if (start >= 0) viewerEntries else emptyList(),
-            startIndex = start.coerceAtLeast(0),
-            onDismiss = { viewerEntryId = null },
-        )
+        if (viewerEntries.none { it.id == openId } && viewerEntries.isEmpty()) {
+            viewerEntryId = null
+        } else {
+            TeleDriveFeed(
+                viewModel = viewModel,
+                entries = viewerEntries,
+                startId = openId,
+                title = folderParts(folder).lastOrNull() ?: "TeleDrive",
+                onDismiss = { viewerEntryId = null },
+                onChromeVisibleChange = onViewerChromeVisible,
+            )
+        }
+    }
     }
 }
 
@@ -831,6 +933,7 @@ private fun Chip(label: String, active: Boolean, onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MediaTile(
     entry: DriveEntry,
@@ -839,6 +942,9 @@ private fun MediaTile(
     onOpen: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    selecting: Boolean = false,
+    selected: Boolean = false,
+    onLongClick: () -> Unit = {},
 ) {
     // Keyed on the cache generation too: after Clear cache every tile downloads again.
     val thumb by produceState<File?>(
@@ -872,10 +978,11 @@ private fun MediaTile(
                 )
             }
             Box(
-                Modifier.matchParentSize().clickable(
+                Modifier.matchParentSize().combinedClickable(
                     interactionSource = interactionSource,
                     indication = LocalIndication.current,
                     onClick = onOpen,
+                    onLongClick = onLongClick,
                 )
             )
             if (entry.kind == "video") {
@@ -893,13 +1000,16 @@ private fun MediaTile(
                     )
                 }
             }
-            IconButton(onClick = onDelete, modifier = Modifier.align(Alignment.TopEnd).size(32.dp)) {
-                Icon(
-                    Icons.Outlined.MoreVert,
-                    contentDescription = "More",
-                    tint = TextPrimary,
-                    modifier = Modifier.size(16.dp),
-                )
+            if (selected) SelectedMark()
+            if (!selecting) {
+                IconButton(onClick = onDelete, modifier = Modifier.align(Alignment.TopEnd).size(32.dp)) {
+                    Icon(
+                        Icons.Outlined.MoreVert,
+                        contentDescription = "More",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
         }
         Text(
@@ -914,6 +1024,7 @@ private fun MediaTile(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FolderTile(
     name: String,
@@ -921,6 +1032,8 @@ private fun FolderTile(
     cover: (suspend () -> File?)? = null,
     cacheGeneration: Int = 0,
     modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val coverFile by produceState<File?>(
@@ -933,10 +1046,11 @@ private fun FolderTile(
         modifier
             .fillMaxWidth()
             .pressScale(interactionSource, pressedScale = 0.97f)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
                 onClick = onClick,
+                onLongClick = onLongClick,
             )
     ) {
         Box(
@@ -963,6 +1077,7 @@ private fun FolderTile(
             } else {
                 Icon(icon, contentDescription = null, tint = Violet400, modifier = Modifier.size(32.dp))
             }
+            if (selected) SelectedMark()
         }
         Text(
             text = name,
@@ -974,6 +1089,51 @@ private fun FolderTile(
         )
         Text("Folder", color = TextMuted, fontSize = 10.sp)
     }
+}
+
+/** The overlay of a picked tile: a dim wash, a ring and a check in the corner. */
+@Composable
+private fun BoxScope.SelectedMark() {
+    Box(
+        Modifier
+            .matchParentSize()
+            .background(Color.Black.copy(alpha = 0.35f))
+            .border(2.dp, Violet500, SoftShape)
+    )
+    Icon(
+        Icons.Filled.CheckCircle,
+        contentDescription = "Selected",
+        tint = Color.White,
+        modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(20.dp),
+    )
+}
+
+/** A TeleDrive folder drawn with the Local tab's folder card. */
+@Composable
+private fun DriveFolderCard(
+    path: String,
+    entries: List<DriveEntry>,
+    cover: suspend () -> File?,
+    cacheGeneration: Int,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val coverFile by produceState<File?>(initialValue = null, path, cacheGeneration) { value = cover() }
+    AlbumCard(
+        album = DeviceAlbum(
+            name = folderParts(path).lastOrNull() ?: path,
+            count = entries.size,
+            coverUri = coverFile?.let { Uri.fromFile(it) } ?: Uri.EMPTY,
+            sizeBytes = entries.sumOf { it.size },
+        ),
+        isNew = false,
+        isSelected = selected,
+        onAlbumClick = { onClick() },
+        onAlbumLongClick = { onLongClick() },
+        modifier = modifier,
+    )
 }
 
 @Composable

@@ -1712,17 +1712,17 @@ pub async fn tg_index_save(app: AppHandle, index: DriveIndex) -> Result<DriveInd
 async fn delete_channel_messages(client: &Client, peer: PeerRef, ids: Vec<i32>) -> Result<(), String> {
     use grammers_client::tl;
 
-    if ids.is_empty() {
-        return Ok(());
+    // Telegram accepts at most 100 ids per request.
+    for batch in ids.chunks(100) {
+        client
+            .invoke(&tl::functions::channels::DeleteMessages {
+                channel: peer.clone().into(),
+                id: batch.to_vec(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
     }
-    client
-        .invoke(&tl::functions::channels::DeleteMessages {
-            channel: peer.into(),
-            id: ids,
-        })
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,21 +2309,33 @@ pub async fn tg_thumb(app: AppHandle, id: String) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// Marks entries deleted and removes their messages from the channel.
-#[tauri::command]
-pub async fn tg_delete(app: AppHandle, ids: Vec<String>) -> Result<DriveIndex, String> {
-    let client = authorized_client(&app).await?;
-    let (peer, _) = ensure_channel(&app).await?;
-    // The tombstone write must be atomic with reading the index, or a
-    // concurrent save could resurrect the entry.
-    let state = app.state::<TelegramState>();
-    let guard = state.index_lock.lock().await;
-    let mut index = read_local_index(&app);
+/// Tombstones the picked entries and folders (with every subfolder and file
+/// inside them). Returns the part message ids and the thumbnail ids of what was
+/// deleted; thumbnails may still be shared with a live entry.
+fn tombstone_selection(
+    index: &mut DriveIndex,
+    ids: &[String],
+    folders: &[String],
+    now: i64,
+) -> (Vec<i32>, Vec<i32>) {
+    let clean = |path: &str| format!("/{}", path.trim_matches('/'));
+    // The root is not a folder that can be deleted.
+    let roots: Vec<String> = folders.iter().map(|f| clean(f)).filter(|f| f != "/").collect();
+    let inside = |path: &str| {
+        let path = clean(path);
+        roots
+            .iter()
+            .any(|root| path == *root || path.starts_with(&format!("{root}/")))
+    };
     let mut messages = Vec::new();
     let mut thumbs = Vec::new();
-    for entry in index.entries.iter_mut().filter(|e| ids.contains(&e.id) && !e.deleted) {
+    for entry in index
+        .entries
+        .iter_mut()
+        .filter(|e| !e.deleted && (ids.contains(&e.id) || inside(&e.folder)))
+    {
         entry.deleted = true;
-        entry.modified_at = now_ms();
+        entry.modified_at = now;
         for part in entry.part_list() {
             messages.push(part.msg_id);
         }
@@ -2331,7 +2343,43 @@ pub async fn tg_delete(app: AppHandle, ids: Vec<String>) -> Result<DriveIndex, S
             thumbs.push(thumb);
         }
     }
-    if messages.is_empty() && thumbs.is_empty() {
+    for folder in index.folders.iter_mut().filter(|f| !f.deleted && inside(&f.path)) {
+        folder.deleted = true;
+        folder.modified_at = now;
+    }
+    // A folder known only from its files has no record: add a tombstone, so a
+    // record another device holds cannot bring the folder back.
+    for root in &roots {
+        if !index.folders.iter().any(|f| clean(&f.path) == *root) {
+            index.folders.push(DriveFolder {
+                path: root.clone(),
+                created_at: now,
+                modified_at: now,
+                deleted: true,
+            });
+        }
+    }
+    (messages, thumbs)
+}
+
+/// Marks entries and folders deleted and removes their messages from the channel.
+#[tauri::command]
+pub async fn tg_delete(
+    app: AppHandle,
+    ids: Vec<String>,
+    folders: Option<Vec<String>>,
+) -> Result<DriveIndex, String> {
+    let client = authorized_client(&app).await?;
+    let (peer, _) = ensure_channel(&app).await?;
+    let folders = folders.unwrap_or_default();
+    // The tombstone write must be atomic with reading the index, or a
+    // concurrent save could resurrect the entry. An upload that finishes later
+    // merges this cache into its own copy, where the newer tombstone wins.
+    let state = app.state::<TelegramState>();
+    let guard = state.index_lock.lock().await;
+    let mut index = read_local_index(&app);
+    let (mut messages, thumbs) = tombstone_selection(&mut index, &ids, &folders, now_ms());
+    if messages.is_empty() && thumbs.is_empty() && folders.is_empty() {
         return Ok(index);
     }
     // Save the tombstones before deleting, so a failed save never leaves
@@ -2340,7 +2388,11 @@ pub async fn tg_delete(app: AppHandle, ids: Vec<String>) -> Result<DriveIndex, S
     messages.extend(unreferenced_thumb_ids(&saved, thumbs));
     // The index is saved; the media deletes need no lock.
     drop(guard);
-    delete_channel_messages(&client, peer, messages).await?;
+    delete_channel_messages(&client, peer, messages)
+        .await
+        .map_err(|e| {
+            format!("Removed from TeleDrive, but Telegram did not delete the channel messages: {e}")
+        })?;
     Ok(saved)
 }
 
@@ -2871,6 +2923,59 @@ mod tests {
         };
         // 5 is still used by a live entry; 6 is only used by a tombstone.
         assert_eq!(unreferenced_thumb_ids(&index, vec![5, 6, 6, 7]), vec![6, 7]);
+    }
+
+    #[test]
+    fn deleting_a_folder_tombstones_its_whole_subtree_and_survives_a_stale_save() {
+        let entry = |id: &str, folder: &str, msg: i32| -> DriveEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "folder": folder, "name": id, "mime": "image/jpeg", "kind": "image",
+                "size": 1, "msgId": msg, "createdAt": 1, "modifiedAt": 1, "deleted": false,
+            }))
+            .unwrap()
+        };
+        let folder = |path: &str| DriveFolder {
+            path: path.into(),
+            created_at: 1,
+            modified_at: 1,
+            deleted: false,
+        };
+        let stale = DriveIndex {
+            version: 1,
+            entries: vec![
+                entry("a", "/trip", 1),
+                entry("b", "/trip/day1", 2),
+                entry("c", "/trips", 3),
+                entry("d", "/", 4),
+                entry("e", "/", 5),
+            ],
+            folders: vec![folder("/trip"), folder("/trip/day1"), folder("/trips")],
+            ..Default::default()
+        };
+        let mut index = stale.clone();
+        let now = now_ms();
+        let (mut messages, _) =
+            tombstone_selection(&mut index, &["d".into()], &["/trip".into(), "/".into()], now);
+        messages.sort_unstable();
+        assert_eq!(messages, vec![1, 2, 4]);
+
+        // An upload that started before the delete saves its old copy afterwards.
+        let merged = merge_index(index, stale);
+        let mut alive: Vec<&str> = merged
+            .entries
+            .iter()
+            .filter(|e| !e.deleted)
+            .map(|e| e.id.as_str())
+            .collect();
+        alive.sort_unstable();
+        assert_eq!(alive, vec!["c", "e"]);
+        let folders: Vec<&str> = merged
+            .folders
+            .iter()
+            .filter(|f| !f.deleted)
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(folders, vec!["/trips"]);
     }
 
     #[test]

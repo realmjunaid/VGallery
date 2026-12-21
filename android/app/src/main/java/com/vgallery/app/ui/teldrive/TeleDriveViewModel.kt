@@ -38,7 +38,17 @@ sealed interface TeleDriveEvent {
 class TeleDriveViewModel @Inject constructor(
     private val repository: TeleDriveRepository,
     private val client: TelegramClient,
+    appPreferences: com.vgallery.app.data.preferences.AppPreferences,
 ) : ViewModel() {
+
+    val settings = appPreferences.settings
+
+    /** A player that streams `teldrive://` items straight from Telegram. */
+    fun newPlayer(context: android.content.Context) =
+        com.vgallery.app.data.telegram.buildTeleDrivePlayer(context, repository)
+
+    /** The whole file, downloaded once and cached (GIF playback and sharing need a file). */
+    suspend fun file(entryId: String): File = repository.downloadFile(entryId)
 
     val authState: StateFlow<TelegramClient.AuthState> = client.authState
     val accountName: StateFlow<String?> = client.accountName
@@ -209,6 +219,13 @@ class TeleDriveViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching { repository.deleteEntries(listOf(entry.id)) }
                 .onFailure { _error.value = it.message ?: "Could not delete the file" }
+        }
+    }
+
+    fun deleteSelection(ids: Set<String>, folders: Set<String>) {
+        viewModelScope.launch {
+            runCatching { repository.deleteItems(ids, folders) }
+                .onFailure { _error.value = it.message ?: "Could not delete the selection" }
         }
     }
 

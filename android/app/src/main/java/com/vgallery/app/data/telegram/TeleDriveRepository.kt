@@ -338,7 +338,9 @@ class TeleDriveRepository @Inject constructor(
      */
     suspend fun saveIndex(index: DriveIndex): DriveIndex = indexMutex.withLock {
         val chat = ensureChannel()
-        var next = index
+        // Merged with the library as it is now, so a delete made while an upload batch was
+        // running is not undone by that batch's final save.
+        var next = mergeIndex(index, _index.value)
         var mergedRev = 0L
         for (message in client.indexMessages(chat, INDEX_FILE_NAME, INDEX_MESSAGES_TO_MERGE)) {
             // Its content is already in the local index: download it only once per session.
@@ -821,32 +823,34 @@ class TeleDriveRepository @Inject constructor(
     // ── Deleting ──────────────────────────────────────────────────────────────────────────
 
     /** Tombstones entries, then removes every part message and the thumbnail from Telegram. */
-    suspend fun deleteEntries(ids: List<String>): DriveIndex {
-        if (ids.isEmpty()) return _index.value
+    suspend fun deleteEntries(ids: List<String>): DriveIndex = deleteItems(ids.toSet(), emptySet())
+
+    /**
+     * Permanently deletes files and whole folders: tombstones in the index, then the Telegram
+     * messages themselves (every part and thumbnail), for everyone.
+     */
+    suspend fun deleteItems(ids: Set<String>, folderPaths: Set<String>): DriveIndex {
+        if (ids.isEmpty() && folderPaths.isEmpty()) return _index.value
         val chat = ensureChannel()
-        var index = loadIndex()
-        val now = System.currentTimeMillis()
-        val messageIds = mutableListOf<Long>()
-        index = index.copy(
-            entries = index.entries.map { entry ->
-                if (entry.id in ids && !entry.deleted) {
-                    // The index holds server ids; TDLib's requests need its shifted ids.
-                    entry.effectiveParts().forEach { part ->
-                        runCatching { serverToTdlibId(part.msgId) }.getOrNull()?.let { messageIds += it }
-                    }
-                    entry.thumbMsgId?.let { thumb ->
-                        runCatching { serverToTdlibId(thumb) }.getOrNull()?.let { messageIds += it }
-                    }
-                    entry.copy(deleted = true, modifiedAt = now)
-                } else {
-                    entry
-                }
-            },
-        )
+        val (index, removed) = loadIndex().tombstone(ids, folderPaths)
+        // The index holds server ids; TDLib's requests need its shifted ids.
+        val messageIds = removed
+            .flatMap { entry -> entry.effectiveParts().map { it.msgId } + listOfNotNull(entry.thumbMsgId) }
+            .mapNotNull { runCatching { serverToTdlibId(it) }.getOrNull() }
+            .distinct()
         // Save first (the tombstone is what other devices merge), then drop the messages:
         // deleting before the index is safe would leave entries pointing at missing parts.
         val saved = saveIndex(index)
-        runCatching { client.deleteMessages(chat, messageIds.toLongArray()) }
+        var failure: Throwable? = null
+        messageIds.chunked(100).forEach { batch ->
+            runCatching { client.deleteMessages(chat, batch.toLongArray()) }
+                .onFailure { failure = failure ?: it }
+        }
+        failure?.let {
+            throw IllegalStateException(
+                "Removed from TeleDrive, but Telegram did not delete every message: ${it.message}", it,
+            )
+        }
         return saved
     }
 

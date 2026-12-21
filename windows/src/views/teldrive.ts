@@ -186,6 +186,133 @@ export async function renderTeleDrive(
   const lastChrome = new Map<string, string>();
   let tileSlot = 0;
 
+  // --- multi-select --------------------------------------------------------
+  let selectMode = false;
+  const selectedIds = new Set<string>();
+  const selectedFolders = new Set<string>();
+  /** The folder/tab/tag the selection was made in; leaving it drops the selection. */
+  let selectionView = "";
+  let holdTimer = 0;
+  /** Set by a long press, so the click that follows it does not toggle back. */
+  let holdFired = false;
+
+  function clearSelection(): void {
+    selectMode = false;
+    selectedIds.clear();
+    selectedFolders.clear();
+  }
+
+  function toggleSelected(set: Set<string>, key: string): void {
+    selectMode = true;
+    if (!set.delete(key)) set.add(key);
+    render();
+  }
+
+  /** Press-and-hold handlers that start a selection with the pressed tile. */
+  function holdProps(set: Set<string>, key: string): Record<string, unknown> {
+    let x = 0;
+    let y = 0;
+    const cancel = (): void => window.clearTimeout(holdTimer);
+    return {
+      onpointerdown: (event: PointerEvent) => {
+        cancel();
+        holdFired = false;
+        if (event.button !== 0 || selectMode) return;
+        x = event.clientX;
+        y = event.clientY;
+        holdTimer = window.setTimeout(() => {
+          holdFired = true;
+          if (!set.has(key)) toggleSelected(set, key);
+        }, 500);
+      },
+      onpointermove: (event: PointerEvent) => {
+        if (Math.hypot(event.clientX - x, event.clientY - y) > 8) cancel();
+      },
+      onpointerup: cancel,
+      onpointerleave: cancel,
+      onpointercancel: cancel,
+    };
+  }
+
+  /** Handles a tile click for selection; true when the click is used up. */
+  function selectionClick(event: MouseEvent, set: Set<string>, key: string): boolean {
+    if (holdFired) {
+      holdFired = false;
+      return true;
+    }
+    if (!selectMode && !event.ctrlKey && !event.metaKey) return false;
+    toggleSelected(set, key);
+    return true;
+  }
+
+  function renderSelectionBar(ids: string[], folders: string[]): HTMLElement {
+    const count = selectedIds.size + selectedFolders.size;
+    const button = (label: string, cls: string, onclick: () => void, disabled = false): HTMLElement =>
+      h("button", { class: `btn ${cls}`, type: "button", disabled, onclick }, label);
+    return h(
+      "div",
+      { class: "td-selection" },
+      h("strong", {}, `${count} selected`),
+      button("Select all", "btn-ghost", () => {
+        for (const id of ids) selectedIds.add(id);
+        for (const folder of folders) selectedFolders.add(folder);
+        render();
+      }),
+      button("Delete", "btn-danger", () => void deleteSelected(), count === 0),
+      button("Cancel", "btn-ghost", () => {
+        clearSelection();
+        render();
+      }),
+    );
+  }
+
+  async function deleteSelected(): Promise<void> {
+    const ids = [...selectedIds];
+    const folders = [...selectedFolders];
+    const count = ids.length + folders.length;
+    if (count === 0) return;
+    const ok = await askDialog({
+      title: `Delete ${count} item${count === 1 ? "" : "s"}?`,
+      body: h(
+        "p",
+        {},
+        "This permanently deletes them from TeleDrive and from the Telegram channel." +
+          (folders.length
+            ? " Selected folders are deleted with everything inside: all photos, videos and subfolders."
+            : ""),
+      ),
+      actions: [
+        { label: "Cancel", value: false },
+        { label: "Delete", value: true, danger: true, primary: true },
+      ],
+    });
+    if (!ok || !alive()) return;
+    clearSelection();
+    render();
+    // A poll must not overwrite the tombstoned index this returns.
+    pendingSaves += 1;
+    try {
+      cachedIndex = await telegramDelete(ids, folders);
+      toast("Deleted");
+    } catch (error) {
+      toast(String(error), "error");
+      // The tombstones may already be saved even though the call failed.
+      await refreshIndex().catch(() => undefined);
+    } finally {
+      pendingSaves = Math.max(0, pendingSaves - 1);
+    }
+    render();
+  }
+
+  const onSelectionKey = (event: KeyboardEvent): void => {
+    if (event.key !== "Escape" || !selectMode || !alive()) return;
+    // Escape belongs to an open dialog or viewer first.
+    if (document.querySelector('.modal-backdrop, .feed-overlay, [role="dialog"]')) return;
+    clearSelection();
+    render();
+  };
+  window.addEventListener("keydown", onSelectionKey);
+
   /** True when `value` differs from the last one seen for `key`. */
   function chromeChanged(key: string, value: string): boolean {
     const changed = lastChrome.get(key) !== value;
@@ -749,7 +876,22 @@ export async function renderTeleDrive(
       ...(tagChips ? [tagChips] : []),
     );
 
-    const grid = h("div", { class: "td-grid" });
+    const view = [currentFolder, subTab, tagFilter ?? ""].join("|");
+    if (view !== selectionView) {
+      selectionView = view;
+      clearSelection();
+    }
+    if (selectMode) {
+      const visibleIds = inFolder.map((entry) => entry.id);
+      // Drop what another device removed meanwhile.
+      for (const id of selectedIds) if (!visibleIds.includes(id)) selectedIds.delete(id);
+      for (const folder of selectedFolders) {
+        if (!subfolders.includes(folder)) selectedFolders.delete(folder);
+      }
+      wrap.append(renderSelectionBar(visibleIds, subfolders));
+    }
+
+    const grid = h("div", { class: `td-grid${selectMode ? " td-selecting" : ""}` });
     if (currentFolder !== "/") {
       const motion = tileMotion(`folder-up:${currentFolder}`);
       grid.append(
@@ -888,15 +1030,23 @@ export async function renderTeleDrive(
     return h(
       "button",
       {
-        class: `td-folder ${motion.class}`.trim(),
+        class: `td-folder ${motion.class}${selectedFolders.has(folder) ? " td-selected" : ""}`.trim(),
         style: motion.style,
         type: "button",
-        onclick: () => {
+        "aria-pressed": selectMode ? String(selectedFolders.has(folder)) : undefined,
+        ...holdProps(selectedFolders, folder),
+        onclick: (event: MouseEvent) => {
+          if (selectionClick(event, selectedFolders, folder)) return;
           currentFolder = folder;
           render();
         },
         oncontextmenu: (event: MouseEvent) => {
           event.preventDefault();
+          if (selectMode) {
+            // A long press on touch also raises the context menu: don't undo it.
+            if (!holdFired) toggleSelected(selectedFolders, folder);
+            return;
+          }
           showFolderActions(folder, inSubtree.length, inSubtree.reduce((sum, entry) => sum + entry.size, 0));
         },
       },
@@ -953,11 +1103,15 @@ export async function renderTeleDrive(
     const card = h(
       "article",
       {
-        class: `td-item ${motion.class}`.trim(),
+        class: `td-item ${motion.class}${selectedIds.has(entry.id) ? " td-selected" : ""}`.trim(),
         style: motion.style,
         dataset: { tdId: entry.id },
         oncontextmenu: (event: MouseEvent) => {
           event.preventDefault();
+          if (selectMode) {
+            if (!holdFired) toggleSelected(selectedIds, entry.id);
+            return;
+          }
           showEntryActions(entry);
         },
       },
@@ -967,7 +1121,12 @@ export async function renderTeleDrive(
           class: "td-item-body",
           type: "button",
           title: entry.name,
-          onclick: () => void openEntry(entry),
+          "aria-pressed": selectMode ? String(selectedIds.has(entry.id)) : undefined,
+          ...holdProps(selectedIds, entry.id),
+          onclick: (event: MouseEvent) => {
+            if (selectionClick(event, selectedIds, entry.id)) return;
+            openEntry(entry);
+          },
         },
         thumb,
         h("strong", {}, entry.name),
@@ -1205,7 +1364,7 @@ export async function renderTeleDrive(
   }
 
   function showEntryActions(entry: DriveEntry): void {
-    openSheet(entry.name, () =>
+    openSheet(entry.name, (closeSheet) =>
       h(
         "div",
         { class: "sheet-body" },
@@ -1279,6 +1438,19 @@ export async function renderTeleDrive(
         h(
           "button",
           {
+            class: "btn btn-ghost",
+            type: "button",
+            onclick: () => {
+              closeSheet();
+              toggleSelected(selectedIds, entry.id);
+            },
+          },
+          icon("check", 16),
+          "Select",
+        ),
+        h(
+          "button",
+          {
             class: "btn btn-danger",
             type: "button",
             onclick: () => {
@@ -1335,7 +1507,7 @@ export async function renderTeleDrive(
 
   /** Right-click menu for a TeleDrive folder tile. */
   function showFolderActions(folder: string, count: number, size: number): void {
-    openSheet(folderParts(folder).pop() ?? folder, () =>
+    openSheet(folderParts(folder).pop() ?? folder, (closeSheet) =>
       h(
         "div",
         { class: "sheet-body" },
@@ -1351,6 +1523,19 @@ export async function renderTeleDrive(
           },
           icon("folder", 16),
           "Open folder",
+        ),
+        h(
+          "button",
+          {
+            class: "btn btn-ghost",
+            type: "button",
+            onclick: () => {
+              closeSheet();
+              toggleSelected(selectedFolders, folder);
+            },
+          },
+          icon("check", 16),
+          "Select",
         ),
         h(
           "button",
@@ -1535,6 +1720,8 @@ export async function renderTeleDrive(
     window.clearTimeout(pushTimer);
     document.removeEventListener("visibilitychange", refreshWhenVisible);
     window.removeEventListener("focus", refreshWhenVisible);
+    window.removeEventListener("keydown", onSelectionKey);
+    window.clearTimeout(holdTimer);
     stopQr();
     for (const off of unlisteners) off();
     unlisteners.length = 0;

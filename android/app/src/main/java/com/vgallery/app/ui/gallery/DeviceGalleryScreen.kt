@@ -1426,7 +1426,7 @@ private fun AlbumGroupHeading(family: AlbumGroup) {
 
 /** One folder card: its cover, a green dot while it is new, name, item count and size. */
 @Composable
-private fun AlbumCard(
+internal fun AlbumCard(
     album: DeviceAlbum,
     isNew: Boolean,
     isSelected: Boolean,
@@ -1850,7 +1850,8 @@ private fun FeedVideoItem(
     exoPlayer: ExoPlayer,
     videoAspects: MutableMap<Long, Float>,
     onTogglePlay: () -> Unit,
-    onDoubleTapChrome: () -> Unit
+    onDoubleTapChrome: () -> Unit,
+    poster: Any? = null,
 ) {
     // MediaStore's own shape first, so the box is the right size before anything decodes and the
     // feed never re-measures mid-fling; the player's report takes over once it plays.
@@ -1866,13 +1867,22 @@ private fun FeedVideoItem(
     ) {
         // Poster frame underneath, always visible: it shows while the video loads and whenever
         // this is not the item being played.
-        StaticGalleryImage(
-            uri = photo.uri,
-            isVideo = true,
-            contentDescription = photo.name,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
-        )
+        if (poster != null) {
+            coil3.compose.AsyncImage(
+                model = poster,
+                contentDescription = photo.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            StaticGalleryImage(
+                uri = photo.uri,
+                isVideo = true,
+                contentDescription = photo.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         if (!isPlaying) {
             Icon(
                 imageVector = Icons.Filled.PlayArrow,
@@ -1992,16 +2002,32 @@ private fun FeedVideoItem(
     }
 }
 
+/**
+ * Where a full-view feed's media comes from when it is not the device's own MediaStore (TeleDrive
+ * uses this): the same feed, scroll, zoom, autoplay and chrome, with these few things swapped.
+ */
+internal class FeedSource(
+    val newPlayer: (android.content.Context) -> ExoPlayer,
+    /** A still to show under a video that is not playing. */
+    val poster: (DevicePhotoRow) -> Any?,
+    /** A local file of an animated image, for the platform GIF/WebP decoder. */
+    val animatedFile: suspend (DevicePhotoRow) -> java.io.File?,
+    val share: (DevicePhotoRow) -> Unit,
+    val delete: (DevicePhotoRow) -> Unit,
+    val deleteWarning: String,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DevicePhotoViewer(
+internal fun DevicePhotoViewer(
     photos: List<DevicePhotoRow>,
     startIndex: Int,
     title: String,
     autoplaySeconds: Int,
     onDismiss: () -> Unit,
     onChromeVisibleChange: (Boolean) -> Unit = {},
-    viewModel: DeviceGalleryViewModel = hiltViewModel()
+    source: FeedSource? = null,
+    viewModel: DeviceGalleryViewModel? = if (source == null) hiltViewModel() else null,
 ) {
     // Drive-PDF style: one continuous vertical feed, every photo full-width back to back,
     // starting at the tapped photo. Square photos stack several per screen.
@@ -2067,7 +2093,11 @@ private fun DevicePhotoViewer(
 
     /** Moves items to Trash and toasts the outcome. */
     fun performDelete(targets: List<DevicePhotoRow>) {
-        viewModel.moveToTrash(targets) { ok, msg ->
+        if (source != null) {
+            targets.forEach(source.delete)
+            return
+        }
+        viewModel?.moveToTrash(targets) { ok, msg ->
             toast(msg)
             if (ok) viewModel.refreshAfterDelete()
         }
@@ -2116,7 +2146,7 @@ private fun DevicePhotoViewer(
     val videoAspects = remember { mutableStateMapOf<Long, Float>() }
     var playingVideoId by remember { mutableLongStateOf(-1L) }
     val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context).build().apply {
+        (source?.newPlayer?.invoke(context) ?: ExoPlayer.Builder(context).build()).apply {
             // Handle audio focus (and the duck/pause that follows a call or another app
             // starting to play) like a real media session, and say what we are playing.
             setAudioAttributes(
@@ -2343,7 +2373,7 @@ private fun DevicePhotoViewer(
                 autoPlay = autoPlay,
                 onDismiss = onDismiss,
                 onToggleAutoPlay = { toggleAutoPlay() },
-                onShare = { sharePhotos(context, listOf(it)) },
+                onShare = { if (source != null) source.share(it) else sharePhotos(context, listOf(it)) },
                 onInfo = { infoPhoto = it },
                 onDelete = { confirmDelete(it) }
             )
@@ -2392,6 +2422,7 @@ private fun DevicePhotoViewer(
                             uiVisible = uiVisible,
                             exoPlayer = exoPlayer,
                             videoAspects = videoAspects,
+                            poster = source?.poster?.invoke(photo),
                             onTogglePlay = { togglePlay(index) },
                             onDoubleTapChrome = { toggleChrome.value() }
                         )
@@ -2442,8 +2473,12 @@ private fun DevicePhotoViewer(
                         }
                         directDrawable = withContext(Dispatchers.IO) {
                             try {
-                                val source = ImageDecoder.createSource(context.contentResolver, photo.uri)
-                                ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+                                val input = if (source != null) {
+                                    ImageDecoder.createSource(source.animatedFile(photo)!!)
+                                } else {
+                                    ImageDecoder.createSource(context.contentResolver, photo.uri)
+                                }
+                                ImageDecoder.decodeDrawable(input) { decoder, info, _ ->
                                     // info.size is the source dimensions; the target keeps the
                                     // aspect ratio at the feed's decode width.
                                     val sourceSize = info.size
@@ -2582,7 +2617,25 @@ private fun DevicePhotoViewer(
 
     // Delete confirmation.
     pendingDelete?.let { target ->
-        DeleteConfirmDialog(
+        if (source != null) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { pendingDelete = null },
+                containerColor = SurfaceVariant,
+                title = { Text("Delete \"${target.name}\" permanently?", color = TextPrimary) },
+                text = { Text(source.deleteWarning, color = TextSecondary) },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = {
+                        performDelete(listOf(target))
+                        pendingDelete = null
+                    }) { Text("Delete", color = ErrorRed) }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = { pendingDelete = null }) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                },
+            )
+        } else DeleteConfirmDialog(
             targets = listOf(target),
             onConfirm = { performDelete(listOf(target)) },
             onDismiss = { pendingDelete = null }

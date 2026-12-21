@@ -6118,3 +6118,33 @@ textarea {
 body:has(.feed-overlay) .sync-pill {
   display: none;
 }
+
+/* TeleDrive multi-select */
+.td-selection {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.td-selection strong {
+  margin-right: auto;
+}
+.td-grid .td-folder,
+.td-grid .td-item-body {
+  user-select: none;
+}
+.td-grid > .td-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}
+.td-selecting .td-item-more {
+  display: none;
+}

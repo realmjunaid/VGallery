@@ -494,6 +494,34 @@ fun DriveIndex.ensureFolder(path: String, nowMs: Long = System.currentTimeMillis
     return if (missing.isEmpty()) this else copy(folders = folders + missing, updatedAt = nowMs)
 }
 
+/**
+ * Tombstones the entries in [ids] and everything inside [folderPaths] (files and subfolders).
+ * Returns the new index and the entries that were removed, whose messages must be deleted.
+ */
+fun DriveIndex.tombstone(
+    ids: Set<String>,
+    folderPaths: Set<String>,
+    nowMs: Long = System.currentTimeMillis(),
+): Pair<DriveIndex, List<DriveEntry>> {
+    val roots = folderPaths.map { hostFolder(it) }.filter { it != "/" }
+    fun inside(path: String): Boolean {
+        val folder = hostFolder(path)
+        return roots.any { folder == it || folder.startsWith("$it/") }
+    }
+    val removed = entries.filter { !it.deleted && (it.id in ids || inside(it.folder)) }
+    val removedIds = removed.mapTo(HashSet()) { it.id }
+    val nextEntries = entries.map {
+        if (it.id in removedIds) it.copy(deleted = true, modifiedAt = nowMs) else it
+    }
+    // A folder that exists only because files live in it still needs a tombstone record, or a
+    // device with an older copy would bring its record back.
+    val known = folders.mapTo(HashSet()) { hostFolder(it.path) }
+    val nextFolders = folders.map {
+        if (inside(it.path)) it.copy(deleted = true, modifiedAt = nowMs) else it
+    } + roots.filter { it !in known }.map { DriveFolder(it, nowMs, nowMs, deleted = true) }
+    return copy(entries = nextEntries, folders = nextFolders, updatedAt = nowMs) to removed
+}
+
 // ── File kinds ───────────────────────────────────────────────────────────────────────────────
 
 /** The kind/mime pair Windows stores, decided from the file name. */

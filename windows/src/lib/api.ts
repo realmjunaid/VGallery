@@ -480,8 +480,8 @@ export const telegramDownload = (id: string): Promise<string> =>
   invoke<string>("tg_download", { id });
 /** Downloads an entry's Telegram thumbnail, returning its cached path. */
 export const telegramThumb = (id: string): Promise<string> => invoke<string>("tg_thumb", { id });
-export const telegramDelete = (ids: string[]): Promise<DriveIndex> =>
-  invoke<DriveIndex>("tg_delete", { ids });
+export const telegramDelete = (ids: string[], folders: string[] = []): Promise<DriveIndex> =>
+  invoke<DriveIndex>("tg_delete", { ids, folders });
 export const telegramCacheClear = (): Promise<void> => invoke<void>("tg_cache_clear");
 /** Bytes used by cached TeleDrive files and thumbnails. */
 export const telegramCacheSize = (): Promise<number> => invoke<number>("tg_cache_size");

@@ -59,7 +59,7 @@ class TelegramTeleDriveScreenTest {
             context, AppPreferences(store), TelegramSecretCipher(), scope,
         )
         val repository = TeleDriveRepository(context, client, scope)
-        viewModel = TeleDriveViewModel(repository, client)
+        viewModel = TeleDriveViewModel(repository, client, AppPreferences(store))
 
         // Signed in, but the TDLib client was never created: every send() fails.
         client.forceAuthState(TelegramClient.AuthState.Ready)
