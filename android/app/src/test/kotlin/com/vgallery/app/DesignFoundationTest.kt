@@ -51,12 +51,19 @@ class DesignFoundationTest {
         assertEquals(outer * 0.92f, inner, 0.001f)
     }
 
-    /** The owner's rule: every card, button, menu and bar is square-cornered. */
+    /**
+     * The owner's rule: one light corner everywhere. Every card, button, menu and bar takes
+     * [com.vgallery.app.ui.theme.SoftShape]; no screen invents its own rounding or circles.
+     */
     @Test
-    fun noScreenDrawsARoundedOrCircularShape() {
+    fun noScreenInventsItsOwnCornerShape() {
         val rounded = Regex("""\b(RoundedCornerShape|CircleShape|drawRoundRect)\b""")
-        val offenders = sources().filter { rounded.containsMatchIn(it.readText()) }.map { it.name }
+        val offenders = sources()
+            .filter { it.name != "Components.kt" && rounded.containsMatchIn(it.readText()) }
+            .map { it.name }
         assertEquals(emptyList<String>(), offenders.toList())
+        val components = sources().first { it.name == "Components.kt" }.readText()
+        assertEquals(1, Regex("""RoundedCornerShape\(""").findAll(components).count())
     }
 
     /** A dark fill written into these screens stays dark under the light theme's dark text. */

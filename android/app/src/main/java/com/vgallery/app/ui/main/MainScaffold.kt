@@ -57,6 +57,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -375,13 +376,15 @@ internal fun VGalleryBottomBar(
                         ) { active ->
                             Icon(
                                 imageVector = if (active) spec.filled else spec.outlined,
-                                contentDescription = null,
+                                contentDescription = spec.label,
                                 tint = tint,
                                 modifier = Modifier.size(20.dp),
                             )
                         }
                         Text(
                             text = spec.label,
+                            // The icon already names the tab for screen readers: do not read it twice.
+                            modifier = Modifier.clearAndSetSemantics {},
                             color = tint,
                             fontSize = 10.sp,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
