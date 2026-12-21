@@ -7,6 +7,7 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_android.mapper.VideoFormat
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -188,16 +189,19 @@ class SocialDownloader @Inject constructor(
             val info = if (signIn) withSignIn(url, fetch) else fetch(null)
             updateLaterIfStale()
             val formats = info.formats.orEmpty()
-            val audio = formats.filter { it.vcodec == "none" && it.acodec != "none" }
-                .maxOfOrNull { maxOf(it.fileSize, it.fileSizeApproximate) } ?: 0L
+            // Estimates follow what download() picks: the highest frame rate, then bitrate.
+            fun sizeOf(f: VideoFormat) = maxOf(f.fileSize, f.fileSizeApproximate)
+            val audio = formats.filter { it.vcodec == "none" && it.acodec != "none" }.maxOfOrNull(::sizeOf) ?: 0L
             // yt-dlp's "res" is the shorter side, so vertical videos get the usual labels too.
             val video = formats.filter { it.vcodec != "none" && it.width > 0 && it.height > 0 }
                 .groupBy { minOf(it.width, it.height) }
                 .filterKeys { it >= 144 }
                 .toSortedMap(reverseOrder())
                 .map { (res, same) ->
-                    val size = same.maxOf { maxOf(it.fileSize, it.fileSizeApproximate) }
-                    SocialOption("${res}p · MP4", "v:$res", false, if (size > 0) size + audio else 0L)
+                    val best = same.filter { sizeOf(it) > 0 }
+                        .maxWithOrNull(compareBy<VideoFormat> { it.fps }.thenBy { it.tbr })
+                    val size = best?.let { sizeOf(it) + if (it.acodec == "none") audio else 0L } ?: 0L
+                    SocialOption("${res}p · MP4", "v:$res", false, size)
                 }
                 .ifEmpty { listOf(SocialOption("Best quality", "v:best", false, 0L)) }
             SocialVideo(
@@ -234,25 +238,37 @@ class SocialDownloader @Inject constructor(
                     .addOption("-x")
                     .addOption("--audio-format", choice)
             } else {
-                // H.264 + AAC where there is a choice: those play in every gallery.
+                // The original streams at the chosen size, highest bitrate first; nothing is re-encoded.
                 val res = if (choice == "best") "res" else "res:$choice"
                 request.addOption("-f", "bv*+ba/b")
-                    .addOption("-S", "$res,vcodec:h264,acodec:aac")
+                    .addOption("-S", "lang,$res,fps,proto,vbr,abr")
                     .addOption("--merge-output-format", "mp4")
             }
+            // Video and audio arrive one after the other; report them as one download.
+            var finished = 0L
+            var current = 0L
             withSignIn(url) { cookies ->
                 cookies?.let { request.addOption("--cookies", it.absolutePath) }
                 YoutubeDL.getInstance().execute(request, processId) { percent, _, line ->
+                    if (line.startsWith("[download] Destination:")) {
+                        finished += current
+                        current = 0L
+                    }
                     val total = sizeIn(TOTAL, line)
                     if (total > 0 && percent >= 0) {
-                        onProgress((total * (percent / 100f)).toLong(), total, sizeIn(SPEED, line))
+                        current = total
+                        val done = finished + (total * (percent / 100f)).toLong()
+                        onProgress(done, finished + total, sizeIn(SPEED, line))
                     }
                 }
             }
-            dir.listFiles()
+            val file = dir.listFiles()
                 ?.filter { it.isFile && it.extension !in setOf("part", "ytdl", "temp") }
                 ?.maxByOrNull { it.length() }
                 ?: throw IllegalStateException("The site did not give a file.")
+            // The list shows the size of what was saved, not of the last stream fetched.
+            onProgress(file.length(), file.length(), 0L)
+            file
         }
     }
 

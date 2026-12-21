@@ -290,6 +290,16 @@ pub fn ensure_tools(app: &AppHandle) -> Result<PathBuf, String> {
         let _ = app.emit("vgallery:social-tools", "Reading the video\u{2026}");
     }
 
+    Ok(dir)
+}
+
+fn tools_present(dir: &Path) -> bool {
+    ["yt-dlp.exe", "deno.exe", "ffmpeg.ok"].iter().all(|name| dir.join(name).is_file())
+}
+
+/// yt-dlp's daily self-update, run after an answer so that nobody waits for it.
+fn update_if_stale(dir: &Path) {
+    let stamp = dir.join("yt-dlp.checked");
     let stale = fs::metadata(&stamp)
         .and_then(|meta| meta.modified())
         .map(|at| SystemTime::now().duration_since(at).unwrap_or_default())
@@ -299,7 +309,6 @@ pub fn ensure_tools(app: &AppHandle) -> Result<PathBuf, String> {
         let _ = hidden(&dir.join("yt-dlp.exe")).arg("-U").output();
         let _ = fs::write(&stamp, "");
     }
-    Ok(dir)
 }
 
 fn hidden(exe: &Path) -> Command {
@@ -355,11 +364,17 @@ fn options_from(info: &serde_json::Value) -> Vec<SocialOption> {
         .map(size)
         .max()
         .unwrap_or(0);
+    // yt-dlp's "res" is the shorter side, so vertical videos get the usual labels too.
+    let res = |f: &serde_json::Value| match (f["width"].as_u64(), f["height"].as_u64()) {
+        (Some(w), Some(h)) => Some(w.min(h)),
+        (_, h) => h,
+    };
+    let rate = |f: &serde_json::Value, key: &str| f[key].as_f64().unwrap_or(0.0) as u64;
 
     let mut heights: Vec<u64> = formats
         .iter()
         .filter(|f| f["vcodec"].as_str() != Some("none"))
-        .filter_map(|f| f["height"].as_u64())
+        .filter_map(res)
         .filter(|h| *h >= 100)
         .collect();
     heights.sort_unstable_by(|a, b| b.cmp(a));
@@ -368,10 +383,11 @@ fn options_from(info: &serde_json::Value) -> Vec<SocialOption> {
     let mut options: Vec<SocialOption> = heights
         .iter()
         .map(|height| {
+            // The same pick as the download: highest frame rate, then bitrate.
             let video = formats
                 .iter()
-                .filter(|f| f["height"].as_u64() == Some(*height))
-                .max_by_key(|f| size(f));
+                .filter(|f| f["vcodec"].as_str() != Some("none") && res(f) == Some(*height) && size(f) > 0)
+                .max_by_key(|f| (rate(f, "fps"), rate(f, "tbr")));
             let mut bytes = video.map(size).unwrap_or(0);
             if bytes > 0 && video.is_some_and(|f| !has(f, "acodec")) {
                 bytes += audio_size;
@@ -404,11 +420,15 @@ fn options_from(info: &serde_json::Value) -> Vec<SocialOption> {
 }
 
 #[tauri::command]
-pub async fn social_inspect(app: AppHandle, url: String) -> Result<SocialVideo, String> {
+pub async fn social_inspect(app: AppHandle, url: String, prefetch: Option<bool>) -> Result<SocialVideo, String> {
     if !is_social_url(&url) {
         return Err("This page is not a supported video site.".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
+        // Reading ahead must never start the large first-time tool download.
+        if prefetch == Some(true) && !tools_present(&tools_dir(&app)?) {
+            return Err("The video tools are not installed yet.".into());
+        }
         let dir = ensure_tools(&app)?;
         let output = ytdlp(&dir)
             .args(["-J", "--"])
@@ -420,6 +440,8 @@ pub async fn social_inspect(app: AppHandle, url: String) -> Result<SocialVideo, 
         }
         let info: serde_json::Value = serde_json::from_slice(&output.stdout)
             .map_err(|_| "The video details could not be read.".to_string())?;
+        let tools = dir.clone();
+        thread::spawn(move || update_if_stale(&tools));
         Ok(SocialVideo {
             title: info["title"].as_str().unwrap_or("video").chars().take(150).collect(),
             thumbnail: info["thumbnail"].as_str().unwrap_or("").to_string(),
@@ -444,10 +466,10 @@ fn format_args(format: &str) -> Result<Vec<String>, String> {
     }
     let resolution = format.strip_prefix("v:").ok_or("Unknown video format.")?;
     let sort = match resolution {
-        "best" => "vcodec:h264,acodec:aac".to_string(),
+        "best" => "lang,res,fps,proto,vbr,abr".to_string(),
         _ => {
             let height: u32 = resolution.parse().map_err(|_| "Unknown video format.")?;
-            format!("res:{height},vcodec:h264,acodec:aac")
+            format!("lang,res:{height},fps,proto,vbr,abr")
         }
     };
     Ok(owned(&["-f", "bv*+ba/b", "-S", &sort, "--merge-output-format", "mp4"]))
@@ -527,6 +549,8 @@ pub fn run(
         String::from_utf8_lossy(&bytes).into_owned()
     });
 
+    // Video and audio arrive one after the other; report them as one download.
+    let (mut finished, mut last_done, mut last_total) = (0u64, 0u64, 0i64);
     loop {
         if let Some(reason) = stopped() {
             // /T also ends the ffmpeg that yt-dlp started.
@@ -542,7 +566,12 @@ pub fn run(
         match received.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
                 if let Some((done, total, speed)) = parse_progress(&line) {
-                    progress(done, total, speed);
+                    if done < last_done {
+                        finished += last_total.max(0) as u64;
+                    }
+                    (last_done, last_total) = (done, total);
+                    let whole = if total > 0 { total + finished as i64 } else { total };
+                    progress(done + finished, whole, speed);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -581,7 +610,7 @@ mod tests {
 
     #[test]
     fn formats_are_validated() {
-        assert!(format_args("v:720").unwrap().contains(&"res:720,vcodec:h264,acodec:aac".to_string()));
+        assert!(format_args("v:720").unwrap().contains(&"lang,res:720,fps,proto,vbr,abr".to_string()));
         assert!(format_args("a:mp3").unwrap().contains(&"mp3".to_string()));
         assert!(format_args("v:--exec").is_err());
         assert!(format_args("a:wav").is_err());

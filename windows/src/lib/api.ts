@@ -301,8 +301,8 @@ export interface SocialVideo {
   duration: number;
   options: SocialOption[];
 }
-export const socialInspect = (url: string): Promise<SocialVideo> =>
-  invoke<SocialVideo>("social_inspect", { url });
+export const socialInspect = (url: string, prefetch = false): Promise<SocialVideo> =>
+  invoke<SocialVideo>("social_inspect", { url, prefetch });
 export const browserCurrentUrl = (label: string): Promise<string> =>
   invoke<string>("browser_current_url", { label });
 export const browserClose = (label: string): Promise<void> =>

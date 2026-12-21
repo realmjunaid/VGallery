@@ -1286,6 +1286,7 @@ fun BrowserScreen(
         socialUrl?.let { url ->
             SocialDownloadSheet(
                 url = url,
+                pageTitle = uiState.pageTitle,
                 load = viewModel::inspectSocial,
                 onPick = { video, option ->
                     ensureDownloadNotifications()

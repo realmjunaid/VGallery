@@ -52,6 +52,7 @@ import kotlinx.coroutines.CancellationException
 @Composable
 fun SocialDownloadSheet(
     url: String,
+    pageTitle: String,
     load: suspend (String) -> SocialVideo,
     onPick: (SocialVideo, SocialOption) -> Unit,
     onDismiss: () -> Unit,
@@ -82,13 +83,18 @@ fun SocialDownloadSheet(
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )
             when {
-                result == null -> Row(
-                    Modifier.padding(20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    CircularProgressIndicator(Modifier.size(20.dp), color = Violet400, strokeWidth = 2.dp)
-                    Text("Reading the video… the first time takes longer.", color = TextSecondary, fontSize = 13.sp)
+                result == null -> {
+                    // Nothing to wait for: these work before the video has been read.
+                    Row(
+                        Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(16.dp), color = Violet400, strokeWidth = 2.dp)
+                        Text("Getting sizes… you can pick now.", color = TextSecondary, fontSize = 13.sp)
+                    }
+                    val quick = SocialVideo(pageTitle.ifBlank { "video" }, QUICK_OPTIONS)
+                    OptionGroups(quick) { onPick(quick, it) }
                 }
                 video == null -> Text(
                     text = socialErrorText(result?.exceptionOrNull()?.message),
@@ -98,16 +104,26 @@ fun SocialDownloadSheet(
                 )
                 else -> {
                     VideoHeader(video)
-                    val (audio, pictures) = video.options.partition { it.isAudio }
-                    GroupLabel("Video")
-                    pictures.forEach { OptionCard(it) { onPick(video, it) } }
-                    GroupLabel("Audio")
-                    audio.forEach { OptionCard(it) { onPick(video, it) } }
+                    OptionGroups(video) { onPick(video, it) }
                 }
             }
         }
     }
 }
+
+@Composable
+private fun OptionGroups(video: SocialVideo, onPick: (SocialOption) -> Unit) {
+    val (audio, pictures) = video.options.partition { it.isAudio }
+    GroupLabel("Video")
+    pictures.forEach { OptionCard(it) { onPick(it) } }
+    GroupLabel("Audio")
+    audio.forEach { OptionCard(it) { onPick(it) } }
+}
+
+/** Shown while the video is read. A size the video lacks falls to the next lower one. */
+private val QUICK_OPTIONS = listOf("v:best", "v:1080", "v:720", "v:480", "v:360").map {
+    SocialOption(if (it == "v:best") "Best quality" else it.drop(2) + "p", it, false, 0L)
+} + listOf(SocialOption("M4A", "a:m4a", true, 0L), SocialOption("MP3", "a:mp3", true, 0L))
 
 @Composable
 private fun VideoHeader(video: SocialVideo) {
@@ -160,7 +176,7 @@ private fun OptionCard(option: SocialOption, onClick: () -> Unit) {
     val badge = when {
         option.isAudio -> null
         height >= 2160 -> "4K"
-        height >= 720 -> "HD"
+        height >= 720 || choice == "best" -> "HD"
         else -> "SD"
     }
     val title = when {

@@ -6,6 +6,7 @@ import {
   browserCurrentUrl,
   socialInspect,
   type SocialOption,
+  type SocialVideo,
   browserClearData,
   browserClose,
   browserEval,
@@ -132,6 +133,26 @@ function tabIdFromLabel(label: string): string | null {
   for (const id of tabs.keys()) if (webviewLabel(id) === label) return id;
   return null;
 }
+
+/** The page of one video, worth reading before the user asks for it. */
+const VIDEO_PAGE =
+  /^https?:\/\/([\w-]+\.)*(youtube\.com\/(watch|shorts\/)|youtu\.be\/.|fb\.watch\/.|facebook\.com\/(watch|reel\/|.*\/videos\/)|tiktok\.com\/.*\/video\/|instagram\.com\/(reel|p\/|tv\/)|(twitter|x)\.com\/.*\/status\/)/i;
+
+/** Video details read in the last few minutes, or being read now, by page address. */
+const readings = new Map<string, { at: number; video: Promise<SocialVideo> }>();
+let readTimer = 0;
+
+/** Shown while the video is read. A size the video lacks falls to the next lower one. */
+const QUICK_OPTIONS: SocialOption[] = [
+  ...["best", "1080", "720", "480", "360"].map((size) => ({
+    label: size === "best" ? "Best quality" : `${size}p`,
+    format: `v:${size}`,
+    isAudio: false,
+    sizeBytes: 0,
+  })),
+  { label: "M4A", format: "a:m4a", isAudio: true, sizeBytes: 0 },
+  { label: "MP3", format: "a:mp3", isAudio: true, sizeBytes: 0 },
+];
 
 const TAB_RAIL_KEY = "vgallery.browser.tabRailWidth";
 const TAB_RAIL_MIN = 96;
@@ -341,6 +362,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       syncPopup(tab);
       if (hostChanged) void applyZoom(tab);
       persistSession();
+      readAhead(id);
       if (id === visibleTabId) updateSecurityChip(tab);
       if (id === visibleTabId && omniboxLive && document.activeElement !== omniboxLive) {
         omniboxLive.value = url;
@@ -357,6 +379,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       tab.title = title;
       updateChipTitle(tab);
       persistSession();
+      readAhead(id);
     }),
   );
   track(
@@ -627,6 +650,34 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     paint();
   }
 
+  function readVideo(url: string, prefetch: boolean): Promise<SocialVideo> {
+    const known = readings.get(url);
+    if (known && Date.now() - known.at < 10 * 60_000) {
+      // A read-ahead that failed gets a real attempt once the user asks.
+      return prefetch ? known.video : known.video.catch(() => (readings.delete(url), readVideo(url, false)));
+    }
+    const video = socialInspect(url, prefetch);
+    readings.set(url, { at: Date.now(), video });
+    video.catch(() => {
+      if (readings.get(url)?.video === video) readings.delete(url);
+    });
+    return video;
+  }
+
+  /** Reads a video page while it plays. YouTube changes videos without a load, so ask the page. */
+  function readAhead(id: string): void {
+    window.clearTimeout(readTimer);
+    readTimer = window.setTimeout(() => {
+      if (id !== visibleTabId) return;
+      void browserCurrentUrl(webviewLabel(id))
+        .then((url) => {
+          if (VIDEO_PAGE.test(url)) return readVideo(url, true);
+          return undefined;
+        })
+        .catch(() => {});
+    }, 800);
+  }
+
   /** The Download button under a social video: pick a resolution or audio only. */
   async function openSocialDownload(label: string): Promise<void> {
     const id = tabIdFromLabel(label);
@@ -638,16 +689,14 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     let note: HTMLElement | null = null;
     // First use only: show how far the tool download has got.
     const off = await listen<string>("vgallery:social-tools", (event) => {
-      if (note) note.textContent = `Getting the video tools. ${event.payload}`;
+      if (note) note.textContent = `Getting the video tools (first time only). ${event.payload}`;
     });
     openSheet("Download video", (close) => {
       const body = h(
         "div",
         { class: "sheet-body social-list" },
-        (note = h("p", { class: "social-note" }, "Reading the video\u2026 The first time also downloads the video tools (about 160 MB), so it takes a few minutes.")),
       );
-      socialInspect(url)
-        .then((video) => {
+      const show = (video: SocialVideo, loading: boolean) => {
           const choose = (option: SocialOption) => {
             close();
             void downloadsAdd({
@@ -669,7 +718,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
             return h(
               "button",
               { class: `social-option ${option.isAudio ? "audio" : ""}`.trim(), type: "button", onclick: () => choose(option) },
-              h("span", { class: "social-badge" }, badge),
+              h("span", { class: "social-badge" }, option.format === "v:best" ? "HD" : badge),
               h(
                 "span",
                 { class: "social-label" },
@@ -690,7 +739,9 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
             ? h("img", { class: "social-thumb", src: video.thumbnail, alt: "", referrerPolicy: "no-referrer" })
             : null;
           thumb?.addEventListener("error", () => thumb.remove());
+          note = loading ? h("p", { class: "social-note" }, "Getting sizes\u2026 you can pick now.") : null;
           body.replaceChildren(
+            ...(note ? [note] : []),
             h(
               "div",
               { class: "social-head" },
@@ -705,7 +756,11 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
             ...group("Video", video.options.filter((o) => !o.isAudio)),
             ...group("Audio", video.options.filter((o) => o.isAudio)),
           );
-        })
+      };
+      // Nothing to wait for: these work before the video has been read.
+      show({ title: tabs.get(id)?.title || "video", thumbnail: "", uploader: "", duration: 0, options: QUICK_OPTIONS }, true);
+      readVideo(url, false)
+        .then((video) => show(video, false))
         .catch((error) => body.replaceChildren(h("p", { class: "social-note" }, String(error))))
         .finally(off);
       return body;
