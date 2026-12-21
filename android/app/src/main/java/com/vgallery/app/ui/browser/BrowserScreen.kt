@@ -1,5 +1,6 @@
 package com.vgallery.app.ui.browser
 
+import kotlinx.coroutines.delay
 import androidx.webkit.WebViewCompat
 import com.vgallery.app.data.download.isSocialVideoUrl
 import com.vgallery.app.ui.theme.SoftShape
@@ -232,7 +233,6 @@ fun BrowserScreen(
     var linkContextMenu by remember { mutableStateOf<LinkContextMenu?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
     var addressFocused by remember { mutableStateOf(false) }
-    var googleSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var videoFullscreenView by remember { mutableStateOf<View?>(null) }
     var videoFullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var grabSheetVisible by remember { mutableStateOf(false) }
@@ -252,7 +252,12 @@ fun BrowserScreen(
     val grabBadgeCount = remember(uiState.activeTabId, grabSniffEpoch) {
         MediaGrabber.sniffedCount(uiState.activeTabId)
     }
-    val addressFocus = remember { FocusRequester() }
+
+    // Read a social video's qualities while the user is still watching it.
+    LaunchedEffect(uiState.addressBar) {
+        delay(800)
+        viewModel.readAheadSocial(webView?.url?.takeIf { it.startsWith("http") } ?: uiState.addressBar.trim())
+    }
 
     fun runMediaGrab() {
         val wv = webView
@@ -355,15 +360,6 @@ fun BrowserScreen(
         }
     }
 
-    // Google suggest while typing in the omnibox.
-    LaunchedEffect(uiState.addressBar, addressFocused) {
-        val q = uiState.addressBar.trim()
-        if (!addressFocused || q.length < 2 || BrowserViewModel.isNewTabPage(q) || looksLikeUrl(q)) {
-            googleSuggestions = emptyList()
-            return@LaunchedEffect
-        }
-        googleSuggestions = withContext(Dispatchers.IO) { fetchGoogleSuggestions(q) }
-    }
 
     // Downloads → Properties link: open page or download URL in a new browser tab.
     LaunchedEffect(pendingOpenUrl) {
@@ -543,18 +539,9 @@ fun BrowserScreen(
         wv.post { syncNavigation(wv) }
     }
 
-    fun goToAddress() {
-        focusManager.clearFocus()
-        viewModel.commitAddressAndLoad()
-    }
-
     val showNtp = BrowserViewModel.isNewTabPage(uiState.addressBar)
-    val displayHost = remember(uiState.addressBar, addressFocused, showNtp) {
-        when {
-            addressFocused -> if (BrowserViewModel.isNewTabPage(uiState.addressBar)) "" else uiState.addressBar
-            showNtp -> ""
-            else -> chromeDisplayUrl(uiState.addressBar)
-        }
+    val displayHost = remember(uiState.addressBar, showNtp) {
+        if (showNtp) "" else chromeDisplayUrl(uiState.addressBar)
     }
     val isSecure = uiState.addressBar.startsWith("https://", ignoreCase = true)
     val tabCount = uiState.tabs.size.coerceAtMost(99)
@@ -589,110 +576,48 @@ fun BrowserScreen(
                             modifier = Modifier.size(22.dp),
                         )
                     }
-                    Box(
+                    Row(
                         modifier = Modifier
                             .weight(1f)
                             .height(40.dp)
                             .clip(SoftShape)
-                            .background(SurfaceElevated),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (!showNtp && !addressFocused) {
-                                Icon(
-                                    imageVector = if (isSecure) Icons.Outlined.Lock else Icons.Outlined.Info,
-                                    contentDescription = null,
-                                    tint = TextSecondary,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            BasicTextField(
-                                value = if (addressFocused) {
-                                    if (BrowserViewModel.isNewTabPage(uiState.addressBar)) {
-                                        ""
-                                    } else {
-                                        uiState.addressBar
-                                    }
-                                } else {
-                                    displayHost
-                                },
-                                onValueChange = {
-                                    if (!addressFocused) addressFocused = true
-                                    viewModel.onAddressBarChange(it)
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .focusRequester(addressFocus)
-                                    .onFocusChanged { focus ->
-                                        addressFocused = focus.isFocused
-                                    },
-                                singleLine = true,
-                                textStyle = TextStyle(
-                                    color = TextPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Normal,
-                                ),
-                                cursorBrush = SolidColor(ChromeBlue),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                keyboardActions = KeyboardActions(onGo = { goToAddress() }),
-                                decorationBox = { inner ->
-                                    Box(contentAlignment = Alignment.CenterStart) {
-                                        if (
-                                            (addressFocused &&
-                                                (uiState.addressBar.isBlank() ||
-                                                    BrowserViewModel.isNewTabPage(uiState.addressBar))) ||
-                                            (!addressFocused && showNtp)
-                                        ) {
-                                            Text(
-                                                "Search Google or type URL",
-                                                color = TextMuted,
-                                                fontSize = 15.sp,
-                                            )
+                            .background(SurfaceElevated)
+                            .pointerInput(uiState.addressBar) {
+                                detectTapGestures(
+                                    onTap = { addressFocused = true },
+                                    onLongPress = {
+                                        val url = uiState.addressBar.trim()
+                                        if (url.isBlank() || BrowserViewModel.isNewTabPage(url)) {
+                                            return@detectTapGestures
                                         }
-                                        inner()
-                                    }
-                                },
-                            )
-                        }
-                        // Unfocused omnibox: double-tap copies full URL; single tap focuses.
-                        if (!addressFocused) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(uiState.addressBar) {
-                                        detectTapGestures(
-                                            onDoubleTap = {
-                                                val url = uiState.addressBar.trim()
-                                                if (url.isBlank() ||
-                                                    BrowserViewModel.isNewTabPage(url)
-                                                ) {
-                                                    return@detectTapGestures
-                                                }
-                                                val cm = context.getSystemService(
-                                                    Context.CLIPBOARD_SERVICE,
-                                                ) as ClipboardManager
-                                                cm.setPrimaryClip(
-                                                    ClipData.newPlainText("url", url),
-                                                )
-                                                Toast.makeText(
-                                                    context,
-                                                    "URL copied",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                            },
-                                            onTap = {
-                                                addressFocused = true
-                                                addressFocus.requestFocus()
-                                            },
-                                        )
+                                        val cm = context.getSystemService(
+                                            Context.CLIPBOARD_SERVICE,
+                                        ) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("url", url))
+                                        Toast.makeText(context, "URL copied", Toast.LENGTH_SHORT).show()
                                     },
+                                )
+                            }
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!showNtp) {
+                            Icon(
+                                imageVector = if (isSecure) Icons.Outlined.Lock else Icons.Outlined.Info,
+                                contentDescription = null,
+                                tint = TextSecondary,
+                                modifier = Modifier.size(14.dp),
                             )
+                            Spacer(Modifier.width(8.dp))
                         }
+                        Text(
+                            text = if (showNtp) "Search Google or type URL" else displayHost,
+                            color = if (showNtp) TextMuted else TextPrimary,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                     Box(
                         modifier = Modifier.size(40.dp),
@@ -982,18 +907,6 @@ fun BrowserScreen(
                 } else {
                     Spacer(Modifier.height(2.dp))
                 }
-                OmniboxSuggestions(
-                    visible = addressFocused,
-                    query = if (BrowserViewModel.isNewTabPage(uiState.addressBar)) "" else uiState.addressBar,
-                    history = uiState.history,
-                    googleSuggestions = googleSuggestions,
-                    onPick = { value ->
-                        addressFocused = false
-                        focusManager.clearFocus()
-                        viewModel.onAddressBarChange(value)
-                        viewModel.commitAddressAndLoad()
-                    },
-                )
             }
         },
     ) { padding ->
@@ -1146,12 +1059,26 @@ fun BrowserScreen(
                     onRemoveShortcut = viewModel::removeHomeShortcut,
                     onFocusOmnibox = {
                         addressFocused = true
-                        addressFocus.requestFocus()
                     },
                 )
             }
         }
     }
+
+        if (addressFocused) {
+            OmniboxPanel(
+                pageUrl = if (showNtp) "" else uiState.addressBar,
+                pageTitle = uiState.pageTitle,
+                history = uiState.history,
+                shortcuts = uiState.homeShortcuts,
+                onGo = { value ->
+                    addressFocused = false
+                    viewModel.onAddressBarChange(value)
+                    viewModel.commitAddressAndLoad()
+                },
+                onDismiss = { addressFocused = false },
+            )
+        }
 
         if (uiState.showTabSwitcher) {
             TabSwitcher(
@@ -2123,94 +2050,6 @@ internal fun formatDownloadSize(bytes: Long): String {
     val mb = kb / 1024.0
     if (mb < 1024.0) return String.format("%.1f MB", mb)
     return String.format("%.2f GB", mb / 1024.0)
-}
-
-@Composable
-private fun OmniboxSuggestions(
-    visible: Boolean,
-    query: String,
-    history: List<com.vgallery.app.data.download.BrowserHistoryEntry>,
-    googleSuggestions: List<String>,
-    onPick: (String) -> Unit,
-) {
-    if (!visible) return
-    val q = query.trim()
-    if (q.isEmpty()) return
-    val historyMatches = remember(history, q) {
-        history.asSequence()
-            .filter {
-                it.title.contains(q, ignoreCase = true) || it.url.contains(q, ignoreCase = true)
-            }
-            .take(5)
-            .toList()
-    }
-    val searchRows = remember(googleSuggestions, q) {
-        googleSuggestions
-            .filter { it.isNotBlank() && !it.equals(q, ignoreCase = true) }
-            .take(5)
-    }
-    if (historyMatches.isEmpty() && searchRows.isEmpty()) return
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(SurfaceCard)
-            .padding(vertical = 4.dp),
-    ) {
-        historyMatches.forEach { entry ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onPick(entry.url) }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.History,
-                    contentDescription = null,
-                    tint = TextMuted,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(12.dp))
-                Box(modifier = Modifier.weight(1f)) {
-                    androidx.compose.foundation.layout.Column {
-                    Text(
-                        text = entry.title.ifBlank { BrowserViewModel.hostLabel(entry.url) },
-                        color = TextPrimary,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = entry.url,
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    }
-                }
-            }
-        }
-        searchRows.forEach { suggestion ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onPick(suggestion) }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = suggestion,
-                    color = TextPrimary,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
 }
 
 @Composable
@@ -3590,7 +3429,7 @@ private fun captureTabPreview(webView: WebView, dest: File): String? {
     }.getOrNull()
 }
 
-private fun looksLikeUrl(input: String): Boolean {
+internal fun looksLikeUrl(input: String): Boolean {
     val t = input.trim()
     if (t.contains(' ') && !t.contains('.')) return false
     return t.startsWith("http://", true) ||
@@ -3599,7 +3438,7 @@ private fun looksLikeUrl(input: String): Boolean {
         (t.contains('.') && !t.contains(' ') && t.substringAfterLast('.').length in 2..6)
 }
 
-private fun fetchGoogleSuggestions(query: String): List<String> {
+internal fun fetchGoogleSuggestions(query: String): List<String> {
     return runCatching {
         val encoded = URLEncoder.encode(query, Charsets.UTF_8.name())
         val url = URL("https://suggestqueries.google.com/complete/search?client=firefox&q=$encoded")

@@ -5484,6 +5484,11 @@ kbd {
   border-color: var(--border-strong);
 }
 
+/* The bar already shows focus; a ring on the input inside it draws a second box. */
+.browser-omnibox:focus-visible {
+  outline: none;
+}
+
 /* Address-bar trust indicator */
 .omnibox-security {
   gap: 6px;

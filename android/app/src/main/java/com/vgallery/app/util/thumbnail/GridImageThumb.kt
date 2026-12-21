@@ -82,8 +82,9 @@ private fun loadThumbnail(context: Context, uri: Uri, px: Int): Bitmap? {
 /** Fallback: subsample the full file so a 10 MB JPEG still only costs a ~[px] bitmap. */
 private fun decodeSampled(context: Context, uri: Uri, px: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        ?: return null
+    // decodeStream returns null when it only reads the size, so only a missing stream ends here.
+    val input = context.contentResolver.openInputStream(uri) ?: return null
+    input.use { BitmapFactory.decodeStream(it, null, bounds) }
     val w = bounds.outWidth
     val h = bounds.outHeight
     if (w <= 0 || h <= 0) return null

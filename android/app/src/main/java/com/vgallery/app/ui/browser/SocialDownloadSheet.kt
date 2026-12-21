@@ -1,6 +1,11 @@
 package com.vgallery.app.ui.browser
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,7 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Audiotrack
-import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -23,10 +28,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
 import com.vgallery.app.data.download.SocialOption
 import com.vgallery.app.data.download.SocialVideo
 import com.vgallery.app.data.download.socialErrorText
@@ -65,12 +75,10 @@ fun SocialDownloadSheet(
         ) {
             val video = result?.getOrNull()
             Text(
-                text = video?.title ?: "Download",
+                text = "Download video",
                 color = TextPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )
             when {
@@ -88,28 +96,113 @@ fun SocialDownloadSheet(
                     fontSize = 13.sp,
                     modifier = Modifier.padding(20.dp),
                 )
-                else -> video.options.forEach { option ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { onPick(video, option) }
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Icon(
-                            if (option.isAudio) Icons.Outlined.Audiotrack else Icons.Outlined.Videocam,
-                            contentDescription = null,
-                            tint = Violet400,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Text(option.label, color = TextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                        if (option.sizeBytes > 0) {
-                            Text("~${formatDownloadSize(option.sizeBytes)}", color = TextMuted, fontSize = 12.sp)
-                        }
-                    }
+                else -> {
+                    VideoHeader(video)
+                    val (audio, pictures) = video.options.partition { it.isAudio }
+                    GroupLabel("Video")
+                    pictures.forEach { OptionCard(it) { onPick(video, it) } }
+                    GroupLabel("Audio")
+                    audio.forEach { OptionCard(it) { onPick(video, it) } }
                 }
             }
         }
     }
 }
+
+@Composable
+private fun VideoHeader(video: SocialVideo) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        video.thumbnail?.let { url ->
+            AsyncImage(
+                model = url,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.width(120.dp).aspectRatio(16f / 9f).clip(SoftShape),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                video.title,
+                color = TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val clock = video.duration.takeIf { it > 0 }?.let { "%d:%02d".format(it / 60, it % 60) }
+            val meta = listOfNotNull(video.uploader?.takeIf { it.isNotBlank() }, clock).joinToString(" · ")
+            if (meta.isNotEmpty()) {
+                Text(meta, color = TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupLabel(text: String) {
+    Text(
+        text,
+        color = TextMuted,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 2.dp),
+    )
+}
+
+@Composable
+private fun OptionCard(option: SocialOption, onClick: () -> Unit) {
+    val choice = option.format.substringAfter(':')
+    val height = choice.toIntOrNull() ?: 0
+    val badge = when {
+        option.isAudio -> null
+        height >= 2160 -> "4K"
+        height >= 720 -> "HD"
+        else -> "SD"
+    }
+    val title = when {
+        option.isAudio -> choice.uppercase()
+        height > 0 -> "${height}p"
+        else -> option.label
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(SoftShape)
+            .background(TextPrimary.copy(alpha = 0.05f))
+            .border(1.dp, TextPrimary.copy(alpha = 0.12f), SoftShape)
+            .clickable(onClick = onClick)
+            .padding(start = 10.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(SoftShape)
+                .background(Brush.linearGradient(if (option.isAudio) AUDIO_BADGE else VIDEO_BADGE)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (badge == null) {
+                Icon(Icons.Outlined.Audiotrack, null, tint = Color.White, modifier = Modifier.size(20.dp))
+            } else {
+                Text(badge, color = Color(0xFF04130C), fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Text(if (option.isAudio) "Audio only" else "MP4 video", color = TextMuted, fontSize = 11.sp)
+        }
+        if (option.sizeBytes > 0) {
+            Text("~${formatDownloadSize(option.sizeBytes)}", color = TextSecondary, fontSize = 12.sp)
+        }
+        Icon(Icons.Outlined.Download, null, tint = TextMuted, modifier = Modifier.size(18.dp))
+    }
+}
+
+private val VIDEO_BADGE = listOf(Color(0xFF34D399), Color(0xFF0EA968))
+private val AUDIO_BADGE = listOf(Color(0xFFA78BFA), Color(0xFF7C5CF0))

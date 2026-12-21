@@ -1,7 +1,7 @@
 {
   "name": "vgallery-windows",
   "private": true,
-  "version": "1.5.5",
+  "version": "1.5.6",
   "type": "module",
   "description": "VGallery for Windows - your photo library, scrolled like reels.",
   "scripts": {

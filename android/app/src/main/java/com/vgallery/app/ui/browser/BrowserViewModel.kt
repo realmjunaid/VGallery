@@ -38,6 +38,8 @@ import java.util.UUID
 import com.vgallery.app.data.download.SocialDownloader
 import com.vgallery.app.data.download.SocialOption
 import com.vgallery.app.data.download.SocialVideo
+import com.vgallery.app.data.download.isSocialVideoPage
+import com.vgallery.app.data.download.isSocialVideoUrl
 import javax.inject.Inject
 
 data class BrowserTab(
@@ -1115,6 +1117,11 @@ class BrowserViewModel @Inject constructor(
     }
 
     suspend fun inspectSocial(url: String): SocialVideo = social.inspect(url)
+
+    /** Called as the user browses, so the quality list is ready when they ask for it. */
+    fun readAheadSocial(url: String) {
+        if (isSocialVideoPage(url)) social.prefetch(url) else if (isSocialVideoUrl(url)) social.warmUp()
+    }
 
     fun enqueueSocial(url: String, video: SocialVideo, option: SocialOption) {
         val name = video.title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(60)

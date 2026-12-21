@@ -8,11 +8,19 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -34,7 +42,14 @@ fun socialErrorText(message: String?): String = when {
 /** One choice in the social download sheet. [format] is stored with the download. */
 data class SocialOption(val label: String, val format: String, val isAudio: Boolean, val sizeBytes: Long)
 
-data class SocialVideo(val title: String, val options: List<SocialOption>)
+data class SocialVideo(
+    val title: String,
+    val options: List<SocialOption>,
+    val thumbnail: String? = null,
+    val uploader: String? = null,
+    /** Seconds; 0 when the site does not say. */
+    val duration: Int = 0,
+)
 
 private val SOCIAL_HOSTS = listOf(
     "youtube.com", "youtu.be", "facebook.com", "fb.watch",
@@ -47,6 +62,23 @@ fun isSocialVideoUrl(url: String): Boolean {
     return SOCIAL_HOSTS.any { host == it || host.endsWith(".$it") }
 }
 
+/** True for the page of one video, worth reading before the user asks for it. */
+fun isSocialVideoPage(url: String): Boolean {
+    if (!isSocialVideoUrl(url)) return false
+    val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+    val host = uri.host.lowercase()
+    val path = uri.path.orEmpty()
+    fun on(site: String) = host == site || host.endsWith(".$site")
+    return when {
+        on("youtube.com") -> path == "/watch" || path.startsWith("/shorts/")
+        on("youtu.be") || on("fb.watch") -> path.length > 1
+        on("facebook.com") -> path.startsWith("/watch") || path.startsWith("/reel/") || "/videos/" in path
+        on("tiktok.com") -> "/video/" in path
+        on("instagram.com") -> path.startsWith("/reel") || path.startsWith("/p/") || path.startsWith("/tv/")
+        else -> "/status/" in path
+    }
+}
+
 /**
  * Video and audio from social sites, through the bundled yt-dlp and ffmpeg. The first use
  * unpacks them, and yt-dlp itself is updated once a day because these sites change often.
@@ -57,31 +89,104 @@ class SocialDownloader @Inject constructor(
 ) {
     private val setup = Mutex()
     private var ready = false
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val updating = AtomicBoolean(false)
+
+    private class Reading(val video: Deferred<SocialVideo>, val at: Long = System.currentTimeMillis())
+
+    /** Video details read in the last few minutes, or being read now, by page address. */
+    private val readings = ConcurrentHashMap<String, Reading>()
+
+    private val prefs get() = context.getSharedPreferences("social_downloader", Context.MODE_PRIVATE)
+
+    /** Without this the library runs yt-dlp with --no-cache-dir and it re-solves the site every time. */
+    private val cacheDir get() = File(context.cacheDir, "yt-dlp").absolutePath
 
     private suspend fun ensureReady() = setup.withLock {
         if (ready) return@withLock
         withContext(Dispatchers.IO) {
             YoutubeDL.getInstance().init(context)
             FFmpeg.getInstance().init(context)
-            val prefs = context.getSharedPreferences("social_downloader", Context.MODE_PRIVATE)
-            if (System.currentTimeMillis() - prefs.getLong("updated", 0L) > UPDATE_EVERY_MS) {
-                // Offline or rate limited: the bundled or last downloaded yt-dlp still runs.
-                runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE) }
-                    .onSuccess { prefs.edit().putLong("updated", System.currentTimeMillis()).apply() }
-            }
+            // Only the very first run waits for an update: the bundled yt-dlp can be too old.
+            if (prefs.getLong("updated", 0L) == 0L) update()
         }
         ready = true
     }
 
+    private fun update() {
+        // Offline or rate limited: the bundled or last downloaded yt-dlp still runs.
+        runCatching { YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE) }
+            .onSuccess { prefs.edit().putLong("updated", System.currentTimeMillis()).apply() }
+    }
+
+    /** The daily update, after an answer is out so nobody waits for it. */
+    private fun updateLaterIfStale() {
+        if (System.currentTimeMillis() - prefs.getLong("updated", 0L) <= UPDATE_EVERY_MS) return
+        if (!updating.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                update()
+            } finally {
+                updating.set(false)
+            }
+        }
+    }
+
+    /** Unpacks the tools early, on a social site. */
+    fun warmUp() {
+        scope.launch { runCatching { ensureReady() } }
+    }
+
+    /**
+     * Reads a video page before the user asks, one at a time. It never uses the browser's
+     * cookies: those are only sent after the user presses the button.
+     */
+    fun prefetch(url: String) {
+        if (fresh(url) != null || readings.values.any { !it.video.isCompleted }) return
+        readings[url] = Reading(scope.async { read(url, signIn = false) })
+    }
+
+    private fun fresh(url: String): Reading? {
+        readings.values.removeAll { System.currentTimeMillis() - it.at > KEEP_MS }
+        return readings[url]
+    }
+
     /** What can be downloaded from the video at [url]. */
     suspend fun inspect(url: String): SocialVideo {
+        fresh(url)?.let { known ->
+            try {
+                return known.video.await()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                // A read-ahead that failed gets a real attempt below.
+                readings.remove(url, known)
+            }
+        }
+        val reading = Reading(scope.async { read(url, signIn = true) })
+        readings[url] = reading
+        return try {
+            reading.video.await()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            readings.remove(url, reading)
+            throw e
+        }
+    }
+
+    private suspend fun read(url: String, signIn: Boolean): SocialVideo {
         ensureReady()
         return withContext(Dispatchers.IO) {
-            val info = withSignIn(url) { cookies ->
-                val request = YoutubeDLRequest(url).addOption("--no-playlist")
+            val fetch = { cookies: File? ->
+                val request = YoutubeDLRequest(url)
+                    .addOption("--no-playlist")
+                    .addOption("--cache-dir", cacheDir)
                 cookies?.let { request.addOption("--cookies", it.absolutePath) }
                 YoutubeDL.getInstance().getInfo(request)
             }
+            val info = if (signIn) withSignIn(url, fetch) else fetch(null)
+            updateLaterIfStale()
             val formats = info.formats.orEmpty()
             val audio = formats.filter { it.vcodec == "none" && it.acodec != "none" }
                 .maxOfOrNull { maxOf(it.fileSize, it.fileSizeApproximate) } ?: 0L
@@ -101,6 +206,9 @@ class SocialDownloader @Inject constructor(
                     SocialOption("Audio · M4A", "a:m4a", true, audio),
                     SocialOption("Audio · MP3", "a:mp3", true, 0L),
                 ),
+                thumbnail = info.thumbnail,
+                uploader = info.uploader,
+                duration = info.duration,
             )
         }
     }
@@ -118,6 +226,7 @@ class SocialDownloader @Inject constructor(
             val request = YoutubeDLRequest(url)
                 .addOption("--no-playlist")
                 .addOption("--no-mtime")
+                .addOption("--cache-dir", cacheDir)
                 .addOption("-o", "${dir.absolutePath}/%(title).60B [%(id)s].%(ext)s")
             val choice = format.substringAfter(':')
             if (format.startsWith("a:")) {
@@ -197,6 +306,7 @@ class SocialDownloader @Inject constructor(
 
     private companion object {
         const val UPDATE_EVERY_MS = 24 * 60 * 60 * 1000L
+        const val KEEP_MS = 10 * 60 * 1000L
         val TOTAL = Regex("""of\s+~?\s*([\d.]+)(KiB|MiB|GiB|B)""")
         val SPEED = Regex("""at\s+([\d.]+)(KiB|MiB|GiB|B)/s""")
     }
