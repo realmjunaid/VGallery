@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -760,10 +761,9 @@ class TeleDriveRepository @Inject constructor(
                 runCatching { client.getMessage(chat, serverToTdlibId(thumbId)) }.getOrNull()
                     ?.let { it.media()?.file }
             }
-            val thumbnailFile: TdApi.File? = ownThumbnail ?: document?.thumbnail
-            if (thumbnailFile != null) {
-                val local = runCatching { client.download(thumbnailFile) }.getOrNull()
-                    ?: return@withLock null
+            // A preview that will not download must not end the search: try the next source.
+            for (preview in listOfNotNull(ownThumbnail, document?.thumbnail)) {
+                val local = runCatching { client.download(preview) }.getOrNull() ?: continue
                 withContext(Dispatchers.IO) {
                     target.parentFile?.mkdirs()
                     local.copyTo(target, overwrite = true)
@@ -771,7 +771,11 @@ class TeleDriveRepository @Inject constructor(
                 _cacheSize.update { it + target.length() }
                 return@withLock target
             }
-            // No Telegram thumbnail: the minithumbnail is a tiny blurred JPEG preview.
+            // A photo sent without any preview: shrink the photo itself.
+            if (entry.kind == "image") {
+                thumbnailFromImage(entry, document?.file, target)?.let { return@withLock it }
+            }
+            // The minithumbnail is a tiny blurred JPEG preview.
             val mini = document?.minithumbnail
             if (mini != null && mini.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
@@ -785,6 +789,37 @@ class TeleDriveRepository @Inject constructor(
             // already there, else by reading just the parts the decoder asks for.
             if (entry.kind == "video") return@withLock firstFrame(entry, target)
             null
+        }
+    }
+
+    /**
+     * A thumbnail made from the photo itself, for one that has none in Telegram (documents
+     * carry no preview unless the sender attached one). Very large or split files are skipped.
+     */
+    private suspend fun thumbnailFromImage(entry: DriveEntry, file: TdApi.File?, target: File): File? {
+        if (entry.size > THUMB_SOURCE_MAX_BYTES || entry.effectiveParts().size > 1) return null
+        val cached = File(mediaDir, "${entry.msgId}-${sanitizeFileName(entry.name)}")
+        val source = cached.takeIf { it.exists() }
+            ?: file?.let { runCatching { client.download(it) }.getOrNull() }
+            ?: return null
+        return withContext(Dispatchers.IO) {
+            try {
+                // ImageDecoder applies the photo's EXIF rotation.
+                val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(source)) { decoder, info, _ ->
+                    val longest = maxOf(info.size.width, info.size.height)
+                    decoder.setTargetSampleSize((longest / THUMB_MAX_SIDE).coerceAtLeast(1))
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+                target.parentFile?.mkdirs()
+                FileOutputStream(target).use { bitmap.compress(Bitmap.CompressFormat.JPEG, THUMB_QUALITY, it) }
+                bitmap.recycle()
+                _cacheSize.update { it + target.length() }
+                target
+            } catch (_: Exception) {
+                null
+            } catch (_: OutOfMemoryError) {
+                null
+            }
         }
     }
 
@@ -1056,6 +1091,7 @@ class TeleDriveRepository @Inject constructor(
         private const val FRAME_PROBE_BLOCK = 512L * 1024
         private const val FRAME_PROBE_BUDGET = 24L * 1024 * 1024
         private const val THUMB_MAX_SIDE = 320
+        private const val THUMB_SOURCE_MAX_BYTES = 20L * 1024 * 1024
         private const val THUMB_QUALITY = 80
         private const val RANGE_BUFFER = 1L shl 20
         private const val PIN_RETRY_MS = 1_500L

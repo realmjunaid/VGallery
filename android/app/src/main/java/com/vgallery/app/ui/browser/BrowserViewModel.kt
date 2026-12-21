@@ -35,6 +35,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import com.vgallery.app.data.download.SocialDownloader
+import com.vgallery.app.data.download.SocialOption
+import com.vgallery.app.data.download.SocialVideo
 import javax.inject.Inject
 
 data class BrowserTab(
@@ -105,6 +108,7 @@ private fun initialBrowserState(): BrowserUiState {
 @OptIn(FlowPreview::class)
 @HiltViewModel
 class BrowserViewModel @Inject constructor(
+    private val social: SocialDownloader,
     private val downloadRepository: DownloadRepository,
     private val preferences: AppPreferences,
 ) : ViewModel() {
@@ -1108,6 +1112,24 @@ class BrowserViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    suspend fun inspectSocial(url: String): SocialVideo = social.inspect(url)
+
+    fun enqueueSocial(url: String, video: SocialVideo, option: SocialOption) {
+        val name = video.title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(60)
+        val extension = if (option.isAudio) option.format.substringAfter(':') else "mp4"
+        downloadRepository.enqueue(
+            DownloadRequest(
+                url = url,
+                fileName = "$name.$extension",
+                category = if (option.isAudio) DownloadCategory.AUDIO else DownloadCategory.VIDEO,
+                contentLength = option.sizeBytes,
+                format = option.format,
+            ),
+            // The same video may be wanted again in another quality or as audio.
+            allowDuplicate = true,
+        )
     }
 
     private fun mimeForGrab(item: GrabbedMedia): String? {

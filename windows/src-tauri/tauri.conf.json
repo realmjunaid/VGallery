@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VGallery",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "identifier": "me.mjunaid.vgallery",
   "build": {
     "beforeDevCommand": "npm run dev",

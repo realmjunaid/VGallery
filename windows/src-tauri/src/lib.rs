@@ -20,6 +20,7 @@ mod browser;
 mod download;
 mod gallery_album;
 mod mega;
+mod social;
 mod telegram;
 mod update;
 
@@ -1441,6 +1442,7 @@ pub fn run() {
             download::downloads_start,
             download::downloads_retry,
             download::gallery_album_start,
+            social::social_inspect,
             browser::browser_open,
             browser::browser_set_bounds,
             browser::browser_set_visible,

@@ -25,6 +25,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import com.yausername.youtubedl_android.YoutubeDL
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.coroutineContext
@@ -43,6 +44,7 @@ typealias DownloadProgressCallback = (
  */
 @Singleton
 class ParallelDownloadEngine @Inject constructor(
+    private val social: SocialDownloader,
     @ApplicationContext private val context: Context,
 ) {
 
@@ -62,11 +64,13 @@ class ParallelDownloadEngine @Inject constructor(
     suspend fun pause(id: String) {
         pauseFlags[id] = true
         jobs[id]?.cancel()
+        social.stop(id)
     }
 
     suspend fun cancel(id: String) {
         pauseFlags.remove(id)
         jobs[id]?.cancel()
+        social.stop(id)
         deleteWorkDir(id)
     }
 
@@ -88,6 +92,9 @@ class ParallelDownloadEngine @Inject constructor(
         workDir.mkdirs()
 
         try {
+            item.format?.let { format ->
+                return@withContext downloadSocial(item, format, workDir, onProgress, onMetaResolved)
+            }
             if (!request.megaKeyB64.isNullOrBlank()) {
                 return@withContext downloadMegaEncrypted(
                     id = id,
@@ -176,6 +183,34 @@ class ParallelDownloadEngine @Inject constructor(
         } finally {
             jobs.remove(id)
         }
+    }
+
+    /** A video or audio from a social page, fetched by yt-dlp and published like any file. */
+    private suspend fun downloadSocial(
+        item: DownloadItem,
+        format: String,
+        workDir: File,
+        onProgress: DownloadProgressCallback,
+        onMetaResolved: (fileName: String, mimeType: String?) -> Unit,
+    ): String {
+        val file = try {
+            social.download(item.id, item.url, format, workDir, onProgress)
+        } catch (e: Exception) {
+            if (pauseFlags.remove(item.id) == true) throw PauseRequestedException()
+            if (e is YoutubeDL.CanceledException) throw CancellationException("Download cancelled.")
+            // Not an IOException: yt-dlp has already retried, and its message says why.
+            throw IllegalStateException(socialErrorText(e.message))
+        }
+        val mime = when (file.extension.lowercase()) {
+            "mp4" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "m4a" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            else -> guessMimeType(file.name)
+        }
+        onMetaResolved(file.name, mime)
+        return publishDownload(file, file.name, mime, item.subfolder)
     }
 
     /**

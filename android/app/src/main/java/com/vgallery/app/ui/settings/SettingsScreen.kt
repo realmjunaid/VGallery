@@ -1421,13 +1421,13 @@ private fun TelegramSettingsSection(
                 Text("Save")
             }
             Text(
-                text = "Create an app at my.telegram.org to get these. api_hash is stored " +
-                    "encrypted by this device's Keystore.",
+                text = "api_hash is stored encrypted by this device's Keystore.",
                 color = TextMuted,
                 fontSize = 10.sp,
                 lineHeight = 14.sp,
                 modifier = Modifier.padding(top = 6.dp),
             )
+            TelegramApiGuide(hasKey = hasApiHash)
         }
 
         HorizontalDivider(color = SurfaceElevated, thickness = 0.5.dp)

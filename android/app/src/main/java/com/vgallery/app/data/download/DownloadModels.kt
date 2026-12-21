@@ -43,6 +43,8 @@ data class DownloadItem(
     val referer: String? = null,
     /** Gallery album folder under Downloads/VGallery (post title). */
     val subfolder: String? = null,
+    /** Set for a social page download: what yt-dlp should fetch from [url]. */
+    val format: String? = null,
 )
 
 fun DownloadItem.isArchive(): Boolean {
@@ -97,6 +99,7 @@ data class DownloadRequest(
      * Used when grabbing a multi-image album into one folder.
      */
     val subfolder: String? = null,
+    val format: String? = null,
 )
 
 data class PendingDownloadConfirm(

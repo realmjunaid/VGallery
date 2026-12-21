@@ -145,6 +145,7 @@ class DownloadRepository @Inject constructor(
                 cookies = request.cookies,
                 referer = request.referer,
                 subfolder = request.subfolder?.takeIf { it.isNotBlank() },
+                format = request.format,
             )
             requestExtras[id] = request.copy(
                 url = url,

@@ -1,6 +1,6 @@
 [package]
 name = "vgallery"
-version = "1.5.4"
+version = "1.5.5"
 description = "VGallery for Windows - your photo library, scrolled like reels."
 authors = ["M Junaid"]
 edition = "2021"

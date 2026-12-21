@@ -1,6 +1,7 @@
 package com.vgallery.app.ui.browser
 
 import androidx.webkit.WebViewCompat
+import com.vgallery.app.data.download.isSocialVideoUrl
 import com.vgallery.app.ui.theme.SoftShape
 
 import com.vgallery.app.ui.theme.SurfaceVariant
@@ -179,7 +180,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
-import com.vgallery.app.data.download.GalleryAlbumCrawler
 import com.vgallery.app.data.download.SavedPage
 import java.io.File
 import com.vgallery.app.ui.theme.Black
@@ -240,6 +240,7 @@ fun BrowserScreen(
     var grabItems by remember { mutableStateOf<List<GrabbedMedia>>(emptyList()) }
     var grabSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var grabSniffEpoch by remember { mutableStateOf(0) }
+    var socialUrl by remember { mutableStateOf<String?>(null) }
     val uploads = remember { FileUploadRequests() }
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -259,12 +260,10 @@ fun BrowserScreen(
             viewModel.showStatusToast("Open a page first")
             return
         }
-        // Multi-file gallery posts → album crawler (not DOM sniff of thumbs/ads).
-        val pageUrl = uiState.addressBar.trim()
-        if (GalleryAlbumCrawler.isGalleryAlbumUrl(pageUrl)) {
-            grabSheetVisible = false
-            grabLoading = false
-            viewModel.enqueueGalleryAlbum(pageUrl)
+        // In-page navigation (YouTube, Facebook) changes the URL without a page load.
+        val pageUrl = wv.url?.takeIf { it.startsWith("http") } ?: uiState.addressBar.trim()
+        if (isSocialVideoUrl(pageUrl)) {
+            socialUrl = pageUrl
             return
         }
         grabLoading = true
@@ -276,12 +275,11 @@ fun BrowserScreen(
             val merged = MediaGrabber.merge(found, sniffed)
             grabItems = merged
             // Prefer original/raw; leave HLS/thumbnails unchecked when better copies exist.
-            val originals = merged.filter { it.qualityScore >= 70 }
-            grabSelected = (if (originals.isNotEmpty()) originals else merged).map { it.id }.toSet()
+            grabSelected = merged.map { it.id }.toSet()
             grabLoading = false
             grabSniffEpoch++
             if (merged.isEmpty()) {
-                viewModel.showStatusToast("No media found on this page")
+                viewModel.showStatusToast("Nothing to download on this page")
             }
         }
     }
@@ -1358,6 +1356,19 @@ fun BrowserScreen(
             )
         }
 
+        socialUrl?.let { url ->
+            SocialDownloadSheet(
+                url = url,
+                load = viewModel::inspectSocial,
+                onPick = { video, option ->
+                    ensureDownloadNotifications()
+                    viewModel.enqueueSocial(url, video, option)
+                    socialUrl = null
+                },
+                onDismiss = { socialUrl = null },
+            )
+        }
+
         if (grabSheetVisible) {
             MediaGrabSheet(
                 loading = grabLoading,
@@ -2103,7 +2114,9 @@ private fun formatHistoryTime(epochMs: Long): String {
     }
 }
 
-private fun formatDownloadSize(bytes: Long): String {
+private val WEB_SCHEMES = setOf("http", "https", "about", "data", "blob", "file", "javascript", null)
+
+internal fun formatDownloadSize(bytes: Long): String {
     if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
     if (kb < 1024.0) return "${kb.roundToInt()} KB"
@@ -3340,7 +3353,10 @@ internal fun createTabWebView(
                 ) {
                     return true
                 }
-                return u.startsWith("magnet:", ignoreCase = true) || openExternalLink(view, request)
+                // A site's link into its own app (TikTok does this unasked) is not a page: loading
+                // it would replace the site with an "unknown URL scheme" error.
+                val appOnly = request.url?.scheme?.lowercase() !in WEB_SCHEMES
+                return u.startsWith("magnet:", ignoreCase = true) || openExternalLink(view, request) || appOnly
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -3655,7 +3671,7 @@ private fun MediaGrabSheet(
                     }
                     items.isEmpty() -> {
                         Text(
-                            text = "No video, audio, photos, or MEGA links found on this page.",
+                            text = "This button downloads MEGA links and videos from social sites.",
                             color = TextSecondary,
                             fontSize = 14.sp,
                         )

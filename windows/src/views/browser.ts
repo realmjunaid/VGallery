@@ -3,6 +3,9 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   browserBack,
   browserCapture,
+  browserCurrentUrl,
+  socialInspect,
+  type SocialOption,
   browserClearData,
   browserClose,
   browserEval,
@@ -28,6 +31,7 @@ import {
   type BrowserExtensionInfo,
   type PopupBounds,
 } from "../lib/api";
+import { formatBytes } from "../lib/format";
 import {
   addBookmark,
   addShortcut,
@@ -356,6 +360,11 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     }),
   );
   track(
+    listen<string>("vgallery:browser-social", (event) => {
+      void openSocialDownload(String(event.payload || ""));
+    }),
+  );
+  track(
     listen<string>("vgallery:browser-popup", (event) => {
       const url = String(event.payload || "").trim();
       if (!url) return;
@@ -616,6 +625,91 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     showSwitcher = false;
     menuOpen = false;
     paint();
+  }
+
+  /** The Download button under a social video: pick a resolution or audio only. */
+  async function openSocialDownload(label: string): Promise<void> {
+    const id = tabIdFromLabel(label);
+    if (!id || id !== visibleTabId || hasOverlay()) return;
+    // YouTube and Facebook change videos without a page load, so ask the page.
+    const url = await browserCurrentUrl(label).catch(() => tabs.get(id)?.url ?? "");
+    if (!url) return;
+    await freezePage();
+    let note: HTMLElement | null = null;
+    // First use only: show how far the tool download has got.
+    const off = await listen<string>("vgallery:social-tools", (event) => {
+      if (note) note.textContent = `Getting the video tools. ${event.payload}`;
+    });
+    openSheet("Download video", (close) => {
+      const body = h(
+        "div",
+        { class: "sheet-body social-list" },
+        (note = h("p", { class: "social-note" }, "Reading the video\u2026 The first time also downloads the video tools (about 160 MB), so it takes a few minutes.")),
+      );
+      socialInspect(url)
+        .then((video) => {
+          const choose = (option: SocialOption) => {
+            close();
+            void downloadsAdd({
+              url,
+              referer: url,
+              format: option.format,
+              fileName: `${video.title}.${option.isAudio ? option.format.slice(2) : "mp4"}`,
+              allowDuplicate: true,
+            })
+              .then(() => {
+                toast("Queued in Downloads");
+                ctx.onOpenDownloads?.();
+              })
+              .catch((error) => toast(String(error), "error"));
+          };
+          const row = (option: SocialOption) => {
+            const height = parseInt(option.label, 10);
+            const badge = option.isAudio ? "\u266a" : height >= 2160 ? "4K" : height >= 720 ? "HD" : "SD";
+            return h(
+              "button",
+              { class: `social-option ${option.isAudio ? "audio" : ""}`.trim(), type: "button", onclick: () => choose(option) },
+              h("span", { class: "social-badge" }, badge),
+              h(
+                "span",
+                { class: "social-label" },
+                option.isAudio ? option.format.slice(2).toUpperCase() : option.label,
+                h("small", {}, option.isAudio ? "Audio only" : "MP4 video"),
+              ),
+              h("span", { class: "social-size" }, option.sizeBytes ? formatBytes(option.sizeBytes) : ""),
+              h("span", { class: "social-go" }, icon("download", 16)),
+            );
+          };
+          const group = (name: string, options: SocialOption[]) => [
+            h("h3", { class: "social-group" }, name),
+            h("div", { class: "social-grid" }, ...options.map(row)),
+          ];
+          const clock = (seconds: number) =>
+            `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+          const thumb = video.thumbnail
+            ? h("img", { class: "social-thumb", src: video.thumbnail, alt: "", referrerPolicy: "no-referrer" })
+            : null;
+          thumb?.addEventListener("error", () => thumb.remove());
+          body.replaceChildren(
+            h(
+              "div",
+              { class: "social-head" },
+              thumb,
+              h(
+                "div",
+                { class: "social-meta" },
+                h("p", { class: "social-title" }, video.title),
+                h("p", { class: "social-note" }, [video.uploader, video.duration ? clock(video.duration) : ""].filter(Boolean).join(" \u00b7 ")),
+              ),
+            ),
+            ...group("Video", video.options.filter((o) => !o.isAudio)),
+            ...group("Audio", video.options.filter((o) => o.isAudio)),
+          );
+        })
+        .catch((error) => body.replaceChildren(h("p", { class: "social-note" }, String(error))))
+        .finally(off);
+      return body;
+    });
   }
 
   /** Lists every image and video in the page and queues the picked ones in Downloads. */

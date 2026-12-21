@@ -194,6 +194,8 @@ export interface AddDownloadRequest {
   contentLength?: number;
   /** Queue again even if the same URL is already listed. */
   allowDuplicate?: boolean;
+  /** Social video choice: `v:<height>`, `v:best`, `a:m4a` or `a:mp3`. */
+  format?: string;
 }
 
 export const downloadsList = (): Promise<DownloadSnapshot> => invoke<DownloadSnapshot>("downloads_list");
@@ -285,6 +287,22 @@ export const browserForward = (label: string): Promise<void> =>
   invoke<void>("browser_forward", { label });
 export const browserReload = (label: string): Promise<void> =>
   invoke<void>("browser_reload", { label });
+export interface SocialOption {
+  label: string;
+  format: string;
+  isAudio: boolean;
+  sizeBytes: number;
+}
+export interface SocialVideo {
+  title: string;
+  thumbnail: string;
+  uploader: string;
+  /** Seconds; 0 when unknown. */
+  duration: number;
+  options: SocialOption[];
+}
+export const socialInspect = (url: string): Promise<SocialVideo> =>
+  invoke<SocialVideo>("social_inspect", { url });
 export const browserCurrentUrl = (label: string): Promise<string> =>
   invoke<string>("browser_current_url", { label });
 export const browserClose = (label: string): Promise<void> =>

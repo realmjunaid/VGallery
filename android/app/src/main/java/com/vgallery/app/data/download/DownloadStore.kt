@@ -118,6 +118,7 @@ class DownloadStore @Inject constructor(
             put("cookies", item.cookies)
             put("referer", item.referer)
             put("subfolder", item.subfolder)
+            put("format", item.format)
         }
 
         fun decodeItems(array: JSONArray): List<DownloadItem> = buildList {
@@ -160,6 +161,7 @@ class DownloadStore @Inject constructor(
                 cookies = obj.optString("cookies").takeIf { it.isNotBlank() },
                 referer = obj.optString("referer").takeIf { it.isNotBlank() },
                 subfolder = obj.optString("subfolder").takeIf { it.isNotBlank() },
+                format = obj.optString("format").takeIf { it.isNotBlank() },
             )
         }.getOrNull()
     }

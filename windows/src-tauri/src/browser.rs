@@ -177,6 +177,8 @@ pub async fn browser_open(
     let handle_popup = app.clone();
     let handle_extension = app.clone();
     let label_popup = label.clone();
+    let handle_social = app.clone();
+    let label_social = label.clone();
     let handle_nav = app.clone();
     let handle_title = app.clone();
     let label_nav = label.clone();
@@ -184,7 +186,12 @@ pub async fn browser_open(
     let mut builder = WebviewBuilder::new(label.clone(), WebviewUrl::External(parsed))
         .browser_extensions_enabled(true)
         .initialization_script(POPUP_INJECT)
+        .initialization_script(crate::social::BUTTON_SCRIPT)
         .on_navigation(move |url| {
+            if url.scheme() == crate::social::SCHEME {
+                let _ = handle_social.emit("vgallery:browser-social", label_social.clone());
+                return false;
+            }
             if url.scheme() == POPUP_SCHEME {
                 // The site setting decides; a page cannot open popups by itself.
                 let allowed = handle_extension

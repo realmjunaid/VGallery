@@ -48,6 +48,7 @@ import {
 import { askDialog, animateOut, enterOnce, h, openSheet, toast } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { openFeed } from "./feed";
+import { telegramGuide } from "./telegramGuide";
 
 type SubTab = "photos" | "videos";
 type LoginStage = "key" | "qr" | "phone" | "code" | "password";
@@ -448,7 +449,7 @@ export async function renderTeleDrive(
       h(
         "p",
         { class: "td-note" },
-        "Create an app at my.telegram.org (API development tools) and paste its api_id and api_hash. They stay on this device, the hash encrypted by Windows.",
+        "Paste your own api_id and api_hash. They stay on this device, the hash encrypted by Windows.",
       ),
       h("label", { class: "field-label" }, "api_id"),
       apiId,
@@ -459,6 +460,7 @@ export async function renderTeleDrive(
         { class: "td-row" },
         h("button", { class: "btn btn-primary", type: "button", onclick: save }, "Save"),
       ),
+      telegramGuide(cachedStatus?.apiHashSet !== true),
     );
   }
 

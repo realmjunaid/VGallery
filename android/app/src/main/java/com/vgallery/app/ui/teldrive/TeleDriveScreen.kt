@@ -139,6 +139,7 @@ import com.vgallery.app.ui.theme.motionSpec
 import com.vgallery.app.ui.theme.pressScale
 import com.vgallery.app.ui.theme.rememberLastNonNull
 import java.io.File
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
@@ -900,6 +901,15 @@ private fun Chip(label: String, active: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** Telegram may still be connecting on the first try, so an empty result is asked for again. */
+private suspend fun retryingThumbnail(load: suspend () -> File?): File? {
+    for (wait in longArrayOf(2_000, 6_000, 15_000)) {
+        load()?.let { return it }
+        delay(wait)
+    }
+    return load()
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MediaTile(
@@ -918,7 +928,7 @@ private fun MediaTile(
         initialValue = null,
         entry.id,
         cacheGeneration,
-    ) { value = thumbnail() }
+    ) { value = retryingThumbnail(thumbnail) }
     val interactionSource = remember { MutableInteractionSource() }
     Column(modifier.fillMaxWidth()) {
         Box(
@@ -1007,7 +1017,7 @@ private fun FolderTile(
         initialValue = null,
         name,
         cacheGeneration,
-    ) { value = cover?.invoke() }
+    ) { value = cover?.let { retryingThumbnail(it) } }
     val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier
@@ -1088,7 +1098,7 @@ private fun DriveFolderCard(
     modifier: Modifier = Modifier,
 ) {
     val first = entries.minByOrNull { it.name.lowercase() }?.id
-    val coverFile by produceState<File?>(initialValue = null, path, first, cacheGeneration) { value = cover() }
+    val coverFile by produceState<File?>(initialValue = null, path, first, cacheGeneration) { value = retryingThumbnail(cover) }
     AlbumCard(
         album = DeviceAlbum(
             name = folderParts(path).lastOrNull() ?: path,

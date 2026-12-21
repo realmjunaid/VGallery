@@ -50,7 +50,7 @@ object MediaGrabber {
         }
         val upgraded = upgradeToOriginalUrl(url)
         val kind = kindFromUrl(upgraded) ?: kindFromMime(mimeType) ?: return null
-        if (kind == GrabbedMedia.Kind.IMAGE && isJunkImage(upgraded)) return null
+        if (!isGrabbable(kind)) return null
         // Skip adaptive stream playlists when we want raw progressive files —
         // still record but with low score so originals win in merge.
         val (score, label) = qualityFor(upgraded, kind)
@@ -69,6 +69,10 @@ object MediaGrabber {
         }
         return item
     }
+
+    /** The download button takes MEGA links only; social videos go through [SocialDownloadSheet]. */
+    fun isGrabbable(kind: GrabbedMedia.Kind): Boolean =
+        kind == GrabbedMedia.Kind.MEGA_FILE || kind == GrabbedMedia.Kind.MEGA_FOLDER
 
     fun kindFromUrl(url: String): GrabbedMedia.Kind? {
         val u = url.trim()
@@ -133,6 +137,7 @@ object MediaGrabber {
             }
         }
         return byStem.values
+            .filter { isGrabbable(it.kind) }
             .sortedWith(
                 compareBy<GrabbedMedia> { kindRank[it.kind] ?: 9 }
                     .thenByDescending { it.qualityScore }

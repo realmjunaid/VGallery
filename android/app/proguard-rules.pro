@@ -27,3 +27,11 @@
 -keepnames enum com.vgallery.app.data.preferences.AspectRatioMode
 -keepnames enum com.vgallery.app.data.preferences.ThemeMode
 -keepnames enum com.vgallery.app.data.preferences.AccentChoice
+
+# youtubedl-android: VideoInfo is filled by Jackson through reflection, and the Python and
+# ffmpeg archives are unpacked with commons-compress.
+-keep class com.yausername.** { *; }
+-keep class com.fasterxml.jackson.** { *; }
+-keep class org.apache.commons.compress.** { *; }
+-dontwarn com.fasterxml.jackson.databind.**
+-dontwarn org.apache.commons.compress.**

@@ -25,6 +25,7 @@ import { formatBytes, plural } from "../lib/format";
 import { icon, type IconName } from "../lib/icons";
 import { ACCENTS, clampSeconds, type AccentName, type Settings, type ThemeMode } from "../lib/settings";
 import { createTag, deleteTag, loadTags, renameTag } from "../lib/tags";
+import { telegramGuide } from "./telegramGuide";
 
 const UPDATE_REPO = "realmjunaid/vgallery";
 const RELEASES_API = `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=100`;
@@ -1071,7 +1072,7 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
       h(
         "p",
         { class: "setting-note" },
-        "TeleDrive keeps your photos and videos in your own Telegram account. Create an app at my.telegram.org and paste its api_id and api_hash here, then connect from the TeleDrive tab.",
+        "TeleDrive keeps your photos and videos in your own Telegram account. Add your own api_id and api_hash here (the guide below shows how), then connect from the TeleDrive tab.",
       ),
       (() => {
         const apiId = h("input", {
@@ -1086,8 +1087,10 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
           placeholder: "api_hash",
           spellcheck: "false",
         }) as HTMLInputElement;
+        const guide = telegramGuide(false) as HTMLDetailsElement;
         void telegramStatus()
           .then((status) => {
+            guide.open = !status.apiHashSet;
             apiId.value = status.apiId;
             apiHash.placeholder = status.apiHashSet ? "Saved (enter to replace)" : "api_hash";
           })
@@ -1120,6 +1123,7 @@ export function renderSettings(container: HTMLElement, ctx: SettingsContext): vo
               "Save key",
             ),
           ),
+          guide,
           h(
             "div",
             { class: "inline-actions" },

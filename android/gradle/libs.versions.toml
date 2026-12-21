@@ -5,6 +5,7 @@ ksp = "2.1.20-1.0.32"
 composeBom = "2025.05.01"
 media3 = "1.7.1"
 coil = "3.2.0"
+ytdlp = "0.18.1"
 hilt = "2.56.2"
 hiltNavigationCompose = "1.2.0"
 navigationCompose = "2.9.0"
@@ -59,6 +60,8 @@ androidx-media3-session = { group = "androidx.media3", name = "media3-session", 
 coil-compose = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref = "coil" }
 coil-gif = { group = "io.coil-kt.coil3", name = "coil-gif", version.ref = "coil" }
 coil-video = { group = "io.coil-kt.coil3", name = "coil-video", version.ref = "coil" }
+youtubedl-library = { group = "io.github.junkfood02.youtubedl-android", name = "library", version.ref = "ytdlp" }
+youtubedl-ffmpeg = { group = "io.github.junkfood02.youtubedl-android", name = "ffmpeg", version.ref = "ytdlp" }
 coil-network = { group = "io.coil-kt.coil3", name = "coil-network-okhttp", version.ref = "coil" }
 
 # Hilt DI

@@ -83,6 +83,9 @@ pub struct DownloadItem {
     /// Persisted so a paused MEGA download can decrypt again after restart.
     #[serde(default)]
     pub mega_key_b64: String,
+    /// Non-empty for a social video: `v:<height>`, `v:best`, `a:m4a` or `a:mp3`.
+    #[serde(default)]
+    pub format: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -126,6 +129,8 @@ pub struct AddDownloadRequest {
     pub content_length: i64,
     #[serde(default)]
     pub allow_duplicate: bool,
+    #[serde(default)]
+    pub format: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -967,6 +972,9 @@ fn run_job(app: AppHandle, inner: Arc<Mutex<Inner>>, id: String) {
     };
 
     let result = (|| -> Result<(PathBuf, u64, i64), String> {
+        if !item.format.is_empty() {
+            return run_social(&app, &inner, &id, &item);
+        }
         if crate::mega::is_mega_host(&item.url) || !item.mega_key_b64.is_empty() {
             return run_mega(&app, &inner, &id, &item);
         }
@@ -1169,7 +1177,8 @@ fn run_job(app: AppHandle, inner: Arc<Mutex<Inner>>, id: String) {
             patch_status(&app, &inner, &id, DownloadStatus::Cancelled, "", None, None, None);
         }
         Err(err) => {
-            let retryable = !is_forbidden(&err) && !is_disk_full(&err);
+            // yt-dlp already retries; its errors (sign in, blocked) do not fix themselves.
+            let retryable = item.format.is_empty() && !is_forbidden(&err) && !is_disk_full(&err);
             patch_status(
                 &app,
                 &inner,
@@ -1212,6 +1221,48 @@ fn run_job(app: AppHandle, inner: Arc<Mutex<Inner>>, id: String) {
         guard.control.remove(&id);
     }
     pump_queue(app, inner);
+}
+
+/// A social video: yt-dlp fetches into a work folder, then the file joins the others.
+fn run_social(
+    app: &AppHandle,
+    inner: &Arc<Mutex<Inner>>,
+    id: &str,
+    item: &DownloadItem,
+) -> Result<(PathBuf, u64, i64), String> {
+    let file = crate::social::run(
+        app,
+        id,
+        &item.url,
+        &item.format,
+        || match control_of(inner, id) {
+            ControlFlag::Run => None,
+            ControlFlag::Pause => Some("paused"),
+            ControlFlag::Cancel => Some("cancelled"),
+        },
+        |done, total, speed| patch_progress(app, inner, id, done, total, speed),
+    )?;
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "yt-dlp finished without a file.".to_string())?;
+    let mut named = item.clone();
+    named.file_name = name.clone();
+    if let Ok(mut guard) = inner.lock() {
+        if let Some(slot) = guard.items.iter_mut().find(|entry| entry.id == id) {
+            slot.file_name = name.clone();
+            slot.mime_type.clear();
+            slot.category = category_for(&name, "");
+        }
+    }
+    let dest = claim_final_path(app, inner, &named)?;
+    if fs::rename(&file, &dest).is_err() {
+        // The download folder can be on another drive.
+        fs::copy(&file, &dest).map_err(|e| e.to_string())?;
+    }
+    crate::social::discard(app, id);
+    let bytes = fs::metadata(&dest).map_err(|e| e.to_string())?.len();
+    Ok((dest, bytes, bytes as i64))
 }
 
 fn segments_path(part: &Path) -> PathBuf {
@@ -1705,6 +1756,7 @@ pub fn downloads_add(
         checksum_sha256: String::new(),
         cookies: request.cookies.trim().to_string(),
         mega_key_b64,
+        format: request.format.trim().to_string(),
     };
 
     let inner = state.arc();
@@ -1823,6 +1875,7 @@ pub fn downloads_remove(
         ensure_loaded(&app, &mut guard);
         let mut removed = 0usize;
         for id in &ids {
+            crate::social::discard(&app, id);
             if let Some(flag) = guard.control.get_mut(id) {
                 *flag = ControlFlag::Cancel;
             }
@@ -2153,6 +2206,7 @@ pub fn gallery_album_start(
                     cookies: cookies.clone(),
                     scheduled_at_ms: 0,
                     mega_key_b64: String::new(),
+                    format: String::new(),
                     content_length: -1,
                     allow_duplicate: false,
                 };
@@ -2196,6 +2250,7 @@ pub fn gallery_album_start(
                         checksum_sha256: String::new(),
                         cookies: req.cookies,
                         mega_key_b64: String::new(),
+                        format: String::new(),
                     };
                     if let Some(job) = guard.gallery_jobs.iter_mut().find(|j| j.id == job_file) {
                         job.download_ids.push(item.id.clone());
@@ -2329,6 +2384,7 @@ mod tests {
             checksum_sha256: String::new(),
             cookies: String::new(),
             mega_key_b64: String::new(),
+            format: String::new(),
         };
         assert!(duplicate_message(&[item.clone()], "https://example.com/a.bin").is_some());
         assert!(duplicate_message(&[item], "https://example.com/other.bin").is_none());
@@ -2361,6 +2417,7 @@ mod tests {
             checksum_sha256: String::new(),
             cookies: String::new(),
             mega_key_b64: String::new(),
+            format: String::new(),
         };
         let agent = agent_for(&item).expect("tls agent");
         let resp = agent.get(&item.url).call().expect("httpbin reachable");

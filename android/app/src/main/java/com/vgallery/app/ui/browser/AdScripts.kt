@@ -47,6 +47,8 @@ object AdScripts {
       var addStyle = function () {
         var root = document.head || document.documentElement;
         if (!root) return setTimeout(addStyle, 50);
+        // Only into web pages: in an XML document the rules would show up as text.
+        if (document.documentElement && !(document.documentElement instanceof HTMLElement)) return;
         var style = document.createElement('style');
         // One rule each, so a selector the engine does not know drops only itself.
         style.textContent = hide.map(function (s) { return s + '{display:none!important}'; }).join('');

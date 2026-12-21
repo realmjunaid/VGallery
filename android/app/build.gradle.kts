@@ -41,7 +41,7 @@ val missingReleaseSigning: List<String> = buildList {
 }
 
 /** Single place for the version: also names the APK file (vgallery_vX.Y.Z.apk). */
-val APP_VERSION_NAME = "1.5.4"
+val APP_VERSION_NAME = "1.5.5"
 
 android {
     namespace = "com.vgallery.app"
@@ -62,7 +62,7 @@ android {
         targetSdk = 36
         // VGallery starts fresh: new package identity, first version.
         // Bump APP_VERSION_NAME (and code) here; the APK file is named from it below.
-        versionCode = 46
+        versionCode = 47
         versionName = APP_VERSION_NAME
     }
 
@@ -106,11 +106,10 @@ android {
         buildConfig = true
     }
 
-    // Native libs stay compressed in the APK (the default): they are extracted on install,
-    // so the FileProvider and ExoPlayer keep reading plain files exactly as before.
+    // yt-dlp runs Python and ffmpeg as native files, so libs must be extracted on install.
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
     }
 
@@ -226,6 +225,10 @@ dependencies {
     implementation(libs.coil.video)
     // Without it Coil 3 cannot load http(s) images (site logos on the new-tab shortcuts).
     implementation(libs.coil.network)
+
+    // yt-dlp + ffmpeg for social media video / audio downloads (GPL-3.0).
+    implementation(libs.youtubedl.library)
+    implementation(libs.youtubedl.ffmpeg)
 
     // Hilt
     implementation(libs.hilt.android)

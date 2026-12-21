@@ -6178,3 +6178,28 @@ body:has(.feed-overlay) .sync-pill {
 .td-head-actions {
   margin-left: auto;
 }
+
+/* Telegram api_id / api_hash guide */
+.tg-guide { margin-top: 10px; text-align: left; font-size: 13px; line-height: 1.5; }
+.tg-guide summary { cursor: pointer; font-weight: 600; }
+.tg-guide ol { margin: 8px 0; padding-left: 20px; display: grid; gap: 6px; list-style: decimal; }
+.tg-guide p { margin: 0 0 8px; opacity: 0.7; }
+
+/* Social video download choices */
+.social-list { display: flex; flex-direction: column; gap: 8px; }
+.social-head { display: flex; gap: 14px; align-items: center; padding-bottom: 6px; }
+.social-thumb { width: 132px; aspect-ratio: 16 / 9; object-fit: cover; flex: none; border-radius: 8px; background: rgba(128, 128, 128, 0.15); }
+.social-meta { min-width: 0; }
+.social-title { margin: 0 0 4px; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.social-note { margin: 0; opacity: 0.65; font-size: 13px; line-height: 1.5; }
+.social-group { margin: 6px 0 0; font-size: 12px; font-weight: 600; opacity: 0.55; }
+.social-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+.social-option { display: flex; align-items: center; gap: 12px; padding: 8px 12px 8px 8px; border: 1px solid rgba(128, 128, 128, 0.22); border-radius: 10px; background: rgba(128, 128, 128, 0.07); color: inherit; font: inherit; text-align: left; cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease; }
+.social-option:hover, .social-option:focus-visible { border-color: rgba(52, 211, 153, 0.65); background: rgba(52, 211, 153, 0.1); transform: translateY(-1px); }
+.social-badge { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 8px; background: linear-gradient(135deg, #34d399, #0ea968); color: #04130c; font-size: 12px; font-weight: 800; }
+.social-option.audio .social-badge { background: linear-gradient(135deg, #a78bfa, #7c5cf0); color: #fff; font-size: 16px; }
+.social-label { flex: 1; display: flex; flex-direction: column; font-weight: 700; line-height: 1.25; }
+.social-label small { font-weight: 400; font-size: 11px; opacity: 0.55; }
+.social-size { font-size: 12px; opacity: 0.65; white-space: nowrap; }
+.social-go { display: grid; opacity: 0.4; }
+.social-option:hover .social-go { opacity: 1; color: #34d399; }
