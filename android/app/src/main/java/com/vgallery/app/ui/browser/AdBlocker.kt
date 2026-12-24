@@ -14,7 +14,7 @@ object AdBlocker {
     fun shouldBlock(url: String): Boolean {
         val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return false
         val host = uri.host?.lowercase(Locale.US) ?: return false
-        if (BLOCKED_SUFFIXES.any { host == it || host.endsWith(".$it") }) return true
+        if (isAdHost(host)) return true
         val pathAndQuery = buildString {
             append(uri.encodedPath.orEmpty().lowercase(Locale.US))
             uri.encodedQuery?.let {
@@ -34,8 +34,12 @@ object AdBlocker {
 
     /** True when [host] is one of the known ad or popunder networks. */
     fun isAdHost(host: String?): Boolean {
-        val name = host?.lowercase(Locale.US) ?: return false
-        return BLOCKED_SUFFIXES.any { name == it || name.endsWith(".$it") }
+        // Looks up the host and each parent domain, not every entry of the list.
+        var name = host?.lowercase(Locale.US) ?: return false
+        while (name !in BLOCKED_SUFFIXES) {
+            name = name.substringAfter('.', "").ifEmpty { return false }
+        }
+        return true
     }
 
     fun emptyResponse(): WebResourceResponse =
@@ -60,14 +64,10 @@ object AdBlocker {
         // Never block the main document of the page itself — only subresources / navigations
         // that match ad hosts or ad path markers.
         if (request.isForMainFrame) {
-            val host = request.url?.host?.lowercase(Locale.US)
-            if (!host.isNullOrBlank() && BLOCKED_SUFFIXES.any { host == it || host.endsWith(".$it") }) {
-                return emptyResponse()
-            }
-            return null
+            return if (isAdHost(request.url?.host)) emptyResponse() else null
         }
-        val listed = FilterLists.engine?.blocks(url, page, typeOf(request)) == true
-        return if (listed || shouldBlock(url)) emptyResponse() else null
+        val blocked = shouldBlock(url) || FilterLists.engine?.blocks(url, page, typeOf(request)) == true
+        return if (blocked) emptyResponse() else null
     }
 
     /** True when a window opening on [url] is a popup ad. */

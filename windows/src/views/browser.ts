@@ -3,21 +3,22 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   browserBack,
   browserCapture,
-  browserCurrentUrl,
-  socialInspect,
-  type SocialOption,
-  type SocialVideo,
   browserClearData,
   browserClose,
+  browserCurrentUrl,
   browserEval,
   browserCdp,
   browserSetZoom,
+  browserFocus,
   browserForward,
+  browserFullscreen,
   browserNavigate,
   browserOpen,
   browserReload,
   browserSetBounds,
   browserSetVisible,
+  browserSleep,
+  browserStop,
   downloadsAdd,
   extensionsAdd,
   extensionsList,
@@ -30,9 +31,9 @@ import {
   popupOpen,
   browserPopupConfig,
   type BrowserExtensionInfo,
+  type BrowserPageState,
   type PopupBounds,
 } from "../lib/api";
-import { formatBytes } from "../lib/format";
 import {
   addBookmark,
   addShortcut,
@@ -48,10 +49,12 @@ import {
   loadShortcuts,
   pushHistory,
   removeBookmark,
+  removeHistory,
   removeShortcut,
   resolveOmnibox,
   saveSession,
   searchLinks,
+  searchUrl,
   setEngine,
   setZoomFor,
   stepZoom,
@@ -82,6 +85,7 @@ import {
 } from "../lib/popup-store";
 import { askDialog, animateOut, enterNow, enterOnce, h, hasOverlay, openSheet, promptDialog, toast } from "../lib/dom";
 import { icon } from "../lib/icons";
+import { openSocialDownload, readAhead } from "./social-download";
 
 export interface BrowserTab {
   id: string;
@@ -89,7 +93,24 @@ export interface BrowserTab {
   title: string;
   /** Asks sites for their phone layout (mobile user agent). */
   mobile?: boolean;
+  // Below: what the page is doing now. Never saved with the session.
+  loading?: boolean;
+  canBack?: boolean;
+  canForward?: boolean;
+  /** Set while the address could not be reached; the app shows its own page. */
+  error?: { kind: string; url: string };
 }
+
+/** What to tell the user, by the reason the backend reports. */
+const ERROR_TEXT: Record<string, [title: string, detail: string]> = {
+  offline: ["You\u2019re offline", "Check the internet connection, then try again."],
+  "not-found": ["This site can\u2019t be found", "Check the address for typing mistakes, or search for it instead."],
+  timeout: ["This site took too long to respond", "It may be busy or down. Try again in a moment."],
+  unreachable: ["This site can\u2019t be reached", "It refused to connect or is not running."],
+  reset: ["The connection was interrupted", "The site closed the connection before the page loaded."],
+  "bad-response": ["This page isn\u2019t working", "The site sent an answer that could not be read."],
+  redirect: ["This page isn\u2019t working", "The site redirected too many times. Clearing its cookies may help."],
+};
 
 export interface BrowserContext {
   onOpenDownloads?: () => void;
@@ -105,6 +126,8 @@ let menuOpen = false;
 let extensionItems: BrowserExtensionInfo[] = [];
 /** Extension id whose Chrome-style menu is open, if any. */
 let extensionMenuId: string | null = null;
+/** Right-click menu of a tab, and where it opened. */
+let tabMenu: { id: string; x: number; y: number } | null = null;
 let paintHook: (() => void) | null = null;
 /** Recently closed tabs, newest last, for Ctrl+Shift+T. */
 const closedTabs: BrowserTab[] = [];
@@ -115,6 +138,26 @@ function persistSession(): void {
     [...tabs.values()].map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, mobile: tab.mobile })),
     activeId,
   );
+}
+
+let persistTimer = 0;
+/** For page events: a chat tab can change its title many times a second. */
+function persistSoon(): void {
+  window.clearTimeout(persistTimer);
+  persistTimer = window.setTimeout(persistSession, 500);
+}
+
+/** Adds a tab right after `after` (Chrome opens links next to their page), or last. */
+function insertTab(tab: BrowserTab, after?: string): void {
+  const entries = [...tabs.entries()];
+  const at = entries.findIndex(([id]) => id === after);
+  tabs.set(tab.id, tab);
+  if (at < 0) return;
+  // A Map keeps insertion order, so re-adding the later tabs moves them behind.
+  for (const [id, later] of entries.slice(at + 1)) {
+    tabs.delete(id);
+    tabs.set(id, later);
+  }
 }
 
 // Embedded webview state: one native WebView2 per tab, so switching tabs
@@ -134,25 +177,32 @@ function tabIdFromLabel(label: string): string | null {
   return null;
 }
 
-/** The page of one video, worth reading before the user asks for it. */
-const VIDEO_PAGE =
-  /^https?:\/\/([\w-]+\.)*(youtube\.com\/(watch|shorts\/)|youtu\.be\/.|fb\.watch\/.|facebook\.com\/(watch|reel\/|.*\/videos\/)|tiktok\.com\/.*\/video\/|instagram\.com\/(reel|p\/|tv\/)|(twitter|x)\.com\/.*\/status\/)/i;
+/** A tab left in the background this long is suspended until it is shown again. */
+const SLEEP_AFTER_MS = 10 * 60_000;
+const sleepTimers = new Map<string, number>();
 
-/** Video details read in the last few minutes, or being read now, by page address. */
-const readings = new Map<string, { at: number; video: Promise<SocialVideo> }>();
-let readTimer = 0;
+function cancelSleep(id: string): void {
+  window.clearTimeout(sleepTimers.get(id));
+  sleepTimers.delete(id);
+}
 
-/** Shown while the video is read. A size the video lacks falls to the next lower one. */
-const QUICK_OPTIONS: SocialOption[] = [
-  ...["best", "1080", "720", "480", "360"].map((size) => ({
-    label: size === "best" ? "Best quality" : `${size}p`,
-    format: `v:${size}`,
-    isAudio: false,
-    sizeBytes: 0,
-  })),
-  { label: "M4A", format: "a:m4a", isAudio: true, sizeBytes: 0 },
-  { label: "MP3", format: "a:mp3", isAudio: true, sizeBytes: 0 },
-];
+function scheduleSleep(id: string): void {
+  cancelSleep(id);
+  if (!liveTabs.has(id)) return;
+  sleepTimers.set(
+    id,
+    window.setTimeout(() => {
+      sleepTimers.delete(id);
+      if (!liveTabs.has(id) || id === visibleTabId) return;
+      // Still playing sound: look again later.
+      void browserSleep(webviewLabel(id))
+        .then((asleep) => {
+          if (!asleep && id !== visibleTabId) scheduleSleep(id);
+        })
+        .catch(() => undefined);
+    }, SLEEP_AFTER_MS),
+  );
+}
 
 const TAB_RAIL_KEY = "vgallery.browser.tabRailWidth";
 const TAB_RAIL_MIN = 96;
@@ -195,15 +245,71 @@ function ensureSeedTab(): BrowserTab {
 
 export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {}): Promise<() => void> {
   ensureSeedTab();
-  const shell = h("div", { class: "browser-view" });
+  // The frame is built once; paint() only fills the toolbar and the page area.
+  const toolbarBox = h("div", { class: "browser-toolbar-box" });
+  const strip = h("div", { class: "browser-tabs", role: "tablist", "aria-orientation": "vertical", "aria-label": "Tabs" });
+  /** The strip's tab elements by tab id. */
+  const chips = new Map<string, HTMLElement>();
+  const pageBox = h("div", { class: "browser-page" });
+  const rail = h(
+    "div",
+    { class: "browser-rail" },
+    strip,
+    h(
+      "button",
+      { class: "browser-new-tab", type: "button", title: "New tab (Ctrl+T)", "aria-label": "New tab", onclick: () => newTab() },
+      icon("plus", 15),
+    ),
+    railResizer(),
+  );
+  rail.style.width = `${loadTabRailWidth()}px`;
+  rail.addEventListener("dblclick", (event) => {
+    if (event.target === rail || event.target === strip) newTab();
+  });
+  const shell = h("div", { class: "browser-view" }, toolbarBox, h("div", { class: "browser-body" }, rail, pageBox));
   root.append(shell);
   const owner = ++embedOwner;
+
+  function railResizer(): HTMLElement {
+    const resizer = h("div", {
+      class: "browser-tabs-resizer",
+      role: "separator",
+      "aria-orientation": "vertical",
+      title: "Drag to resize tabs",
+    });
+    resizer.addEventListener("pointerdown", (event: PointerEvent) => {
+      event.preventDefault();
+      const startX = event.clientX;
+      const startWidth = rail.getBoundingClientRect().width;
+      resizer.setPointerCapture(event.pointerId);
+      resizer.classList.add("dragging");
+      const onMove = (move: PointerEvent) => {
+        const width = Math.min(TAB_RAIL_MAX, Math.max(TAB_RAIL_MIN, startWidth + move.clientX - startX));
+        tabRailWidth = Math.round(width);
+        // The page follows through its size observer.
+        rail.style.width = `${tabRailWidth}px`;
+      };
+      const onUp = () => {
+        resizer.classList.remove("dragging");
+        resizer.removeEventListener("pointermove", onMove);
+        resizer.removeEventListener("pointerup", onUp);
+        resizer.removeEventListener("pointercancel", onUp);
+        localStorage.setItem(TAB_RAIL_KEY, String(tabRailWidth));
+      };
+      resizer.addEventListener("pointermove", onMove);
+      resizer.addEventListener("pointerup", onUp);
+      resizer.addEventListener("pointercancel", onUp);
+    });
+    return resizer;
+  }
 
   let omniboxLive: HTMLInputElement | null = null;
   let paintToken = 0;
   /** Last frame of the page, shown while an HTML overlay covers the webview. */
-  let freezeFrame: string | null = null;
-  let capturing = false;
+  let freezeFrame: { tabId: string; src: string } | null = null;
+  let freezing: Promise<void> | null = null;
+  /** True while the page shows a full-screen video over the whole window. */
+  let pageFullscreen = false;
   /** Find-in-page bar state; lives for as long as this browser view is mounted. */
   let findOpen = false;
   let findQuery = "";
@@ -214,9 +320,8 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
 
   // --- embedded page synchronization -------------------------------------
 
-  function updateChipTitle(tab: BrowserTab): void {
-    const title = shell.querySelector(`.browser-tab[data-tab-id="${tab.id}"] .tab-title`);
-    if (title) title.textContent = tab.title || "New tab";
+  function freezeImage(src: string): HTMLElement {
+    return h("img", { class: "browser-freeze", src, alt: "", draggable: "false" });
   }
 
   /**
@@ -225,20 +330,25 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
    * webview is hidden while they are open — this keeps the page looking alive
    * underneath, exactly like Chrome's in-page menus.
    */
-  async function freezePage(): Promise<void> {
-    if (!inTauri() || capturing || freezeFrame) return;
+  function freezePage(): Promise<void> {
+    freezing ??= captureFrame().finally(() => {
+      freezing = null;
+    });
+    return freezing;
+  }
+
+  async function captureFrame(): Promise<void> {
     const tab = ensureSeedTab();
+    if (!inTauri() || freezeFrame?.tabId === tab.id) return;
     if (isNtp(tab.url) || visibleTabId !== tab.id) return;
-    capturing = true;
     try {
-      const png = await browserCapture(webviewLabel(tab.id));
-      if (png && owner === embedOwner && !isNtp(tab.url)) {
-        freezeFrame = `data:image/png;base64,${png}`;
-      }
+      const data = await browserCapture(webviewLabel(tab.id));
+      if (!data || owner !== embedOwner || activeId !== tab.id || isNtp(tab.url)) return;
+      releaseFreeze();
+      freezeFrame = { tabId: tab.id, src: `data:image/jpeg;base64,${data}` };
+      pageBox.querySelector(".browser-embed-host")?.append(freezeImage(freezeFrame.src));
     } catch {
       // Some pages refuse to be captured; the overlay still works without it.
-    } finally {
-      capturing = false;
     }
   }
 
@@ -253,14 +363,23 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     const id = visibleTabId;
     if (!id) return;
     visibleTabId = null;
+    leaveFullscreen();
+    scheduleSleep(id);
     await browserSetVisible(webviewLabel(id), false).catch(() => undefined);
+  }
+
+  function leaveFullscreen(): void {
+    if (!pageFullscreen) return;
+    pageFullscreen = false;
+    void browserFullscreen(false).catch(() => undefined);
   }
 
   async function runEnsureEmbed(): Promise<void> {
     if (!inTauri()) return;
     if (owner !== embedOwner || !shell.isConnected) return;
     const tab = ensureSeedTab();
-    const shouldShow = !showSwitcher && !menuOpen && !suggestOpen && !hasOverlay() && !isNtp(tab.url);
+    const shouldShow =
+      !showSwitcher && !anyMenuOpen() && !suggestOpen && !tab.error && !hasOverlay() && !isNtp(tab.url);
     if (!shouldShow) {
       await hideVisibleTab();
       return;
@@ -270,7 +389,10 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       await hideVisibleTab();
       return;
     }
-    const rect = host.getBoundingClientRect();
+    const rect =
+      pageFullscreen && visibleTabId === tab.id
+        ? new DOMRect(0, 0, window.innerWidth, window.innerHeight)
+        : host.getBoundingClientRect();
     if (rect.width < 4 || rect.height < 4) {
       await hideVisibleTab();
       return;
@@ -281,13 +403,16 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     };
-    const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
+    // The scale is part of the key: a move to another monitor keeps the CSS size.
+    const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}@${window.devicePixelRatio}`;
     const label = webviewLabel(tab.id);
     try {
       if (!liveTabs.has(tab.id)) {
         // First visit to this tab: create its webview.
         liveTabs.add(tab.id);
         tabBounds.set(tab.id, key);
+        tab.loading = true;
+        syncTab(tab);
         await browserOpen(label, tab.url, bounds);
         void applyZoom(tab);
         if (tab.mobile) void applyUserAgent(tab, false);
@@ -298,8 +423,14 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       if (visibleTabId !== tab.id) {
         const previous = visibleTabId;
         visibleTabId = tab.id;
-        if (previous) await browserSetVisible(webviewLabel(previous), false).catch(() => undefined);
+        cancelSleep(tab.id);
         await browserSetVisible(label, true);
+        // The new page is on top already, so the switch shows no empty frame.
+        if (previous) {
+          leaveFullscreen();
+          scheduleSleep(previous);
+          await browserSetVisible(webviewLabel(previous), false).catch(() => undefined);
+        }
       }
       // The native page covers the still frame again; drop it once it repaints.
       if (freezeFrame) {
@@ -311,6 +442,9 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       liveTabs.delete(tab.id);
       tabBounds.delete(tab.id);
       if (visibleTabId === tab.id) visibleTabId = null;
+      else await hideVisibleTab();
+      tab.loading = false;
+      syncTab(tab);
       toast(error instanceof Error ? error.message : String(error), "error");
     }
   }
@@ -319,6 +453,120 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   function ensureEmbed(): Promise<void> {
     embedChain = embedChain.then(runEnsureEmbed).catch(() => undefined);
     return embedChain;
+  }
+
+  // --- page state in the toolbar and the tab strip -------------------------
+
+  /** Shows what one tab is doing without rebuilding the view. */
+  function syncTab(tab: BrowserTab): void {
+    const chip = chips.get(tab.id);
+    if (chip) syncChip(chip, tab);
+    if (tab.id !== activeId || showSwitcher) return;
+    const button = (name: string) => shell.querySelector<HTMLButtonElement>(`.nav-${name}`);
+    const back = button("back");
+    const forward = button("forward");
+    if (back) back.disabled = !tab.canBack;
+    if (forward) forward.disabled = !tab.canForward;
+    const reloadBtn = button("reload");
+    const wanted = tab.loading ? "Stop" : "Reload";
+    if (reloadBtn && reloadBtn.title !== wanted) {
+      reloadBtn.title = wanted;
+      reloadBtn.setAttribute("aria-label", wanted);
+      reloadBtn.replaceChildren(icon(tab.loading ? "close" : "refresh", 18));
+    }
+    shell.querySelector<HTMLElement>(".browser-loading")?.toggleAttribute("hidden", !tab.loading);
+    syncStar(tab);
+    updateSecurityChip(tab);
+    updateZoomChip(tab);
+    if (omniboxLive && document.activeElement !== omniboxLive) {
+      omniboxLive.value = isNtp(tab.url) ? "" : tab.url;
+    }
+  }
+
+  function syncStar(tab: BrowserTab): void {
+    const star = shell.querySelector<HTMLElement>(".omnibox-star");
+    if (!star) return;
+    const saved = !isNtp(tab.url) && loadBookmarks().some((entry) => entry.url === tab.url);
+    star.hidden = isNtp(tab.url);
+    star.classList.toggle("active", saved);
+    star.title = saved ? "Remove bookmark" : "Bookmark this page";
+    star.setAttribute("aria-label", star.title);
+  }
+
+  function toggleBookmark(): void {
+    const tab = ensureSeedTab();
+    if (isNtp(tab.url)) return;
+    const existing = loadBookmarks().find((entry) => entry.url === tab.url);
+    if (existing) removeBookmark(existing.id);
+    else addBookmark(tab.title || hostOf(tab.url), tab.url);
+    toast(existing ? "Bookmark removed" : "Bookmarked");
+    syncStar(tab);
+  }
+
+  /** Puts the app's own error page in the (hidden) page's place, or removes it. */
+  function syncError(tab: BrowserTab): void {
+    if (tab.id !== activeId) return;
+    pageBox.querySelector(".browser-error")?.remove();
+    if (tab.error) {
+      releaseFreeze();
+      pageBox.querySelector(".browser-embed-host")?.append(renderError(tab, tab.error));
+    }
+    void ensureEmbed();
+  }
+
+  function renderError(tab: BrowserTab, error: { kind: string; url: string }): HTMLElement {
+    const [title, detail] = ERROR_TEXT[error.kind] ?? ERROR_TEXT.unreachable;
+    const host = hostOf(error.url);
+    return h(
+      "div",
+      { class: "browser-error", role: "alert" },
+      icon("globe", 28),
+      h("h2", {}, title),
+      h("p", { class: "browser-error-host" }, host),
+      h("p", {}, detail),
+      h(
+        "div",
+        { class: "inline-actions" },
+        h("button", { class: "btn btn-primary", type: "button", onclick: () => void reload() }, icon("refresh", 16), "Try again"),
+        error.kind === "not-found"
+          ? h(
+              "button",
+              { class: "btn btn-ghost", type: "button", onclick: () => openUrlInTab(searchUrl(host.replace(/^www\./, ""))) },
+              icon("search", 16),
+              `Search ${currentEngine().name}`,
+            )
+          : null,
+        tab.canBack ? h("button", { class: "btn btn-ghost", type: "button", onclick: () => void goBack() }, "Go back") : null,
+      ),
+    );
+  }
+
+  /** The page's address changed, by a load or by the site itself. */
+  function tabMoved(tab: BrowserTab, url: string): void {
+    if (!url || tab.url === url) return;
+    const hostChanged = hostOf(tab.url) !== hostOf(url);
+    const kindChanged = isNtp(tab.url) !== isNtp(url);
+    tab.url = url;
+    // The old site's title must not label the new one until its own arrives.
+    if (hostChanged || !tab.title || tab.title === "New tab") tab.title = isNtp(url) ? "New tab" : hostOf(url);
+    if (hostChanged) void applyZoom(tab);
+    // Back and Forward can cross between the new-tab page and a site.
+    if (kindChanged && tab.id === activeId) return paint();
+    syncTab(tab);
+    persistSoon();
+  }
+
+  const visitTimers = new Map<string, number>();
+  /** Adds the page to History once its address has settled and its title is known. */
+  function recordVisit(tab: BrowserTab): void {
+    window.clearTimeout(visitTimers.get(tab.id));
+    visitTimers.set(
+      tab.id,
+      window.setTimeout(() => {
+        visitTimers.delete(tab.id);
+        if (tabs.get(tab.id) === tab && !tab.error) pushHistory(tab.title, tab.url);
+      }, 1200),
+    );
   }
 
   // --- backend events ------------------------------------------------------
@@ -355,17 +603,53 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       if (!id || !url) return;
       const tab = tabs.get(id);
       if (!tab) return;
-      const hostChanged = hostOf(tab.url) !== hostOf(url);
-      tab.url = url;
-      if (!tab.title || tab.title === "New tab") tab.title = hostOf(url);
-      updateChipTitle(tab);
+      tabMoved(tab, url);
       syncPopup(tab);
-      if (hostChanged) void applyZoom(tab);
-      persistSession();
-      readAhead(id);
-      if (id === visibleTabId) updateSecurityChip(tab);
-      if (id === visibleTabId && omniboxLive && document.activeElement !== omniboxLive) {
-        omniboxLive.value = url;
+      readAhead(webviewLabel(id), () => id === visibleTabId);
+    }),
+  );
+  track(
+    listen<BrowserPageState>("vgallery:browser-state", ({ payload }) => {
+      const tab = tabs.get(tabIdFromLabel(payload.label) ?? "");
+      if (!tab) return;
+      tab.canBack = payload.canBack;
+      tab.canForward = payload.canForward;
+      const hadError = tab.error;
+      if (payload.kind === "start") {
+        tab.loading = true;
+      } else {
+        if (payload.kind === "commit") tab.error = undefined;
+        if (payload.kind === "done") {
+          tab.loading = false;
+          tab.error = payload.error ? { kind: payload.error, url: payload.url } : undefined;
+        }
+        const moved = payload.url !== tab.url;
+        tabMoved(tab, payload.url);
+        if (payload.kind === "done" ? payload.ok : moved && !tab.loading) recordVisit(tab);
+      }
+      syncTab(tab);
+      if (hadError || tab.error) syncError(tab);
+    }),
+  );
+  track(
+    listen<{ label: string; on: boolean }>("vgallery:browser-fullscreen", ({ payload }) => {
+      const id = tabIdFromLabel(payload.label);
+      if (!id || id !== visibleTabId || payload.on === pageFullscreen) return;
+      pageFullscreen = payload.on;
+      void browserFullscreen(payload.on).catch(() => undefined);
+      void ensureEmbed();
+    }),
+  );
+  track(
+    listen<{ key: string; ctrl: boolean; shift: boolean; alt: boolean }>("vgallery:browser-key", ({ payload }) => {
+      if (owner !== embedOwner || hasOverlay()) return;
+      const { key, ctrl, shift, alt } = payload;
+      if (!runShortcut(key, ctrl, shift, alt)) return;
+      if (key === "l" || alt) {
+        // The page had the keyboard; the address bar needs the app to have it.
+        void browserFocus("main").then(focusOmnibox).catch(() => undefined);
+      } else {
+        followFocus();
       }
     }),
   );
@@ -376,29 +660,45 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       if (!id || !title) return;
       const tab = tabs.get(id);
       if (!tab) return;
+      if (title === tab.title) return;
       tab.title = title;
-      updateChipTitle(tab);
-      persistSession();
-      readAhead(id);
+      const chip = chips.get(id);
+      if (chip) syncChip(chip, tab);
+      persistSoon();
+      readAhead(webviewLabel(id), () => id === visibleTabId);
     }),
   );
   track(
     listen<string>("vgallery:browser-social", (event) => {
-      void openSocialDownload(String(event.payload || ""));
+      const label = String(event.payload || "");
+      const tab = tabs.get(tabIdFromLabel(label) ?? "");
+      if (!tab || tab.id !== visibleTabId) return;
+      void openSocialDownload(label, {
+        url: tab.url,
+        title: tab.title,
+        freeze: freezePage,
+        onQueued: () => ctx.onOpenDownloads?.(),
+      });
     }),
   );
   track(
-    listen<string>("vgallery:browser-popup", (event) => {
-      const url = String(event.payload || "").trim();
+    listen<{ label: string; url: string; background: boolean }>("vgallery:browser-popup", ({ payload }) => {
+      const url = String(payload?.url || "").trim();
       if (!url) return;
-      const active = visibleTabId ? tabs.get(visibleTabId) : undefined;
-      const cfg = popupConfigFor(active?.url ?? "");
+      const opener = tabs.get(tabIdFromLabel(payload.label) ?? "");
+      const cfg = popupConfigFor(opener?.url ?? "");
       if (cfg.enabled) {
         void popupOpen(url).catch((error) => toast(String(error), "error"));
         return;
       }
       const id = uid();
-      tabs.set(id, { id, url, title: hostOf(url) });
+      insertTab({ id, url, title: hostOf(url) }, opener?.id);
+      if (payload.background) {
+        // Ctrl+click: the page loads when its tab is first shown.
+        paintStrip();
+        persistSoon();
+        return;
+      }
       activeId = id;
       showSwitcher = false;
       paint();
@@ -406,19 +706,34 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   );
 
   // Keep the native page out of the way of overlays and keep its bounds fresh.
-  const overlayTimer = window.setInterval(() => {
-    if (!shell.isConnected || owner !== embedOwner) {
-      // The view was replaced; stop instead of fighting the new one.
-      window.clearInterval(overlayTimer);
-      return;
-    }
-    void ensureEmbed();
-  }, 250);
+  // Both are driven by changes, so an idle browser does no work.
+  const overlayWatch = new MutationObserver(() => {
+    if (owner !== embedOwner) return;
+    void (hasOverlay() ? freezePage() : Promise.resolve()).then(ensureEmbed);
+  });
+  overlayWatch.observe(document.getElementById("overlay-root") ?? document.body, { childList: true });
+  const sizeWatch = new ResizeObserver(() => void ensureEmbed());
+  sizeWatch.observe(pageBox);
+  const onWindowResize = () => void ensureEmbed();
+  window.addEventListener("resize", onWindowResize);
+
+  function anyMenuOpen(): boolean {
+    return menuOpen || extensionMenuId !== null || tabMenu !== null;
+  }
+
+  /** Closes the browser, extension and tab menus; true when one was open. */
+  function closeMenus(): boolean {
+    const open = anyMenuOpen();
+    menuOpen = false;
+    extensionMenuId = null;
+    tabMenu = null;
+    return open;
+  }
 
   // Close the ⋮ menu like Chrome: outside click, Escape, or a click into the
   // embedded page (which is a separate native webview and blurs this window).
   const onDocPointer = (event: PointerEvent) => {
-    if (!menuOpen && !extensionMenuId) return;
+    if (!anyMenuOpen()) return;
     const target = event.target as HTMLElement | null;
     if (
       target?.closest(".browser-menu") ||
@@ -428,24 +743,65 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     ) {
       return;
     }
-    menuOpen = false;
-    extensionMenuId = null;
+    closeMenus();
     paint();
   };
   document.addEventListener("pointerdown", onDocPointer);
 
+  function focusOmnibox(): void {
+    omniboxLive?.focus();
+    omniboxLive?.select();
+  }
+
+  /** After a shortcut pressed in a page: the keyboard goes to the tab now shown. */
+  function followFocus(): void {
+    // One frame later than paint(), which places the page in its own frame.
+    window.requestAnimationFrame(() => {
+      void ensureEmbed()
+        .then(() => browserFocus(visibleTabId ? webviewLabel(visibleTabId) : "main"))
+        .catch(() => undefined);
+    });
+  }
+
+  /** Runs a browser shortcut, pressed in the app or in a page; false when it is none. */
+  function runShortcut(key: string, mod: boolean, shift: boolean, alt: boolean): boolean {
+    if (alt && !mod && key === "d") focusOmnibox();
+    else if (!mod || alt) return false;
+    else if (key === "l") focusOmnibox();
+    else if (key === "t") shift ? reopenClosed() : newTab();
+    else if (key === "w") closeTab(ensureSeedTab().id);
+    else if (key === "d") toggleBookmark();
+    else if (key === "=" || key === "+") changeZoom(1);
+    else if (key === "-") changeZoom(-1);
+    else if (key === "0") changeZoom(0);
+    else if (/^[1-9]$/.test(key)) {
+      // As in Chrome, 9 is always the last tab.
+      const ids = [...tabs.keys()];
+      const id = key === "9" ? ids[ids.length - 1] : ids[Number(key) - 1];
+      if (id) activateTab(id);
+    } else if (key === "tab" || key === "pageup" || key === "pagedown") {
+      const ids = [...tabs.keys()];
+      const step = key === "pageup" || (key === "tab" && shift) ? -1 : 1;
+      activateTab(ids[(ids.indexOf(activeId ?? "") + step + ids.length) % ids.length]);
+    } else return false;
+    return true;
+  }
+
   const onKeyDown = (event: KeyboardEvent) => {
     if (!shell.isConnected || owner !== embedOwner || hasOverlay()) return;
-    if (event.key === "Escape" && (menuOpen || extensionMenuId)) {
+    if (event.key === "Escape" && closeMenus()) {
       event.preventDefault();
-      menuOpen = false;
-      extensionMenuId = null;
       paint();
       return;
     }
     const mod = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
     const typing = (event.target as HTMLElement | null)?.closest("input, textarea");
+    if (event.key === "Escape" && !typing && ensureSeedTab().loading) {
+      event.preventDefault();
+      void stop();
+      return;
+    }
     if (event.altKey && !mod && (key === "arrowleft" || key === "arrowright") && !typing) {
       event.preventDefault();
       void (key === "arrowleft" ? goBack() : goForward());
@@ -456,47 +812,17 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
       void reload();
       return;
     }
-    if (!mod) return;
-    const run = (action: () => void) => {
+    if (mod && key === "f") {
       event.preventDefault();
-      action();
-    };
-    if (key === "l") run(() => { omniboxLive?.focus(); omniboxLive?.select(); });
-    else if (key === "t" && event.shiftKey) run(reopenClosed);
-    else if (key === "t") run(newTab);
-    else if (key === "w") run(() => void closeTab(ensureSeedTab().id));
-    else if (key === "f") run(openFind);
-    else if (key === "d") run(() => {
-      const tab = ensureSeedTab();
-      if (isNtp(tab.url)) return;
-      const existing = loadBookmarks().find((entry) => entry.url === tab.url);
-      if (existing) removeBookmark(existing.id);
-      else addBookmark(tab.title || hostOf(tab.url), tab.url);
-      toast(existing ? "Bookmark removed" : "Bookmarked");
-      paint();
-    });
-    else if (key === "=" || key === "+") run(() => changeZoom(1));
-    else if (key === "-") run(() => changeZoom(-1));
-    else if (key === "0") run(() => changeZoom(0));
-    else if (key === "tab" || key === "pageup" || key === "pagedown") {
-      const ids = [...tabs.keys()];
-      if (ids.length < 2) return;
-      const forward = key === "pagedown" || (key === "tab" && !event.shiftKey);
-      const at = ids.indexOf(activeId ?? "");
-      run(() => {
-        activeId = ids[(at + (forward ? 1 : -1) + ids.length) % ids.length];
-        showSwitcher = false;
-        paint();
-      });
+      openFind();
+      return;
     }
+    if (runShortcut(key, mod, event.shiftKey, event.altKey)) event.preventDefault();
   };
   document.addEventListener("keydown", onKeyDown);
 
   const onWindowBlur = () => {
-    if (!menuOpen && !extensionMenuId) return;
-    menuOpen = false;
-    extensionMenuId = null;
-    paint();
+    if (closeMenus()) paint();
   };
   window.addEventListener("blur", onWindowBlur);
 
@@ -536,8 +862,9 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   }
 
   function openFind(): void {
-    if (showSwitcher || isNtp(ensureSeedTab().url)) return;
-    menuOpen = false;
+    const tab = ensureSeedTab();
+    if (showSwitcher || tab.error || isNtp(tab.url)) return;
+    closeMenus();
     findOpen = true;
     paint();
     window.requestAnimationFrame(() => {
@@ -574,7 +901,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     const chip = shell.querySelector<HTMLElement>(".omnibox-zoom");
     const factor = zoomFor(tab.url);
     if (chip) {
-      chip.hidden = Math.abs(factor - 1) < 0.001;
+      chip.hidden = Math.abs(factor - 1) < 0.001 || isNtp(tab.url);
       chip.textContent = `${Math.round(factor * 100)}%`;
     }
     const readout = shell.querySelector(".menu-zoom-value");
@@ -589,8 +916,9 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   }
 
   function securityChip(tab: BrowserTab): HTMLElement {
-    const secure = tab.url.startsWith("https://");
-    const plain = tab.url.startsWith("http://");
+    // A page that never loaded has no connection to vouch for.
+    const secure = !tab.error && tab.url.startsWith("https://");
+    const plain = !tab.error && tab.url.startsWith("http://");
     const ntp = isNtp(tab.url);
     return h(
       "span",
@@ -644,127 +972,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     if (!closed) return void toast("No recently closed tabs");
     const id = uid();
     tabs.set(id, { ...closed, id });
-    activeId = id;
-    showSwitcher = false;
-    menuOpen = false;
-    paint();
-  }
-
-  function readVideo(url: string, prefetch: boolean): Promise<SocialVideo> {
-    const known = readings.get(url);
-    if (known && Date.now() - known.at < 10 * 60_000) {
-      // A read-ahead that failed gets a real attempt once the user asks.
-      return prefetch ? known.video : known.video.catch(() => (readings.delete(url), readVideo(url, false)));
-    }
-    const video = socialInspect(url, prefetch);
-    readings.set(url, { at: Date.now(), video });
-    video.catch(() => {
-      if (readings.get(url)?.video === video) readings.delete(url);
-    });
-    return video;
-  }
-
-  /** Reads a video page while it plays. YouTube changes videos without a load, so ask the page. */
-  function readAhead(id: string): void {
-    window.clearTimeout(readTimer);
-    readTimer = window.setTimeout(() => {
-      if (id !== visibleTabId) return;
-      void browserCurrentUrl(webviewLabel(id))
-        .then((url) => {
-          if (VIDEO_PAGE.test(url)) return readVideo(url, true);
-          return undefined;
-        })
-        .catch(() => {});
-    }, 800);
-  }
-
-  /** The Download button under a social video: pick a resolution or audio only. */
-  async function openSocialDownload(label: string): Promise<void> {
-    const id = tabIdFromLabel(label);
-    if (!id || id !== visibleTabId || hasOverlay()) return;
-    // YouTube and Facebook change videos without a page load, so ask the page.
-    const url = await browserCurrentUrl(label).catch(() => tabs.get(id)?.url ?? "");
-    if (!url) return;
-    await freezePage();
-    let note: HTMLElement | null = null;
-    // First use only: show how far the tool download has got.
-    const off = await listen<string>("vgallery:social-tools", (event) => {
-      if (note) note.textContent = `Getting the video tools (first time only). ${event.payload}`;
-    });
-    openSheet("Download video", (close) => {
-      const body = h(
-        "div",
-        { class: "sheet-body social-list" },
-      );
-      const show = (video: SocialVideo, loading: boolean) => {
-          const choose = (option: SocialOption) => {
-            close();
-            void downloadsAdd({
-              url,
-              referer: url,
-              format: option.format,
-              fileName: `${video.title}.${option.isAudio ? option.format.slice(2) : "mp4"}`,
-              allowDuplicate: true,
-            })
-              .then(() => {
-                toast("Queued in Downloads");
-                ctx.onOpenDownloads?.();
-              })
-              .catch((error) => toast(String(error), "error"));
-          };
-          const row = (option: SocialOption) => {
-            const height = parseInt(option.label, 10);
-            const badge = option.isAudio ? "\u266a" : height >= 2160 ? "4K" : height >= 720 ? "HD" : "SD";
-            return h(
-              "button",
-              { class: `social-option ${option.isAudio ? "audio" : ""}`.trim(), type: "button", onclick: () => choose(option) },
-              h("span", { class: "social-badge" }, option.format === "v:best" ? "HD" : badge),
-              h(
-                "span",
-                { class: "social-label" },
-                option.isAudio ? option.format.slice(2).toUpperCase() : option.label,
-                h("small", {}, option.isAudio ? "Audio only" : "MP4 video"),
-              ),
-              h("span", { class: "social-size" }, option.sizeBytes ? formatBytes(option.sizeBytes) : ""),
-              h("span", { class: "social-go" }, icon("download", 16)),
-            );
-          };
-          const group = (name: string, options: SocialOption[]) => [
-            h("h3", { class: "social-group" }, name),
-            h("div", { class: "social-grid" }, ...options.map(row)),
-          ];
-          const clock = (seconds: number) =>
-            `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-          const thumb = video.thumbnail
-            ? h("img", { class: "social-thumb", src: video.thumbnail, alt: "", referrerPolicy: "no-referrer" })
-            : null;
-          thumb?.addEventListener("error", () => thumb.remove());
-          note = loading ? h("p", { class: "social-note" }, "Getting sizes\u2026 you can pick now.") : null;
-          body.replaceChildren(
-            ...(note ? [note] : []),
-            h(
-              "div",
-              { class: "social-head" },
-              thumb,
-              h(
-                "div",
-                { class: "social-meta" },
-                h("p", { class: "social-title" }, video.title),
-                h("p", { class: "social-note" }, [video.uploader, video.duration ? clock(video.duration) : ""].filter(Boolean).join(" \u00b7 ")),
-              ),
-            ),
-            ...group("Video", video.options.filter((o) => !o.isAudio)),
-            ...group("Audio", video.options.filter((o) => o.isAudio)),
-          );
-      };
-      // Nothing to wait for: these work before the video has been read.
-      show({ title: tabs.get(id)?.title || "video", thumbnail: "", uploader: "", duration: 0, options: QUICK_OPTIONS }, true);
-      readVideo(url, false)
-        .then((video) => show(video, false))
-        .catch((error) => body.replaceChildren(h("p", { class: "social-note" }, String(error))))
-        .finally(off);
-      return body;
-    });
+    activateTab(id);
   }
 
   /** Lists every image and video in the page and queues the picked ones in Downloads. */
@@ -888,12 +1096,200 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     );
   }
 
+  // --- address suggestions (bookmarks, history, search) ----------------------
+
+  type Row = Omit<Suggestion, "source"> & { source: Suggestion["source"] | "search" };
+
+  /** Gives an address field its suggestion list. `submit` opens what the field holds. */
+  function wireSuggest(input: HTMLInputElement, submit: () => void): HTMLElement {
+    const dropdown = h("div", { class: "omnibox-suggest", role: "listbox" });
+    dropdown.hidden = true;
+    let rows: Row[] = [];
+    let highlighted = -1;
+    /** What the user typed, while the field previews a highlighted address. */
+    let typed = "";
+    const setOpen = (open: boolean) => {
+      dropdown.hidden = !open;
+      if (!open) {
+        if (suggestOpen) {
+          suggestOpen = false;
+          void ensureEmbed();
+        }
+        return;
+      }
+      if (suggestOpen) return;
+      // Snapshot first so the page stays on screen behind the list.
+      void freezePage().then(() => {
+        suggestOpen = !dropdown.hidden && dropdown.isConnected;
+        void ensureEmbed();
+      });
+    };
+    const open = (address?: string) => {
+      if (address) input.value = address;
+      setOpen(false);
+      submit();
+      // Leave the field, or the address of the page that loads would not show in it.
+      input.blur();
+      followFocus();
+    };
+    const paintRows = () => {
+      dropdown.replaceChildren(
+        ...rows.map((row, index) =>
+          h(
+            "div",
+            {
+              class: `suggest-row ${index === highlighted ? "active" : ""}`.trim(),
+              role: "option",
+              "aria-selected": index === highlighted ? "true" : "false",
+              // mousedown, not click: the input must not blur (and close the list) first.
+              onmousedown: (event: MouseEvent) => {
+                event.preventDefault();
+                if (event.button === 0) open(row.url);
+              },
+            },
+            icon(row.source === "bookmark" ? "star" : row.source === "history" ? "clock" : "search", 14),
+            h("strong", {}, row.title),
+            row.source === "search" ? null : h("span", {}, row.url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "")),
+          ),
+        ),
+      );
+    };
+    input.addEventListener("input", () => {
+      typed = input.value;
+      const query = typed.trim();
+      rows = [];
+      if (query && query !== ensureSeedTab().url) {
+        const looksLikeUrl = !/\s/.test(query) && (query.includes(".") || /^https?:/i.test(query));
+        if (!looksLikeUrl) {
+          rows.push({ title: `Search ${currentEngine().name} for \u201c${query}\u201d`, url: resolveOmnibox(query), source: "search" });
+        }
+        rows.push(...suggest(query));
+      }
+      highlighted = -1;
+      paintRows();
+      setOpen(rows.length > 0 && document.activeElement === input);
+    });
+    input.addEventListener("blur", () => setOpen(false));
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        if (rows.length === 0 || dropdown.hidden) return;
+        event.preventDefault();
+        // -1 is the typed text itself, one step above the first row.
+        const count = rows.length + 1;
+        highlighted = ((highlighted + 1 + (event.key === "ArrowDown" ? 1 : -1) + count) % count) - 1;
+        const row = rows[highlighted];
+        input.value = row && row.source !== "search" ? row.url : typed;
+        paintRows();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        open(dropdown.hidden ? undefined : rows[highlighted]?.url);
+      } else if (event.key === "Escape" && !dropdown.hidden) {
+        input.value = typed;
+        setOpen(false);
+      } else if (event.key === "Escape" && input === omniboxLive) {
+        const tab = ensureSeedTab();
+        input.value = isNtp(tab.url) ? "" : tab.url;
+        input.blur();
+      }
+    });
+    return dropdown;
+  }
+
+  // --- vertical tab rail -----------------------------------------------------
+
+  /** True until the click that ends a tab drag has passed; it must not switch tabs. */
+  let tabDragged = false;
+
+  /** Reorders tabs by dragging. HTML drag and drop is taken by Tauri's file drop. */
+  function startTabDrag(chip: HTMLElement, event: PointerEvent): void {
+    if (event.button !== 0 || (event.target as HTMLElement).closest(".browser-tab-close")) return;
+    const startY = event.clientY;
+    let dragging = false;
+    chip.setPointerCapture(event.pointerId);
+    const onMove = (move: PointerEvent) => {
+      if (!dragging) {
+        if (Math.abs(move.clientY - startY) < 6) return;
+        dragging = true;
+        tabDragged = true;
+        chip.classList.add("dragging");
+      }
+      const middle = (el: Element) => {
+        const rect = el.getBoundingClientRect();
+        return rect.top + rect.height / 2;
+      };
+      // The neighbour moves, never this chip: re-inserting it would end the capture.
+      const previous = chip.previousElementSibling;
+      const next = chip.nextElementSibling;
+      if (previous && move.clientY < middle(previous)) chip.after(previous);
+      else if (next && move.clientY > middle(next)) strip.insertBefore(next, chip);
+    };
+    const onUp = () => {
+      chip.removeEventListener("pointermove", onMove);
+      chip.removeEventListener("pointerup", onUp);
+      chip.removeEventListener("pointercancel", onUp);
+      if (!dragging) return;
+      chip.classList.remove("dragging");
+      window.setTimeout(() => (tabDragged = false), 0);
+      for (const node of strip.children) {
+        const moved = (node as HTMLElement).dataset.tabId ?? "";
+        const tab = tabs.get(moved);
+        if (!tab) continue;
+        tabs.delete(moved);
+        tabs.set(moved, tab);
+      }
+      persistSoon();
+    };
+    chip.addEventListener("pointermove", onMove);
+    chip.addEventListener("pointerup", onUp);
+    chip.addEventListener("pointercancel", onUp);
+  }
+
+  /** Brings the strip in line with the tabs, reusing chips so icons do not reload. */
+  function paintStrip(): void {
+    for (const [id, chip] of chips) {
+      if (tabs.has(id)) continue;
+      chip.remove();
+      chips.delete(id);
+    }
+    let cursor = strip.firstElementChild;
+    for (const tab of tabs.values()) {
+      let chip = chips.get(tab.id);
+      if (!chip) {
+        chip = tabChip(tab);
+        chips.set(tab.id, chip);
+      }
+      syncChip(chip, tab);
+      if (chip === cursor) cursor = cursor.nextElementSibling;
+      else strip.insertBefore(chip, cursor);
+    }
+  }
+
+  function syncChip(chip: HTMLElement, tab: BrowserTab): void {
+    const active = tab.id === activeId;
+    if (active && !chip.classList.contains("active")) {
+      window.requestAnimationFrame(() => chip.scrollIntoView({ block: "nearest" }));
+    }
+    chip.classList.toggle("active", active);
+    chip.classList.toggle("loading", Boolean(tab.loading));
+    chip.setAttribute("aria-selected", active ? "true" : "false");
+    const name = tab.title || "New tab";
+    chip.title = isNtp(tab.url) ? "New tab" : `${name}\n${tab.url}`;
+    const title = chip.querySelector(".tab-title");
+    if (title && title.textContent !== name) title.textContent = name;
+    const host = isNtp(tab.url) ? "" : hostOf(tab.url);
+    if (chip.dataset.host !== host) {
+      chip.dataset.host = host;
+      chip.querySelector(".tab-favicon")?.replaceWith(tabFavicon(tab.url));
+    }
+  }
+
   // --- painting ------------------------------------------------------------
 
   function paint(): void {
     paintToken += 1;
     const token = paintToken;
-    while (shell.firstChild) shell.removeChild(shell.firstChild);
+    // The field that owned the list is replaced below and may not report a blur.
+    suggestOpen = false;
     const tab = ensureSeedTab();
 
     const omnibox = h("input", {
@@ -906,197 +1302,26 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     }) as HTMLInputElement;
     omniboxLive = omnibox;
 
-    const go = () => {
-      const url = resolveOmnibox(omnibox.value);
-      const wasNtp = isNtp(tab.url);
-      tab.url = url;
-      tab.title = isNtp(url) ? "New tab" : hostOf(url);
-      showSwitcher = false;
-      if (isNtp(url)) {
-        if (liveTabs.has(tab.id)) {
-          void browserNavigate(webviewLabel(tab.id), "about:blank").catch(() => undefined);
-        }
-      } else {
-        pushHistory(tab.title, url);
-        if (liveTabs.has(tab.id)) {
-          void browserNavigate(webviewLabel(tab.id), url).catch((error) => toast(String(error), "error"));
-        }
-      }
-      if (isNtp(url) || wasNtp) paint();
-      else void ensureEmbed();
-    };
-
-    // --- suggestions (bookmarks, history, search) ---------------------------
-    type Row = Omit<Suggestion, "source"> & { source: Suggestion["source"] | "search" };
-    const dropdown = h("div", { class: "omnibox-suggest", role: "listbox" });
-    dropdown.hidden = true;
-    let rows: Row[] = [];
-    let highlighted = -1;
-    const setSuggestOpen = (open: boolean) => {
-      dropdown.hidden = !open;
-      if (suggestOpen !== open) {
-        suggestOpen = open;
-        void ensureEmbed();
-      }
-    };
-    const choose = (row: Row) => {
-      omnibox.value = row.url;
-      setSuggestOpen(false);
-      go();
-      omnibox.blur();
-    };
-    const paintRows = () => {
-      while (dropdown.firstChild) dropdown.removeChild(dropdown.firstChild);
-      rows.forEach((row, index) => {
-        const item = h(
-          "div",
-          {
-            class: `suggest-row ${index === highlighted ? "active" : ""}`.trim(),
-            role: "option",
-            // mousedown, not click: the input must not blur (and close the list) first.
-            onmousedown: (event: MouseEvent) => {
-              event.preventDefault();
-              choose(row);
-            },
-          },
-          icon(row.source === "bookmark" ? "star" : row.source === "history" ? "clock" : "search", 14),
-          h("strong", {}, row.title),
-          row.source === "search" ? null : h("span", {}, hostOf(row.url)),
-        );
-        dropdown.append(item);
-      });
-    };
-    const refreshSuggest = () => {
-      const query = omnibox.value.trim();
-      rows = [];
-      if (query && query !== tab.url) {
-        const looksLikeUrl = !/\s/.test(query) && (query.includes(".") || /^https?:/i.test(query));
-        if (!looksLikeUrl) {
-          rows.push({ title: `Search ${currentEngine().name} for \u201c${query}\u201d`, url: resolveOmnibox(query), source: "search" });
-        }
-        rows.push(...suggest(query));
-      }
-      highlighted = -1;
-      paintRows();
-      setSuggestOpen(rows.length > 0 && document.activeElement === omnibox);
-    };
-    omnibox.addEventListener("input", refreshSuggest);
-    omnibox.addEventListener("blur", () => setSuggestOpen(false));
-    omnibox.addEventListener("keydown", (event) => {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        if (rows.length === 0) return;
-        event.preventDefault();
-        highlighted = (highlighted + (event.key === "ArrowDown" ? 1 : -1) + rows.length + 1) % (rows.length + 1);
-        if (highlighted === rows.length) highlighted = -1;
-        paintRows();
-      } else if (event.key === "Enter") {
-        event.preventDefault();
-        if (highlighted >= 0 && rows[highlighted]) choose(rows[highlighted]);
-        else {
-          setSuggestOpen(false);
-          go();
-        }
-      } else if (event.key === "Escape") {
-        if (!dropdown.hidden) {
-          setSuggestOpen(false);
-          return;
-        }
-        omnibox.value = isNtp(tab.url) ? "" : tab.url;
-        omnibox.blur();
-      }
-    });
+    const dropdown = wireSuggest(omnibox, () => navigateTo(omnibox.value));
     omnibox.addEventListener("focus", () => omnibox.select());
 
-    // --- vertical tab rail ----------------------------------------------
-    const strip = h("div", { class: "browser-tabs" });
-    strip.style.width = `${loadTabRailWidth()}px`;
-    for (const entry of tabs.values()) strip.append(tabChip(entry));
-    strip.append(
+    // syncTab() below fills in the state of these.
+    const navBtn = (name: string, glyph: Parameters<typeof icon>[0], title: string, action: () => void) =>
       h(
         "button",
-        { class: "browser-new-tab", type: "button", title: "New tab", "aria-label": "New tab", onclick: () => newTab() },
-        icon("plus", 15),
-      ),
-    );
-    strip.addEventListener("dblclick", (event) => {
-      if (event.target === strip) newTab();
-    });
-
-    const resizer = h("div", {
-      class: "browser-tabs-resizer",
-      role: "separator",
-      "aria-orientation": "vertical",
-      title: "Drag to resize tabs",
-    });
-    resizer.addEventListener("pointerdown", (event: PointerEvent) => {
-      event.preventDefault();
-      const startX = event.clientX;
-      const startWidth = strip.getBoundingClientRect().width;
-      resizer.setPointerCapture(event.pointerId);
-      resizer.classList.add("dragging");
-      const onMove = (move: PointerEvent) => {
-        const width = Math.min(TAB_RAIL_MAX, Math.max(TAB_RAIL_MIN, startWidth + move.clientX - startX));
-        tabRailWidth = Math.round(width);
-        strip.style.width = `${tabRailWidth}px`;
-        void ensureEmbed();
-      };
-      const onUp = () => {
-        resizer.classList.remove("dragging");
-        resizer.removeEventListener("pointermove", onMove);
-        resizer.removeEventListener("pointerup", onUp);
-        resizer.removeEventListener("pointercancel", onUp);
-        localStorage.setItem(TAB_RAIL_KEY, String(tabRailWidth));
-      };
-      resizer.addEventListener("pointermove", onMove);
-      resizer.addEventListener("pointerup", onUp);
-      resizer.addEventListener("pointercancel", onUp);
-    });
-    strip.append(resizer);
-
-    // --- toolbar --------------------------------------------------------
-    const navBtn = (name: Parameters<typeof icon>[0], title: string, action: () => void) =>
-      h("button", { class: "browser-nav-btn", type: "button", title, "aria-label": title, onclick: action }, icon(name, 18));
-
-    const secure = securityChip(tab);
-
-    const bookmarkMatch = !isNtp(tab.url) ? loadBookmarks().find((entry) => entry.url === tab.url) : undefined;
-    const star = h(
-      "button",
-      {
-        class: `omnibox-star ${bookmarkMatch ? "active" : ""}`.trim(),
-        type: "button",
-        title: bookmarkMatch ? "Remove bookmark" : "Bookmark this page",
-        "aria-label": bookmarkMatch ? "Remove bookmark" : "Bookmark this page",
-        onclick: () => {
-          if (isNtp(tab.url)) return;
-          if (bookmarkMatch) removeBookmark(bookmarkMatch.id);
-          else addBookmark(tab.title || hostOf(tab.url), tab.url);
-          paint();
-        },
-      },
-      icon("star", 16),
-    );
-
-    const zoomNow = zoomFor(tab.url);
-    const zoomChip = h(
-      "button",
-      {
-        class: "omnibox-zoom",
-        type: "button",
-        title: "Reset zoom",
-        onclick: () => changeZoom(0),
-      },
-      `${Math.round(zoomNow * 100)}%`,
-    );
-    zoomChip.hidden = Math.abs(zoomNow - 1) < 0.001 || isNtp(tab.url);
-    const omniboxWrap = h("div", { class: "browser-omnibox-wrap" }, secure, omnibox, zoomChip, star, dropdown);
+        { class: `browser-nav-btn nav-${name}`, type: "button", title, "aria-label": title, onclick: action },
+        icon(glyph, 18),
+      );
+    const star = h("button", { class: "omnibox-star", type: "button", onclick: toggleBookmark }, icon("star", 16));
+    const zoomChip = h("button", { class: "omnibox-zoom", type: "button", title: "Reset zoom", onclick: () => changeZoom(0) });
+    const omniboxWrap = h("div", { class: "browser-omnibox-wrap" }, securityChip(tab), omnibox, zoomChip, star, dropdown);
 
     const toolbar = h(
       "div",
       { class: "browser-toolbar" },
-      navBtn("back", "Back", () => void goBack()),
-      navBtn("forward", "Forward", () => void goForward()),
-      navBtn("refresh", "Reload", () => void reload()),
+      navBtn("back", "back", "Back (Alt+Left)", () => void goBack()),
+      navBtn("forward", "forward", "Forward (Alt+Right)", () => void goForward()),
+      navBtn("reload", "refresh", "Reload", () => void (ensureSeedTab().loading ? stop() : reload())),
       omniboxWrap,
       renderExtensionIcons(),
       popupButton(),
@@ -1116,6 +1341,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
             void (async () => {
               // Snapshot first so the page stays on screen behind the menu.
               await freezePage();
+              closeMenus();
               menuOpen = true;
               paint();
             })();
@@ -1123,30 +1349,31 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
         },
         icon("more", 18),
       ),
+      h("div", { class: "browser-loading", role: "progressbar", "aria-label": "Loading page", hidden: true }),
     );
 
-    const page = h("div", { class: "browser-page" });
     if (showSwitcher) {
-      page.append(renderSwitcher());
+      pageBox.replaceChildren(renderSwitcher());
     } else if (isNtp(tab.url)) {
-      page.append(renderNtp(omnibox, go));
+      pageBox.replaceChildren(renderNtp());
     } else if (inTauri()) {
       const host = h("div", { class: "browser-embed-host", "aria-label": "Browser page" });
-      if (freezeFrame) {
-        host.append(
-          h("img", { class: "browser-freeze", src: freezeFrame, alt: "", draggable: "false" }),
-        );
-      }
-      if (findOpen) page.append(renderFindBar());
-      page.append(host);
+      if (tab.error) host.append(renderError(tab, tab.error));
+      else if (freezeFrame?.tabId === tab.id) host.append(freezeImage(freezeFrame.src));
+      pageBox.replaceChildren(...(findOpen && !tab.error ? [renderFindBar(), host] : [host]));
     } else {
-      page.append(renderPreviewHint(tab));
+      pageBox.replaceChildren(renderPreviewHint(tab));
     }
 
-    shell.append(toolbar, h("div", { class: "browser-body" }, strip, page));
+    // The rail stays in place, so its scroll position and icons survive a repaint.
+    toolbarBox.replaceChildren(toolbar);
+    paintStrip();
+    syncTab(tab);
     persistSession();
 
+    shell.querySelectorAll(":scope > .browser-menu").forEach((menu) => menu.remove());
     if (menuOpen) shell.append(renderMenu(tab));
+    if (tabMenu) shell.append(renderTabMenu(tabMenu));
 
     // The DOM above may have replaced the host rectangle; place the native
     // page over it once layout settles.
@@ -1226,16 +1453,106 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   async function reload(): Promise<void> {
     const label = activeLabel();
     if (!inTauri() || !label) return;
-    await browserReload(label).catch(() => undefined);
+    // After a failure the page behind is an error page; open the wanted address.
+    const failed = ensureSeedTab().error?.url;
+    await (failed ? browserNavigate(label, failed) : browserReload(label)).catch(() => undefined);
   }
 
-  function newTab(): void {
-    const id = uid();
-    tabs.set(id, { id, url: "about:blank", title: "New tab" });
+  async function stop(): Promise<void> {
+    const label = activeLabel();
+    if (!inTauri() || !label) return;
+    await browserStop(label).catch(() => undefined);
+  }
+
+  /** Opens an address (or search) in the current tab. */
+  function navigateTo(raw: string, title?: string): void {
+    const tab = ensureSeedTab();
+    const url = resolveOmnibox(raw);
+    const inPlace = !isNtp(url) && !isNtp(tab.url) && !showSwitcher && !tab.error;
+    tab.url = url;
+    tab.title = title || (isNtp(url) ? "New tab" : hostOf(url));
+    tab.error = undefined;
+    showSwitcher = false;
+    if (liveTabs.has(tab.id)) {
+      void browserNavigate(webviewLabel(tab.id), isNtp(url) ? "about:blank" : url).catch((error) =>
+        toast(String(error), "error"),
+      );
+    }
+    if (inPlace) {
+      syncTab(tab);
+      persistSoon();
+      void ensureEmbed();
+    } else paint();
+  }
+
+  function activateTab(id: string): void {
+    if (id === activeId && !showSwitcher && !anyMenuOpen()) {
+      // Already shown; only a newly inserted tab still needs its first paint.
+      if (chips.get(id)?.classList.contains("active")) return;
+    }
     activeId = id;
     showSwitcher = false;
-    menuOpen = false;
+    closeMenus();
     paint();
+  }
+
+  function newTab(after?: string): void {
+    const id = uid();
+    insertTab({ id, url: "about:blank", title: "New tab" }, after);
+    activateTab(id);
+  }
+
+  function duplicateTab(tab: BrowserTab): void {
+    const id = uid();
+    insertTab({ id, url: tab.url, title: tab.title, mobile: tab.mobile }, tab.id);
+    activateTab(id);
+  }
+
+  /** Right-click menu of a tab. */
+  function renderTabMenu(at: { id: string; x: number; y: number }): HTMLElement | "" {
+    const tab = tabs.get(at.id);
+    if (!tab) return "";
+    const ids = [...tabs.keys()];
+    const below = ids.slice(ids.indexOf(tab.id) + 1);
+    const sep = () => h("div", { class: "browser-menu-sep", role: "separator" });
+    const row = (label: string, action: () => void, shortcut = "", disabled = false) =>
+      h(
+        "button",
+        {
+          class: "browser-menu-item",
+          type: "button",
+          role: "menuitem",
+          disabled,
+          onclick: () => {
+            closeMenus();
+            paint();
+            action();
+          },
+        },
+        h("span", { class: "browser-menu-label" }, label),
+        shortcut ? h("kbd", { class: "browser-menu-kbd" }, shortcut) : null,
+      );
+    const menu = h(
+      "div",
+      { class: "browser-menu tab-menu", role: "menu" },
+      row("New tab below", () => newTab(tab.id)),
+      row("Reload", () => {
+        activateTab(tab.id);
+        void reload();
+      }, "", isNtp(tab.url)),
+      row("Duplicate", () => duplicateTab(tab)),
+      sep(),
+      row("Close", () => closeTab(tab.id), "Ctrl+W"),
+      row("Close other tabs", () => ids.forEach((id) => id !== tab.id && closeTab(id)), "", ids.length < 2),
+      row("Close tabs below", () => below.forEach(closeTab), "", below.length === 0),
+      sep(),
+      row("Reopen closed tab", reopenClosed, "Ctrl+Shift+T", closedTabs.length === 0),
+    );
+    // Keep the whole menu inside the view near its bottom edge.
+    const box = shell.getBoundingClientRect();
+    menu.style.left = `${at.x - box.left}px`;
+    menu.style.top = `${Math.max(4, Math.min(at.y - box.top, box.height - 290))}px`;
+    return menu;
   }
 
   function tabFavicon(url: string): HTMLElement {
@@ -1249,30 +1566,40 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   }
 
   function tabChip(tab: BrowserTab): HTMLElement {
-    const active = tab.id === activeId;
+    // syncChip() fills in the title, icon and state.
     const chip = h(
       "div",
       {
-        class: `browser-tab ${active ? "active" : ""}`.trim(),
+        class: "browser-tab",
         role: "tab",
-        "aria-selected": active ? "true" : "false",
-        "data-tab-id": tab.id,
-        title: isNtp(tab.url) ? "New tab" : tab.url,
+        dataset: { tabId: tab.id },
         onclick: () => {
-          activeId = tab.id;
-          showSwitcher = false;
-          menuOpen = false;
-          paint();
+          if (!tabDragged) activateTab(tab.id);
+        },
+        onpointerdown: (event: PointerEvent) => startTabDrag(chip, event),
+        // Middle press would start auto-scroll in a long strip instead of closing.
+        onmousedown: (event: MouseEvent) => {
+          if (event.button === 1) event.preventDefault();
         },
         onauxclick: (event: MouseEvent) => {
           if (event.button === 1) {
             event.preventDefault();
-            void closeTab(tab.id);
+            closeTab(tab.id);
           }
         },
+        oncontextmenu: (event: MouseEvent) => {
+          event.preventDefault();
+          const at = { id: tab.id, x: event.clientX, y: event.clientY };
+          // Snapshot first so the page stays on screen behind the menu.
+          void freezePage().then(() => {
+            closeMenus();
+            tabMenu = at;
+            paint();
+          });
+        },
       },
-      tabFavicon(tab.url),
-      h("span", { class: "tab-title" }, tab.title || "New tab"),
+      h("span", { class: "tab-favicon fallback" }, icon("globe", 12)),
+      h("span", { class: "tab-title" }),
       h(
         "button",
         {
@@ -1282,7 +1609,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
           "aria-label": "Close tab",
           onclick: (event: Event) => {
             event.stopPropagation();
-            void closeTab(tab.id);
+            closeTab(tab.id);
           },
         },
         icon("close", 12),
@@ -1291,23 +1618,35 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     return enterOnce(chip, `browser-tab:${tab.id}`);
   }
 
-  async function closeTab(id: string): Promise<void> {
-    const chip = shell.querySelector<HTMLElement>(`.browser-tab[data-tab-id="${CSS.escape(id)}"]`);
-    if (chip) await animateOut(chip);
-    if (liveTabs.delete(id)) {
-      tabBounds.delete(id);
-      if (visibleTabId === id) visibleTabId = null;
-      await browserClose(webviewLabel(id)).catch(() => undefined);
-    }
+  function closeTab(id: string): void {
     const closing = tabs.get(id);
-    if (closing && !isNtp(closing.url)) {
-      closedTabs.push({ ...closing });
+    if (!closing) return;
+    if (!isNtp(closing.url)) {
+      closedTabs.push({ id, url: closing.url, title: closing.title, mobile: closing.mobile });
       if (closedTabs.length > 20) closedTabs.shift();
     }
+    const ids = [...tabs.keys()];
+    const at = ids.indexOf(id);
     tabs.delete(id);
-    if (tabs.size === 0) ensureSeedTab();
-    if (activeId === id) activeId = [...tabs.keys()][0];
+    // The next tab takes its place, or the one before when it was the last.
+    if (activeId === id) activeId = ids[at + 1] ?? ids[at - 1] ?? null;
+    ensureSeedTab();
     paint();
+    closePage(id);
+  }
+
+  /** Destroys a tab's page, after any opening of it that is still under way. */
+  function closePage(id: string): void {
+    cancelSleep(id);
+    embedChain = embedChain.then(async () => {
+      if (!liveTabs.delete(id)) return;
+      tabBounds.delete(id);
+      if (visibleTabId === id) {
+        visibleTabId = null;
+        leaveFullscreen();
+      }
+      await browserClose(webviewLabel(id)).catch(() => undefined);
+    });
   }
 
   function renderPreviewHint(tab: BrowserTab): HTMLElement {
@@ -1330,21 +1669,18 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     );
   }
 
-  function renderNtp(omnibox: HTMLInputElement, go: () => void): HTMLElement {
+  function renderNtp(): HTMLElement {
     const search = h("input", {
       class: "ntp-search",
       type: "search",
       placeholder: `Search ${currentEngine().name} or type a URL`,
-      value: omnibox.value,
       "aria-label": "Search or type URL",
+      autocomplete: "off",
     }) as HTMLInputElement;
-    search.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        omnibox.value = search.value;
-        go();
-      }
+    const list = wireSuggest(search, () => {
+      if (search.value.trim()) navigateTo(search.value);
     });
-    const searchWrap = h("div", { class: "ntp-search-wrap" }, icon("search", 18), search);
+    const searchWrap = h("div", { class: "ntp-search-wrap" }, icon("search", 18), search, list);
     window.requestAnimationFrame(() => search.focus({ preventScroll: true }));
 
     const engines = h(
@@ -1484,18 +1820,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   }
 
   function openUrlInTab(raw: string, title?: string): void {
-    const tab = ensureSeedTab();
-    const url = resolveOmnibox(raw);
-    tab.url = url;
-    tab.title = title || (isNtp(url) ? "New tab" : hostOf(url));
-    showSwitcher = false;
-    if (!isNtp(url)) {
-      pushHistory(tab.title, url);
-      if (liveTabs.has(tab.id)) {
-        void browserNavigate(webviewLabel(tab.id), url).catch((error) => toast(String(error), "error"));
-      }
-    }
-    paint();
+    navigateTo(raw, title);
   }
 
   // --- tab switcher --------------------------------------------------------
@@ -1534,7 +1859,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
             title: "Close tab",
             onclick: (event: Event) => {
               event.stopPropagation();
-              void closeTab(tab.id);
+              closeTab(tab.id);
             },
           },
           icon("close", 14),
@@ -1561,20 +1886,12 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
             class: "btn btn-ghost",
             type: "button",
             onclick: () => {
-              void (async () => {
-                for (const id of [...liveTabs]) {
-                  await browserClose(webviewLabel(id)).catch(() => undefined);
-                }
-                liveTabs.clear();
-                tabBounds.clear();
-                visibleTabId = null;
-                for (const tab of [...tabs.values()]) {
-                  tabs.delete(tab.id);
-                }
-                ensureSeedTab();
-                showSwitcher = false;
-                paint();
-              })();
+              const ids = [...tabs.keys()];
+              tabs.clear();
+              ensureSeedTab();
+              showSwitcher = false;
+              paint();
+              ids.forEach(closePage);
             },
           },
           "Close all",
@@ -1800,7 +2117,10 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   }
 
   function showHistory(): void {
-    showLinkSheet("History", loadHistory, "No history yet.", { onClear: () => clearHistory() });
+    showLinkSheet("History", loadHistory, "No history yet.", {
+      onRemove: (entry) => removeHistory(entry.id),
+      onClear: () => clearHistory(),
+    });
   }
 
   // --- extension toolbar icons --------------------------------------------
@@ -1808,6 +2128,8 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
   function refreshExtensions(): void {
     extensionsList()
       .then((items) => {
+        // Usually nothing changed; a repaint would drop what is being typed.
+        if (JSON.stringify(items) === JSON.stringify(extensionItems)) return;
         extensionItems = items;
         if (extensionMenuId && !items.some((item) => item.id === extensionMenuId)) {
           extensionMenuId = null;
@@ -1835,9 +2157,13 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
             "aria-label": item.name,
             onclick: (event: Event) => {
               event.stopPropagation();
-              extensionMenuId = extensionMenuId === item.id ? null : item.id;
-              menuOpen = false;
-              paint();
+              const opening = extensionMenuId !== item.id;
+              // Snapshot first: the menu hangs over the page, which hides while it is open.
+              void (opening ? freezePage() : Promise.resolve()).then(() => {
+                closeMenus();
+                if (opening) extensionMenuId = item.id;
+                paint();
+              });
             },
           },
           item.icon
@@ -2375,8 +2701,21 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
 
   paint();
   refreshExtensions();
+  // The page may have moved on while another screen was open and nobody listened.
+  const shown = ensureSeedTab();
+  if (inTauri() && liveTabs.has(shown.id) && !isNtp(shown.url)) {
+    void browserCurrentUrl(webviewLabel(shown.id))
+      .then((url) => tabMoved(shown, url))
+      .catch(() => undefined);
+  }
   return () => {
-    window.clearInterval(overlayTimer);
+    overlayWatch.disconnect();
+    sizeWatch.disconnect();
+    window.removeEventListener("resize", onWindowResize);
+    // Page events are not heard while another screen is open.
+    for (const tab of tabs.values()) tab.loading = false;
+    window.clearTimeout(persistTimer);
+    persistSession();
     document.removeEventListener("pointerdown", onDocPointer);
     document.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("blur", onWindowBlur);
@@ -2386,8 +2725,7 @@ export async function renderBrowser(root: HTMLElement, ctx: BrowserContext = {})
     if (owner === embedOwner) {
       paintHook = null;
       showSwitcher = false;
-      menuOpen = false;
-      extensionMenuId = null;
+      closeMenus();
       void hideVisibleTab();
     }
   };
@@ -2401,6 +2739,8 @@ export function openBrowserUrl(url: string, title?: string): void {
     url: resolveOmnibox(url),
     title: title || hostOf(resolveOmnibox(url)),
   };
+  // Bring last session's tabs back first, or saving this one would replace them.
+  if (!sessionRestored && loadSession()) ensureSeedTab();
   tabs.set(id, tab);
   activeId = id;
   paintHook?.();

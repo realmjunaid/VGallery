@@ -4,8 +4,10 @@
 //! Up to four jobs at once. Ranged hosts with a known length use up to four
 //! parallel segments into `.vgpart`, with offsets saved beside that file.
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,6 +26,11 @@ const MAX_SEGMENTS: u64 = 8;
 const GALLERY_EVENT: &str = "vgallery:gallery-progress";
 static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
+/// How often one download reports progress to the screen.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
+/// Hash of the queue text last written. Also serialises writers of the file.
+static LAST_SAVED: Mutex<Option<u64>> = Mutex::new(None);
 const PART_EXT: &str = ".vgpart";
 const SEG_SUFFIX: &str = ".segments.json";
 // Desktop Chrome UAs get HTTP 403 on some CDNs (e.g. pawchive). Match Android's
@@ -193,6 +200,7 @@ struct Inner {
     control: HashMap<String, ControlFlag>,
     loaded: bool,
     auto_retried: HashMap<String, u32>,
+    progress_sent: HashMap<String, Instant>,
     gallery_jobs: Vec<GalleryJob>,
 }
 
@@ -210,6 +218,7 @@ impl Default for DownloadState {
                 control: HashMap::new(),
                 loaded: false,
                 auto_retried: HashMap::new(),
+                progress_sent: HashMap::new(),
                 gallery_jobs: Vec::new(),
             })),
         }
@@ -437,13 +446,23 @@ fn save_queue(app: &AppHandle, items: &[DownloadItem]) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
     let path = queue_path(app)?;
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let hash = hasher.finish();
+    // The scheduler asks every few seconds; an unchanged queue costs no disk write.
+    let mut last = LAST_SAVED.lock().unwrap_or_else(|err| err.into_inner());
+    if *last == Some(hash) {
+        return Ok(());
+    }
     // Atomic replace: several download workers can finish at once.
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, text).map_err(|e| format!("Could not save the download queue: {e}"))?;
     if path.exists() {
         let _ = fs::copy(&path, path.with_extension("bak"));
     }
-    fs::rename(&tmp, &path).map_err(|e| format!("Could not save the download queue: {e}"))
+    fs::rename(&tmp, &path).map_err(|e| format!("Could not save the download queue: {e}"))?;
+    *last = Some(hash);
+    Ok(())
 }
 
 fn load_prefs(app: &AppHandle) -> DownloadPrefs {
@@ -614,9 +633,37 @@ fn duplicate_message(items: &[DownloadItem], url: &str) -> Option<String> {
     None
 }
 
+/// The error in lower case without links: a URL can contain "403" or "timeout" itself.
+fn error_words(err: &str) -> String {
+    err.split_whitespace()
+        .filter(|word| !word.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// The HTTP status named in an error from ureq, yt-dlp or this file.
+fn http_code(err: &str) -> Option<u16> {
+    let words = error_words(err);
+    ["status code ", "http error ", "http "].iter().find_map(|marker| {
+        let rest = &words[words.find(marker)? + marker.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok().filter(|code| (400..600).contains(code))
+    })
+}
+
+/// Some servers allow only one or two connections at a time; one stream still works there.
+fn limits_connections(err: &str) -> bool {
+    matches!(http_code(err), Some(429 | 503))
+}
+
 fn is_forbidden(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("403") || lower.contains("forbidden")
+    http_code(err) == Some(403) || error_words(err).contains("forbidden")
+}
+
+/// Errors that the same request will meet again, so an automatic retry is pointless.
+fn is_permanent(err: &str) -> bool {
+    is_forbidden(err) || is_disk_full(err) || matches!(http_code(err), Some(401 | 404 | 410))
 }
 
 fn is_disk_full(err: &str) -> bool {
@@ -630,12 +677,34 @@ fn is_disk_full(err: &str) -> bool {
 }
 
 fn public_error(err: &str) -> String {
+    if err.trim().is_empty() {
+        return "The download failed.".into();
+    }
+    if is_disk_full(err) {
+        return "The disk is full. Free some space, then retry.".into();
+    }
     if is_forbidden(err) {
-        "Blocked (403). Retry refreshes cookies from the browser.".into()
-    } else if is_disk_full(err) {
-        "Storage full. Free space and retry.".into()
-    } else if err.is_empty() {
-        "The download failed.".into()
+        return "The site refused this download (403). Open its page in the browser and start it from there.".into();
+    }
+    if let Some(code) = http_code(err) {
+        return match code {
+            401 => "This link needs a sign-in (401). Sign in with the browser and start it from there.".into(),
+            404 | 410 => format!("The file is no longer at this link ({code})."),
+            429 => "The site is limiting downloads (429). Wait a few minutes, then retry.".into(),
+            500.. => format!("The site has a problem right now ({code}). Retry later."),
+            _ => format!("The site answered with an error ({code})."),
+        };
+    }
+    let words = error_words(err);
+    let has = |needles: &[&str]| needles.iter().any(|needle| words.contains(needle));
+    if has(&["timed out", "timeout", "os error 10060"]) {
+        "The connection timed out. Retry to continue.".into()
+    } else if has(&["dns", "failed to lookup", "connection failed", "os error 11001", "os error 10061"]) {
+        "Could not reach the site. Check your internet connection, then retry.".into()
+    } else if has(&["connection closed", "stopped early", "unexpected eof", "os error 10053", "os error 10054"]) {
+        "The connection dropped. Retry to continue.".into()
+    } else if has(&["access is denied", "os error 5)"]) {
+        "Could not write to the download folder. Check it in Settings, then retry.".into()
     } else {
         err.to_string()
     }
@@ -787,6 +856,31 @@ impl SpeedGate {
     }
 }
 
+/// Average speed over the last few seconds, so the speed and the time left do not jump about.
+pub(crate) struct SpeedMeter {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl SpeedMeter {
+    pub(crate) fn new(at: Instant, bytes: u64) -> Self {
+        Self { samples: VecDeque::from([(at, bytes)]) }
+    }
+
+    /// The speed once a report is due, `None` before that.
+    pub(crate) fn tick(&mut self, at: Instant, bytes: u64) -> Option<u64> {
+        let last = self.samples.back()?.0;
+        if at.duration_since(last) < PROGRESS_EVERY {
+            return None;
+        }
+        self.samples.push_back((at, bytes));
+        while self.samples.len() > 2 && at.duration_since(self.samples[1].0) >= SPEED_WINDOW {
+            self.samples.pop_front();
+        }
+        let (from, start) = self.samples[0];
+        Some((bytes.saturating_sub(start) as f64 / at.duration_since(from).as_secs_f64()) as u64)
+    }
+}
+
 fn control_of(inner: &Arc<Mutex<Inner>>, id: &str) -> ControlFlag {
     inner
         .lock()
@@ -806,8 +900,19 @@ fn patch_progress(app: &AppHandle, inner: &Arc<Mutex<Inner>>, id: &str, bytes: u
         item.speed_bytes_per_sec = speed;
         item.updated_at = now_ms();
         let clone = item.clone();
+        // yt-dlp can report many times a second; the screen only needs a few.
+        let now = Instant::now();
+        let due = guard
+            .progress_sent
+            .get(id)
+            .map_or(true, |sent| now.duration_since(*sent) >= PROGRESS_EVERY.mul_f32(0.8));
+        if due {
+            guard.progress_sent.insert(id.to_string(), now);
+        }
         drop(guard);
-        emit_update(app, &clone);
+        if due {
+            emit_update(app, &clone);
+        }
     }
 }
 
@@ -864,9 +969,7 @@ fn write_stream(
     let mut buf = [0u8; 128 * 1024];
     let mut written = start_at;
     let mut gate = SpeedGate::new(current_limit_kbps(inner));
-    let mut last_emit = Instant::now();
-    let mut window_start = Instant::now();
-    let mut window_bytes = 0u64;
+    let mut meter = SpeedMeter::new(Instant::now(), written);
 
     loop {
         gate.limit_bps = u64::from(current_limit_kbps(inner)) * 1024;
@@ -889,18 +992,10 @@ fn write_stream(
         }
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         written += n as u64;
-        window_bytes += n as u64;
         gate.wait(n as u64);
 
-        if last_emit.elapsed() >= Duration::from_millis(250) {
-            let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
-            let speed = (window_bytes as f64 / elapsed) as u64;
+        if let Some(speed) = meter.tick(Instant::now(), written) {
             patch_progress(app, inner, id, written, total, speed);
-            last_emit = Instant::now();
-            if window_start.elapsed() >= Duration::from_secs(1) {
-                window_start = Instant::now();
-                window_bytes = 0;
-            }
         }
     }
     file.flush().ok();
@@ -1170,6 +1265,8 @@ fn run_job(app: AppHandle, inner: Arc<Mutex<Inner>>, id: String) {
                 Some(total),
             );
         }
+        // Resumed or retried before this worker had wound down: leave it queued.
+        Err(err) if (err == "paused" || err == "cancelled") && is_queued(&inner, &id) => {}
         Err(err) if err == "paused" => {
             patch_status(&app, &inner, &id, DownloadStatus::Paused, "", None, None, None);
         }
@@ -1178,7 +1275,7 @@ fn run_job(app: AppHandle, inner: Arc<Mutex<Inner>>, id: String) {
         }
         Err(err) => {
             // yt-dlp already retries; its errors (sign in, blocked) do not fix themselves.
-            let retryable = item.format.is_empty() && !is_forbidden(&err) && !is_disk_full(&err);
+            let retryable = item.format.is_empty() && !is_permanent(&err);
             patch_status(
                 &app,
                 &inner,
@@ -1219,6 +1316,7 @@ fn run_job(app: AppHandle, inner: Arc<Mutex<Inner>>, id: String) {
     if let Ok(mut guard) = inner.lock() {
         guard.active.remove(&id);
         guard.control.remove(&id);
+        guard.progress_sent.remove(&id);
     }
     pump_queue(app, inner);
 }
@@ -1293,6 +1391,71 @@ fn partial_on_disk(item: &DownloadItem) -> u64 {
     fs::metadata(&part).map(|meta| meta.len()).unwrap_or(item.bytes_downloaded)
 }
 
+fn is_queued(inner: &Arc<Mutex<Inner>>, id: &str) -> bool {
+    inner.lock().is_ok_and(|guard| {
+        guard.items.iter().any(|item| item.id == id && item.status == DownloadStatus::Queued)
+    })
+}
+
+/// Put a stopped row back in the queue, keeping whatever part of the file is on disk.
+fn requeue(item: &mut DownloadItem) {
+    if item.status == DownloadStatus::Completed {
+        // Downloading again: a new path is reserved, so a file that is still there is kept.
+        item.local_path.clear();
+        item.bytes_downloaded = 0;
+        item.checksum_sha256.clear();
+        item.extracted = false;
+    } else {
+        item.bytes_downloaded = partial_on_disk(item);
+        if item.bytes_downloaded == 0 {
+            remove_partials(&item.local_path);
+        }
+    }
+    item.status = DownloadStatus::Queued;
+    item.error_message.clear();
+    item.scheduled_at_ms = 0;
+    item.speed_bytes_per_sec = 0;
+    item.updated_at = now_ms();
+}
+
+/// Pauses everything running or waiting for a slot. Scheduled rows keep their time.
+fn pause_all(items: &mut [DownloadItem], now: u64) -> Vec<String> {
+    items
+        .iter_mut()
+        .filter(|item| match item.status {
+            DownloadStatus::Running => true,
+            DownloadStatus::Queued => item.scheduled_at_ms <= now,
+            _ => false,
+        })
+        .map(|item| {
+            item.status = DownloadStatus::Paused;
+            item.speed_bytes_per_sec = 0;
+            item.updated_at = now;
+            item.id.clone()
+        })
+        .collect()
+}
+
+fn resume_all(items: &mut [DownloadItem], now: u64) -> usize {
+    let mut count = 0;
+    for item in items.iter_mut().filter(|item| item.status == DownloadStatus::Paused) {
+        item.status = DownloadStatus::Queued;
+        item.error_message.clear();
+        item.updated_at = now;
+        count += 1;
+    }
+    count
+}
+
+/// Ids of finished rows whose file was moved or deleted. A path that cannot be checked is not reported.
+fn missing_ids(finished: Vec<(String, String)>) -> Vec<String> {
+    finished
+        .into_iter()
+        .filter(|(_, path)| path.is_empty() || matches!(Path::new(path).try_exists(), Ok(false)))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn retry_download(app: &AppHandle, inner: &Arc<Mutex<Inner>>, id: &str, automatic: bool) -> Result<(), String> {
     {
         let mut guard = inner.lock().map_err(|_| "Downloads are busy.".to_string())?;
@@ -1308,24 +1471,18 @@ fn retry_download(app: &AppHandle, inner: &Arc<Mutex<Inner>>, id: &str, automati
         let allowed = if automatic {
             status == DownloadStatus::Failed
         } else {
-            matches!(status, DownloadStatus::Failed | DownloadStatus::Cancelled)
+            matches!(
+                status,
+                DownloadStatus::Failed | DownloadStatus::Cancelled | DownloadStatus::Completed
+            )
         };
         if !allowed {
             return Ok(());
         }
-        let partial = partial_on_disk(&guard.items[index]);
-        if partial == 0 {
-            let path = guard.items[index].local_path.clone();
-            remove_partials(&path);
-            guard.items[index].bytes_downloaded = 0;
-        } else {
-            guard.items[index].bytes_downloaded = partial;
+        if !automatic {
+            guard.auto_retried.remove(id);
         }
-        guard.items[index].status = DownloadStatus::Queued;
-        guard.items[index].error_message.clear();
-        guard.items[index].scheduled_at_ms = 0;
-        guard.items[index].speed_bytes_per_sec = 0;
-        guard.items[index].updated_at = now_ms();
+        requeue(&mut guard.items[index]);
         let item = guard.items.remove(index);
         let clone = item.clone();
         guard.items.insert(0, item);
@@ -1557,9 +1714,7 @@ fn run_mega(
     let mut buf = [0u8; 128 * 1024];
     let mut written = start_at;
     let mut gate = SpeedGate::new(current_limit_kbps(inner));
-    let mut last_emit = Instant::now();
-    let mut window_start = Instant::now();
-    let mut window_bytes = 0u64;
+    let mut meter = SpeedMeter::new(Instant::now(), written);
     let limit = if target > 0 { target as u64 } else { u64::MAX };
     loop {
         gate.limit_bps = u64::from(current_limit_kbps(inner)) * 1024;
@@ -1587,17 +1742,9 @@ fn run_mega(
         cipher.apply(&mut buf[..n]);
         file.write_all(&buf[..n]).map_err(|err| err.to_string())?;
         written += n as u64;
-        window_bytes += n as u64;
         gate.wait(n as u64);
-        if last_emit.elapsed() >= Duration::from_millis(250) {
-            let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
-            let speed = (window_bytes as f64 / elapsed) as u64;
+        if let Some(speed) = meter.tick(Instant::now(), written) {
             patch_progress(app, inner, id, written, target, speed);
-            last_emit = Instant::now();
-            if window_start.elapsed() >= Duration::from_secs(1) {
-                window_start = Instant::now();
-                window_bytes = 0;
-            }
         }
     }
     let _ = file.flush();
@@ -2109,6 +2256,77 @@ pub fn downloads_retry(app: AppHandle, state: State<'_, DownloadState>, id: Stri
 }
 
 #[tauri::command]
+pub fn downloads_pause_all(app: AppHandle, state: State<'_, DownloadState>) -> Result<usize, String> {
+    let inner = state.arc();
+    let mut guard = inner.lock().map_err(|_| "Downloads are busy.".to_string())?;
+    ensure_loaded(&app, &mut guard);
+    let ids = pause_all(&mut guard.items, now_ms());
+    for id in &ids {
+        if let Some(flag) = guard.control.get_mut(id) {
+            *flag = ControlFlag::Pause;
+        }
+    }
+    let items = guard.items.clone();
+    drop(guard);
+    save_queue(&app, &items)?;
+    broadcast_gallery(&app, &inner);
+    Ok(ids.len())
+}
+
+#[tauri::command]
+pub fn downloads_resume_all(app: AppHandle, state: State<'_, DownloadState>) -> Result<usize, String> {
+    let inner = state.arc();
+    let mut guard = inner.lock().map_err(|_| "Downloads are busy.".to_string())?;
+    ensure_loaded(&app, &mut guard);
+    let count = resume_all(&mut guard.items, now_ms());
+    let items = guard.items.clone();
+    drop(guard);
+    save_queue(&app, &items)?;
+    pump_queue(app.clone(), inner.clone());
+    broadcast_gallery(&app, &inner);
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn downloads_retry_failed(app: AppHandle, state: State<'_, DownloadState>) -> Result<usize, String> {
+    let inner = state.arc();
+    let mut guard = inner.lock().map_err(|_| "Downloads are busy.".to_string())?;
+    ensure_loaded(&app, &mut guard);
+    let Inner { items, auto_retried, .. } = &mut *guard;
+    let mut count = 0;
+    for item in items.iter_mut().filter(|item| item.status == DownloadStatus::Failed) {
+        auto_retried.remove(&item.id);
+        requeue(item);
+        count += 1;
+    }
+    let items = guard.items.clone();
+    drop(guard);
+    save_queue(&app, &items)?;
+    pump_queue(app.clone(), inner.clone());
+    broadcast_gallery(&app, &inner);
+    Ok(count)
+}
+
+/// Finished downloads whose file is no longer on disk.
+#[tauri::command]
+pub async fn downloads_missing(app: AppHandle, state: State<'_, DownloadState>) -> Result<Vec<String>, String> {
+    let finished = {
+        let mut guard = state.inner.lock().map_err(|_| "Downloads are busy.".to_string())?;
+        ensure_loaded(&app, &mut guard);
+        guard
+            .items
+            .iter()
+            .filter(|item| item.status == DownloadStatus::Completed)
+            .map(|item| (item.id.clone(), item.local_path.clone()))
+            .collect()
+    };
+    // A sleeping or unplugged drive can take seconds to answer.
+    tauri::async_runtime::spawn_blocking(move || missing_ids(finished))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn gallery_album_start(
     app: AppHandle,
     state: State<'_, DownloadState>,
@@ -2432,6 +2650,100 @@ mod tests {
         file.write_all(&body).expect("write");
         assert_eq!(fs::metadata(&path).unwrap().len(), 64);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn row(id: &str, status: DownloadStatus) -> DownloadItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "url": "https://example.com/a.bin", "fileName": "a.bin", "mimeType": "",
+            "status": status, "bytesDownloaded": 0, "totalBytes": -1, "speedBytesPerSec": 9,
+            "errorMessage": "", "localPath": "", "createdAt": 0, "updatedAt": 0,
+            "category": "OTHER", "referer": "", "subfolder": ""
+        }))
+        .expect("row")
+    }
+
+    #[test]
+    fn pause_all_keeps_scheduled_and_stopped_rows() {
+        let mut later = row("later", DownloadStatus::Queued);
+        later.scheduled_at_ms = 2_000;
+        let mut items = vec![
+            row("run", DownloadStatus::Running),
+            row("wait", DownloadStatus::Queued),
+            later,
+            row("done", DownloadStatus::Completed),
+            row("bad", DownloadStatus::Failed),
+        ];
+        assert_eq!(pause_all(&mut items, 1_000), ["run", "wait"]);
+        assert_eq!(items[0].speed_bytes_per_sec, 0);
+        assert_eq!(items[2].status, DownloadStatus::Queued);
+        assert_eq!(items[3].status, DownloadStatus::Completed);
+        assert_eq!(resume_all(&mut items, 1_000), 2);
+        assert_eq!(items[0].status, DownloadStatus::Queued);
+        assert_eq!(items[4].status, DownloadStatus::Failed);
+    }
+
+    #[test]
+    fn requeue_restarts_finished_and_continues_partial() {
+        let dir = std::env::temp_dir().join(format!("vgallery-requeue-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("a.bin").to_string_lossy().to_string();
+
+        let mut done = row("done", DownloadStatus::Completed);
+        done.local_path = path.clone();
+        done.bytes_downloaded = 50;
+        done.extracted = true;
+        requeue(&mut done);
+        assert_eq!(done.status, DownloadStatus::Queued);
+        assert_eq!((done.bytes_downloaded, done.local_path.as_str(), done.extracted), (0, "", false));
+
+        fs::write(format!("{path}{PART_EXT}"), [0u8; 7]).unwrap();
+        let mut failed = row("bad", DownloadStatus::Failed);
+        failed.local_path = path.clone();
+        failed.error_message = "x".into();
+        requeue(&mut failed);
+        assert_eq!((failed.bytes_downloaded, failed.local_path), (7, path));
+        assert!(failed.error_message.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_ids_finds_deleted_files() {
+        let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let gone = format!("{here}.gone");
+        assert_eq!(missing_ids(vec![("a".into(), here), ("b".into(), gone)]), ["b"]);
+    }
+
+    #[test]
+    fn speed_is_an_average_over_the_window() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut meter = SpeedMeter::new(start, 1_000);
+        assert_eq!(meter.tick(at(100), 1_100), None);
+        assert_eq!(meter.tick(at(500), 1_500), Some(1_000));
+        for step in 2..=20 {
+            meter.tick(at(step * 500), 1_000 + step * 500);
+        }
+        // A burst moves the number a little, and old samples no longer count.
+        let burst = meter.tick(at(10_500), 13_000).unwrap();
+        assert!((1_400..=2_000).contains(&burst), "{burst}");
+        assert!(meter.samples.len() <= 8, "{}", meter.samples.len());
+    }
+
+    #[test]
+    fn errors_are_plain_and_ignore_the_link() {
+        assert_eq!(http_code("https://x.com/403.zip: status code 404"), Some(404));
+        assert_eq!(http_code("ERROR: HTTP Error 403: Forbidden"), Some(403));
+        assert_eq!(http_code("HTTP 503"), Some(503));
+        assert_eq!(http_code("The download stopped early (403 of 900 bytes)."), None);
+        assert!(!is_forbidden("https://x.com/403.zip: status code 404"));
+        assert!(limits_connections("HTTP 429") && limits_connections("HTTP 503"));
+        assert!(!limits_connections("HTTP 404") && !limits_connections("https://x.com/429.zip: status code 500"));
+        assert!(is_permanent("HTTP 404") && !is_permanent("HTTP 503"));
+        assert!(public_error("https://x.com/a: status code 404").contains("no longer at this link"));
+        assert!(public_error("https://x.com/a: Dns Failed: resolve dns name").contains("internet connection"));
+        assert!(public_error("Connection closed before the download finished").contains("dropped"));
+        assert!(public_error("Access is denied. (os error 5)").contains("download folder"));
+        assert_eq!(public_error("Video unavailable"), "Video unavailable");
     }
 
     #[test]

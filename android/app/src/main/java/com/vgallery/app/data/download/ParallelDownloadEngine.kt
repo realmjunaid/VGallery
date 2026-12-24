@@ -11,6 +11,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -107,6 +109,8 @@ class ParallelDownloadEngine @Inject constructor(
                 )
             }
             val probe = probeUrl(request)
+            // Nothing was registered to cancel while the link was being checked.
+            if (pauseFlags[id] == true) throw PauseRequestedException()
             val resolvedName = DownloadFileNames.resolve(
                 url = request.url,
                 contentDisposition = probe.contentDisposition,
@@ -127,6 +131,8 @@ class ParallelDownloadEngine @Inject constructor(
             val useRanges = probe.acceptsRanges && totalBytes > 0L
 
             if (useRanges) {
+                // Saved segment offsets only fit the part file they were written with.
+                if (tempFile.length() != totalBytes) File(workDir, SEGMENT_PROGRESS_FILE).delete()
                 prepareFile(tempFile, totalBytes)
                 try {
                     downloadRanged(
@@ -141,27 +147,34 @@ class ParallelDownloadEngine @Inject constructor(
                     )
                 } catch (e: IOException) {
                     // CDNs often forbid multi-range / unusual clients with 403 — fall back to one stream.
-                    // Keep any bytes already on disk so resume stays lossless (no re-encode, no wipe).
-                    if (!isForbidden(e)) throw e
-                    val keep = tempFile.isFile && tempFile.length() > 0L
-                    if (!keep) tempFile.delete()
+                    val tooMany = limitsConnections(e.message)
+                    if (!isForbidden(e) && !tooMany && e !is RangeIgnoredException) throw e
+                    // The refused connections still count for a moment.
+                    if (tooMany) delay(LIMIT_PAUSE_MS)
+                    // The part file is full length with holes in it, so one stream cannot append to it.
+                    tempFile.delete()
+                    File(workDir, SEGMENT_PROGRESS_FILE).delete()
                     downloadSingleStream(
                         id = id,
                         request = request,
                         tempFile = tempFile,
                         totalBytes = totalBytes,
-                        append = keep,
+                        append = false,
                         onProgress = onProgress,
                         registerJob = registerJob,
                     )
                 }
             } else {
+                // Segments write into a full-length file; only a plain stream's file can be appended to.
+                val segments = File(workDir, SEGMENT_PROGRESS_FILE)
+                val append = existingBytesDownloaded > 0L && tempFile.isFile && !segments.exists()
+                segments.delete()
                 downloadSingleStream(
                     id = id,
                     request = request,
                     tempFile = tempFile,
                     totalBytes = totalBytes,
-                    append = existingBytesDownloaded > 0L && tempFile.isFile,
+                    append = append,
                     onProgress = onProgress,
                     registerJob = registerJob,
                 )
@@ -194,7 +207,11 @@ class ParallelDownloadEngine @Inject constructor(
         onMetaResolved: (fileName: String, mimeType: String?) -> Unit,
     ): String {
         val file = try {
-            social.download(item.id, item.url, format, workDir, onProgress)
+            social.download(item.id, item.url, format, workDir) { bytes, total, speed ->
+                // A pause while yt-dlp was still being set up found no process to stop.
+                if (pauseFlags[item.id] == true) social.stop(item.id)
+                onProgress(bytes, total, speed)
+            }
         } catch (e: Exception) {
             if (pauseFlags.remove(item.id) == true) throw PauseRequestedException()
             if (e is YoutubeDL.CanceledException) throw CancellationException("Download cancelled.")
@@ -232,6 +249,38 @@ class ParallelDownloadEngine @Inject constructor(
             if (modern.isDirectory) return modern
         }
         return modern
+    }
+
+    /**
+     * Bytes really on disk for [id], or null when only the caller knows (yt-dlp's own part
+     * files). The part file of a segmented download has its full length from the start, so
+     * its size says nothing.
+     */
+    fun savedBytes(id: String): Long? {
+        val dir = workDir(id)
+        val segments = File(dir, SEGMENT_PROGRESS_FILE)
+        val temp = File(dir, TEMP_FILE_NAME)
+        return when {
+            segments.isFile -> loadSegmentProgress(dir, MAX_SEGMENTS).sum()
+            temp.isFile -> temp.length()
+            dir.list().isNullOrEmpty() -> 0L
+            else -> null
+        }
+    }
+
+    /** True when a finished download's file has been deleted or moved away. */
+    fun isFileMissing(uriString: String): Boolean = try {
+        val uri = Uri.parse(uriString)
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            !File(uri.path.orEmpty()).exists()
+        } else {
+            context.contentResolver.openFileDescriptor(uri, "r").use { it == null }
+        }
+    } catch (_: java.io.FileNotFoundException) {
+        true
+    } catch (_: Exception) {
+        // No permission or a busy provider is not proof that the file is gone.
+        false
     }
 
     fun deleteWorkDir(id: String) {
@@ -335,11 +384,14 @@ class ParallelDownloadEngine @Inject constructor(
             .let { saved ->
                 if (saved.size == segments.size) saved else LongArray(segments.size)
             }
-        val downloaded = AtomicLong(completed.indices.sumOf { i -> completed[i].toLong() })
+        val downloaded = AtomicLong(completed.sum())
+        // Written before the first byte: this file marks the part file as segmented.
+        persistSegmentProgress(workDir, completed)
 
         val progressJob = launch(Dispatchers.IO) {
             var lastBytes = downloaded.get()
             var lastTime = System.nanoTime()
+            var ticks = 0
             while (isActive) {
                 delay(250)
                 val bytes = downloaded.get()
@@ -353,7 +405,8 @@ class ParallelDownloadEngine @Inject constructor(
                 onProgress(bytes, totalBytes, speed)
                 lastBytes = bytes
                 lastTime = now
-                persistSegmentProgress(workDir, completed)
+                // Once a second is enough for a killed process; a pause saves the rest below.
+                if (++ticks % 4 == 0) persistSegmentProgress(workDir, completed)
             }
         }
 
@@ -378,10 +431,12 @@ class ParallelDownloadEngine @Inject constructor(
                 }
             }
             segmentJobs.forEach { it.join() }
-            persistSegmentProgress(workDir, completed)
             onProgress(downloaded.get(), totalBytes, 0L)
         } finally {
-            progressJob.cancel()
+            withContext(NonCancellable) {
+                progressJob.cancelAndJoin()
+                persistSegmentProgress(workDir, completed)
+            }
         }
     }
 
@@ -402,6 +457,8 @@ class ParallelDownloadEngine @Inject constructor(
             if (code !in ACCEPTED_CODES) {
                 throw IOException("Segment download failed (HTTP $code).")
             }
+            // The whole file instead of the asked range would be written at the wrong offset.
+            if (code != HttpURLConnection.HTTP_PARTIAL) throw RangeIgnoredException()
             RandomAccessFile(tempFile, "rw").use { raf ->
                 raf.seek(rangeStart)
                 connection.inputStream.use { input ->
@@ -418,6 +475,8 @@ class ParallelDownloadEngine @Inject constructor(
                         onBytes(toWrite.toLong())
                         throttleAfterWrite(toWrite)
                     }
+                    // The part file is already full length, so a short segment must fail here.
+                    if (position <= rangeEndInclusive) throw IOException("Download incomplete.")
                 }
             }
         } finally {
@@ -591,6 +650,10 @@ class ParallelDownloadEngine @Inject constructor(
             request.cookies?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
             extra?.invoke(this)
         }
+
+    /** Some servers allow only one or two connections at a time; one stream still works there. */
+    private fun limitsConnections(message: String?): Boolean =
+        listOf("HTTP 429", "HTTP 503").any { it in message.orEmpty() }
 
     private fun isForbidden(error: IOException): Boolean {
         val msg = error.message.orEmpty()
@@ -854,6 +917,8 @@ class ParallelDownloadEngine @Inject constructor(
         }
     }
 
+    private class RangeIgnoredException : IOException("The server ignored the requested range.")
+
     class PauseRequestedException : CancellationException("Download paused.")
 
     companion object {
@@ -868,6 +933,7 @@ class ParallelDownloadEngine @Inject constructor(
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         const val MAX_SEGMENTS = 4
+        const val LIMIT_PAUSE_MS = 2_000L
         val ACCEPTED_CODES = 200..299
         val PROBE_CODES = 200..299
     }

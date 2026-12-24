@@ -49,7 +49,8 @@ class DownloadStoreTest {
         val broken = """[{"id":"old","url":"https://exa"""
         queue.writeText(broken)
 
-        DownloadStore(context).append(item("new"))
+        val store = DownloadStore(context)
+        store.save(store.load() + item("new"))
 
         val kept = File(context.filesDir, "downloads_queue.json.corrupt")
         assertEquals(broken, kept.takeIf { it.isFile }?.readText())

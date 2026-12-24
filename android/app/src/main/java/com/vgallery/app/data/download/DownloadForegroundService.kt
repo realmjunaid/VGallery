@@ -18,7 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -99,18 +99,19 @@ class DownloadForegroundService : Service() {
     private fun startObserving() {
         if (observeJob?.isActive == true) return
         observeJob = scope.launch {
-            repository.items.collectLatest { items ->
-                val running = items.filter { it.status == DownloadStatus.RUNNING }
-                if (running.isEmpty() &&
-                    items.none { it.status == DownloadStatus.QUEUED }
+            repository.items.collect { items ->
+                if (items.any {
+                        it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED
+                    }
                 ) {
-                    return@collectLatest
+                    val notification = buildOngoingNotification(items)
+                    runCatching {
+                        NotificationManagerCompat.from(this@DownloadForegroundService)
+                            .notify(NOTIFICATION_ID, notification)
+                    }
                 }
-                val notification = buildOngoingNotification(items)
-                runCatching {
-                    NotificationManagerCompat.from(this@DownloadForegroundService)
-                        .notify(NOTIFICATION_ID, notification)
-                }
+                // Android drops updates that come faster than a few per second.
+                delay(1_000L)
             }
         }
     }
@@ -137,79 +138,37 @@ class DownloadForegroundService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val running = items.filter { it.status == DownloadStatus.RUNNING }
-        val queued = items.count { it.status == DownloadStatus.QUEUED }
+        val summary = summarize(items)
+        val only = items.singleOrNull { it.status == DownloadStatus.RUNNING }
         val title: String
         val text: String
-        val progressMax: Int
-        val progress: Int
-        val indeterminate: Boolean
         when {
-            running.isEmpty() && queued > 0 -> {
-                title = "Downloads waiting"
-                text = "$queued queued · tap to open"
-                progressMax = 100
-                progress = 0
-                indeterminate = true
+            only != null -> {
+                title = only.fileName
+                text = only.progressText()
             }
-            running.size == 1 -> {
-                val item = running.first()
-                title = item.fileName
-                text = notifier.progressLine(item)
-                val known = item.totalBytes > 0L
-                progressMax = 100
-                progress = if (known) {
-                    ((item.bytesDownloaded * 100) / item.totalBytes).toInt().coerceIn(0, 100)
-                } else {
-                    0
-                }
-                indeterminate = !known
-            }
-            running.isNotEmpty() -> {
-                val totalSpeed = running.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
-                val known = running.filter { it.totalBytes > 0L }
-                val sumDone = known.sumOf { it.bytesDownloaded }
-                val sumTotal = known.sumOf { it.totalBytes }
-                title = "${running.size} downloading"
-                text = buildString {
-                    if (totalSpeed > 0L) {
-                        append(DownloadNotifier.formatSpeed(totalSpeed))
-                        append(" · ")
-                    }
-                    if (sumTotal > 0L) {
-                        val pct = ((sumDone * 100) / sumTotal).toInt().coerceIn(0, 100)
-                        append("$pct%")
-                        append(" · ")
-                        append(DownloadNotifier.formatBytes(sumDone))
-                        append(" / ")
-                        append(DownloadNotifier.formatBytes(sumTotal))
-                    } else {
-                        append(DownloadNotifier.formatBytes(running.sumOf { it.bytesDownloaded }))
-                    }
-                    if (queued > 0) append(" · $queued queued")
-                }
-                progressMax = 100
-                progress = if (sumTotal > 0L) {
-                    ((sumDone * 100) / sumTotal).toInt().coerceIn(0, 100)
-                } else {
-                    0
-                }
-                indeterminate = sumTotal <= 0L
+            summary.active > 0 -> {
+                title = "${summary.active} downloading"
+                text = listOfNotNull(
+                    summary.fraction?.let { "${(it * 100).toInt()}%" },
+                    summary.speed.takeIf { it > 0L }?.let(DownloadNotifier::formatSpeed),
+                    summary.secondsLeft?.let(::formatTimeLeft),
+                ).joinToString(" · ").ifEmpty { "Preparing…" }
             }
             else -> {
-                title = "Downloading"
+                title = "Downloads waiting"
                 text = "Tap to open Downloads"
-                progressMax = 100
-                progress = 0
-                indeterminate = true
             }
         }
+        val waiting = if (summary.active > 0 && summary.queued > 0) " · ${summary.queued} waiting" else ""
+        val progress = ((summary.fraction ?: 0f) * 100).toInt()
+        val single = only != null && summary.queued == 0
         return NotificationCompat.Builder(this, DownloadNotifier.CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setProgress(progressMax, progress, indeterminate)
+            .setContentText(text + waiting)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text + waiting))
+            .setProgress(100, progress, summary.fraction == null)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
@@ -218,7 +177,7 @@ class DownloadForegroundService : Service() {
             .setContentIntent(open)
             .addAction(
                 0,
-                "Pause all",
+                if (single) "Pause" else "Pause all",
                 PendingIntent.getService(
                     this,
                     NOTIFICATION_ID + 1,
@@ -228,6 +187,11 @@ class DownloadForegroundService : Service() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 ),
             )
+            .apply {
+                if (single && only != null) {
+                    addAction(0, "Cancel", notifier.actionPending(only.id, DownloadActionReceiver.ACTION_CANCEL))
+                }
+            }
             .build()
     }
 

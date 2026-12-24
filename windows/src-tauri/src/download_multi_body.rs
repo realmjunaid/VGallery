@@ -43,6 +43,9 @@
     let stop = Arc::new(Mutex::new(StopGate { rank: 0, message: String::new() }));
     let gate = Arc::new(Mutex::new(SpeedGate::new(current_limit_kbps(inner))));
     let last_save = Arc::new(AtomicU64::new(0));
+    // One meter for all segments: together they report one speed, a few times a second.
+    let already: u64 = segs.lock().unwrap_or_else(|err| err.into_inner()).iter().map(|seg| seg.done).sum();
+    let meter = Arc::new(Mutex::new(SpeedMeter::new(Instant::now(), already)));
     let count = segs.lock().unwrap_or_else(|err| err.into_inner()).len();
 
     thread::scope(|scope| {
@@ -51,6 +54,7 @@
             let stop = Arc::clone(&stop);
             let gate = Arc::clone(&gate);
             let last_save = Arc::clone(&last_save);
+            let meter = Arc::clone(&meter);
             let seg_path = Arc::clone(&seg_path);
             scope.spawn(move || {
                 let (start, end, already) = {
@@ -67,7 +71,7 @@
                     apply_headers(agent.get(&item.url), item).set("Range", &format!("bytes={resume_at}-{end}")),
                 ) {
                     Ok(response) => response,
-                    Err(err) if is_forbidden(&err) => {
+                    Err(err) if is_forbidden(&err) || limits_connections(&err) => {
                         raise_stop(stop.as_ref(), STOP_FALLBACK, &err);
                         return;
                     }
@@ -94,7 +98,6 @@
                 let mut reader = response.into_reader();
                 let mut buf = [0u8; 128 * 1024];
                 let mut position = resume_at;
-                let mut last_emit = Instant::now();
                 while position <= end {
                     match control_of(inner, id) {
                         ControlFlag::Cancel => {
@@ -125,27 +128,30 @@
                         break;
                     }
                     position += to_write as u64;
-                    {
+                    let bytes: u64 = {
                         let mut guard = segs.lock().unwrap_or_else(|err| err.into_inner());
                         guard[index].done = guard[index].done.saturating_add(to_write as u64).min(span);
-                    }
+                        guard.iter().map(|seg| seg.done).sum()
+                    };
                     {
                         let limit = current_limit_kbps(inner);
                         let mut speed = gate.lock().unwrap_or_else(|err| err.into_inner());
                         speed.limit_bps = u64::from(limit) * 1024;
                         speed.wait(to_write as u64);
                     }
-                    if last_emit.elapsed() >= Duration::from_millis(250) {
-                        let snapshot = segs.lock().unwrap_or_else(|err| err.into_inner()).clone();
-                        let bytes: u64 = snapshot.iter().map(|seg| seg.done).sum();
-                        patch_progress(app, inner, id, bytes, total as i64, 0);
+                    let speed = meter
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .tick(Instant::now(), bytes);
+                    if let Some(speed) = speed {
+                        patch_progress(app, inner, id, bytes, total as i64, speed);
                         // One writer for the sidecar: every ~500 ms is plenty.
                         let now = now_ms();
                         if now.saturating_sub(last_save.load(Ordering::Relaxed)) >= 500 {
                             last_save.store(now, Ordering::Relaxed);
+                            let snapshot = segs.lock().unwrap_or_else(|err| err.into_inner()).clone();
                             save_segments(&seg_path, &snapshot);
                         }
-                        last_emit = Instant::now();
                     }
                 }
                 let _ = file.flush();
@@ -182,6 +188,10 @@
             let _ = file.set_len(prefix);
         }
         let _ = fs::remove_file(seg_path.as_ref());
+        if limits_connections(&stop.message) {
+            // The refused connections still count for a moment.
+            thread::sleep(Duration::from_secs(2));
+        }
         return Err("fallback-single".into());
     }
     if stop.rank == STOP_FAIL {

@@ -6,8 +6,10 @@ import com.vgallery.app.data.preferences.AppPreferences
 import com.vgallery.app.di.ApplicationScope
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,11 +21,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
-import java.io.IOException
 import java.net.URI
 import java.security.MessageDigest
 import java.util.UUID
@@ -52,27 +51,34 @@ class DownloadRepository @Inject constructor(
 
     private val requestExtras = ConcurrentHashMap<String, DownloadRequest>()
     private val activeJobs = ConcurrentHashMap<String, Job>()
-    private val lastPersistAt = ConcurrentHashMap<String, AtomicLong>()
-    /** Ids that already received one automatic retry after a transient HTTP failure. */
+    /** Ids that already received one automatic retry after a transient failure. */
     private val autoRetried = ConcurrentHashMap.newKeySet<String>()
-    private val scheduleMutex = Mutex()
+
+    /** Nothing may change the list before the saved one is in it, or saving would drop that. */
+    private val loaded = CompletableDeferred<Unit>()
+
     /**
-     * One writer for [_items] and the queue file. Progress ticks, patches, queue
-     * transitions and appends each read-modify-write the list; without this they could
-     * interleave and the last writer would drop the others' changes (a finished status
-     * reverting to RUNNING, a freshly queued item vanishing).
+     * [_items] is the truth and the queue file follows it. Requests that arrive while a write
+     * is running collapse into one, so queueing an album does not rewrite the file per picture.
      */
-    private val itemsMutex = Mutex()
+    private val saveRequests = Channel<Unit>(Channel.CONFLATED)
+    private val lastProgressSaveAt = AtomicLong(0L)
+    private val slotLock = Any()
     private var runningCount = 0
     @Volatile private var wifiOnly = false
 
     init {
         scope.launch {
             val raw = store.load()
-            val loaded = normalizeAfterLoad(raw)
-            _items.value = loaded
-            if (loaded != raw) store.save(loaded)
+            val restored = normalizeAfterLoad(raw)
+            _items.value = restored
+            if (restored != raw) saveRequests.trySend(Unit)
+            loaded.complete(Unit)
             pumpQueue()
+        }
+        scope.launch {
+            // A full disk must not crash the app; the next change writes the whole list again.
+            for (request in saveRequests) runCatching { store.save(_items.value) }
         }
         scope.launch {
             preferences.downloadWifiOnly.collect { wifiOnly = it }
@@ -88,12 +94,21 @@ class DownloadRepository @Inject constructor(
         }
     }
 
-    fun enqueue(request: DownloadRequest, allowDuplicate: Boolean = false) {
+    private fun act(block: suspend () -> Unit) {
         scope.launch {
+            loaded.await()
+            block()
+        }
+    }
+
+    private fun find(id: String): DownloadItem? = _items.value.firstOrNull { it.id == id }
+
+    fun enqueue(request: DownloadRequest, allowDuplicate: Boolean = false) {
+        act {
             val url = request.url.trim()
             if (url.startsWith("magnet:", ignoreCase = true)) {
                 _toast.tryEmit("Torrent / magnet links are not supported")
-                return@launch
+                return@act
             }
             val mime = request.mimeType
             val fileName = request.fileName?.takeIf { it.isNotBlank() }
@@ -113,14 +128,14 @@ class DownloadRepository @Inject constructor(
                 }
                 if (activeDup != null) {
                     _toast.tryEmit("Already downloading: ${activeDup.fileName}")
-                    return@launch
+                    return@act
                 }
                 val completedDup = _items.value.firstOrNull {
                     it.url == url && it.status == DownloadStatus.COMPLETED
                 }
                 if (completedDup != null) {
                     _toast.tryEmit("Already downloaded: ${completedDup.fileName}")
-                    return@launch
+                    return@act
                 }
             }
             val now = System.currentTimeMillis()
@@ -153,207 +168,129 @@ class DownloadRepository @Inject constructor(
                 mimeType = mime,
                 category = category,
             )
-            itemsMutex.withLock {
-                _items.value = store.append(item)
-            }
-            notifier.notifyProgress(item)
+            _items.update { it + item }
+            saveRequests.trySend(Unit)
             _toast.tryEmit("Download added: $fileName")
             pumpQueue()
         }
     }
 
-    fun pause(id: String) {
-        scope.launch {
-            val current = _items.value.firstOrNull { it.id == id } ?: return@launch
-            if (current.status != DownloadStatus.RUNNING && current.status != DownloadStatus.QUEUED) return@launch
-            // Optimistic UI: flip to PAUSED immediately; engine keeps partials for resume.
-            val bytes = if (current.status == DownloadStatus.RUNNING) {
-                partialBytes(id, current)
-            } else {
-                current.bytesDownloaded
-            }
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.PAUSED,
-                    bytesDownloaded = bytes,
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-            if (current.status == DownloadStatus.RUNNING) {
-                engine.pause(id)
-            }
-            syncForegroundService()
-        }
-    }
+    fun pause(id: String) = act { pauseNow { it.id == id } }
 
-    /**
-     * Used when the user fully closes the app (recents swipe / task removed).
-     * Partials stay on disk so Resume continues from the saved offset.
-     */
-    fun pauseAllRunning() {
-        scope.launch {
-            val running = _items.value.filter {
-                it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED
-            }
-            running.forEach { item ->
-                val bytes = partialBytes(item.id, item)
-                patch(item.id) {
-                    it.copy(
-                        status = DownloadStatus.PAUSED,
-                        bytesDownloaded = bytes,
-                        speedBytesPerSec = 0L,
-                        updatedAt = System.currentTimeMillis(),
-                    )
-                }
-                if (item.status == DownloadStatus.RUNNING) {
-                    engine.pause(item.id)
-                }
-            }
-            itemsMutex.withLock { store.save(_items.value) }
-            syncForegroundService()
+    /** Also used when the app is swiped away. Partials stay on disk, so Resume continues. */
+    fun pauseAllRunning() = act { pauseNow { true } }
+
+    private suspend fun pauseNow(which: (DownloadItem) -> Boolean) {
+        val targets = _items.value.filter {
+            (it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED) && which(it)
         }
+        if (targets.isEmpty()) return
+        val ids = targets.mapTo(HashSet()) { it.id }
+        // The list shows PAUSED at once; the engine winds down behind it.
+        patchAll {
+            if (it.id !in ids || (it.status != DownloadStatus.RUNNING && it.status != DownloadStatus.QUEUED)) it
+            else it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L)
+        }
+        targets.filter { it.status == DownloadStatus.RUNNING }.forEach { engine.pause(it.id) }
+        syncForegroundService()
     }
 
     /** Resume a paused/failed download from the last saved byte offset (Range when supported). */
-    fun resume(id: String) {
-        scope.launch {
-            val current = _items.value.firstOrNull { it.id == id } ?: return@launch
-            if (current.status != DownloadStatus.PAUSED && current.status != DownloadStatus.FAILED) return@launch
-            // Keep request extras warm so cookies/UA survive pause → resume in-process.
-            requestExtras.getOrPut(id) {
-                DownloadRequest(
-                    url = current.url,
-                    fileName = current.fileName,
-                    mimeType = current.mimeType,
-                    userAgent = current.userAgent,
-                    cookies = current.cookies,
-                    referer = current.referer,
-                )
-            }
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.QUEUED,
-                    errorMessage = null,
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-            pumpQueue()
-        }
+    fun resume(id: String) = act {
+        requeue { it.id == id && (it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED) }
     }
+
+    fun resumeAll() = act { requeue { it.status == DownloadStatus.PAUSED } }
+
+    fun retryFailed() = act { requeue { it.status == DownloadStatus.FAILED } }
 
     /**
      * Start / prioritize a download:
      * - PAUSED / FAILED → resume from saved offset
      * - QUEUED → bump to front of the queue and pump
      */
-    fun start(id: String) {
-        scope.launch {
-            val current = _items.value.firstOrNull { it.id == id } ?: return@launch
-            when (current.status) {
-                DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
-                    // Same as resume(): restore cookies/UA from the persisted item so
-                    // sites that need them do not 403 after cold-start / process death.
-                    requestExtras.getOrPut(id) {
-                        DownloadRequest(
-                            url = current.url,
-                            fileName = current.fileName,
-                            mimeType = current.mimeType,
-                            userAgent = current.userAgent,
-                            cookies = current.cookies,
-                            referer = current.referer,
-                        )
-                    }
-                    patch(id) {
-                        it.copy(
-                            status = DownloadStatus.QUEUED,
-                            errorMessage = null,
-                            speedBytesPerSec = 0L,
-                            updatedAt = System.currentTimeMillis(),
-                        )
-                    }
-                    // Prefer this id next.
-                    prioritizeQueued(id)
-                    pumpQueue()
-                }
-                DownloadStatus.QUEUED -> {
-                    prioritizeQueued(id)
-                    itemsMutex.withLock { store.save(_items.value) }
-                    pumpQueue()
-                }
-                else -> Unit
-            }
+    fun start(id: String) = act {
+        _items.update { list ->
+            val item = list.firstOrNull { it.id == id } ?: return@update list
+            listOf(item) + (list - item)
+        }
+        requeue {
+            it.id == id && (
+                it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED ||
+                    it.status == DownloadStatus.QUEUED
+                )
         }
     }
 
-    private fun prioritizeQueued(id: String) {
-        // A plain read-modify-write on the main thread: nothing else can run between the lines.
-        val list = _items.value.toMutableList()
-        val index = list.indexOfFirst { it.id == id && it.status == DownloadStatus.QUEUED }
-        if (index <= 0) return
-        val item = list.removeAt(index)
-        list.add(0, item)
-        _items.value = list
-    }
-
-    fun cancel(id: String) {
-        scope.launch {
-            val current = _items.value.firstOrNull { it.id == id }
-            activeJobs.remove(id)?.cancel()
-            engine.cancel(id)
-            requestExtras.remove(id)
-            notifier.cancel(id)
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.CANCELLED,
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
+    /** Try again after a failure or a cancel, or fetch a finished file once more. */
+    fun retry(id: String) = act {
+        requeue {
+            it.id == id && (
+                it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED ||
+                    it.status == DownloadStatus.COMPLETED
                 )
-            }
         }
     }
 
-    fun retry(id: String) {
-        scope.launch {
-            val current = _items.value.firstOrNull { it.id == id } ?: return@launch
-            if (current.status != DownloadStatus.FAILED && current.status != DownloadStatus.CANCELLED) return@launch
-            // Smart 403 retry: refresh cookies from CookieManager when available.
-            val extras = requestExtras[id]
-            val freshCookies = runCatching {
-                android.webkit.CookieManager.getInstance().getCookie(current.url)
-            }.getOrNull()
-            if (extras != null && !freshCookies.isNullOrBlank()) {
-                requestExtras[id] = extras.copy(cookies = freshCookies)
-            } else if (extras == null) {
-                requestExtras[id] = DownloadRequest(
-                    url = current.url,
-                    fileName = current.fileName,
-                    mimeType = current.mimeType,
-                    userAgent = current.userAgent,
-                    cookies = freshCookies,
-                    referer = current.referer,
-                )
+    /** Puts matching downloads back in the queue, keeping every byte that is already on disk. */
+    private fun requeue(which: (DownloadItem) -> Boolean) {
+        val targets = _items.value.filter(which)
+        if (targets.isEmpty()) return
+        val saved = targets.associate { item ->
+            if (item.status != DownloadStatus.PAUSED && item.status != DownloadStatus.QUEUED) {
+                // A refused download often works again with the browser's current cookies.
+                val fresh = runCatching {
+                    android.webkit.CookieManager.getInstance().getCookie(item.url)
+                }.getOrNull()
+                val request = requestFor(item)
+                requestExtras[item.id] = request.copy(cookies = fresh?.ifBlank { null } ?: request.cookies)
             }
-            // Resume from partial when possible — never wipe a good .part and restart at 0%.
-            val partial = partialBytes(id, current)
-            val canResume = partial > 0L
-            if (!canResume) {
-                engine.deleteWorkDir(id)
-            }
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.QUEUED,
-                    bytesDownloaded = if (canResume) partial else 0L,
-                    totalBytes = if (canResume && it.totalBytes > 0L) it.totalBytes else -1L,
-                    speedBytesPerSec = 0L,
-                    errorMessage = null,
-                    localUri = null,
-                    scheduledAtMs = 0L,
-                )
-            }
-            pumpQueue()
+            val bytes = if (item.status == DownloadStatus.COMPLETED) 0L else partialBytes(item)
+            if (bytes <= 0L) engine.deleteWorkDir(item.id)
+            item.id to bytes
         }
+        patchAll { item ->
+            val bytes = saved[item.id]
+            if (bytes == null || !which(item)) return@patchAll item
+            item.copy(
+                status = DownloadStatus.QUEUED,
+                bytesDownloaded = bytes,
+                // A size the page announced is still right; a finished file may have changed since.
+                totalBytes = if (item.status == DownloadStatus.COMPLETED) -1L else item.totalBytes,
+                speedBytesPerSec = 0L,
+                errorMessage = null,
+                localUri = null,
+                scheduledAtMs = 0L,
+                extracted = false,
+                checksumSha256 = null,
+            )
+        }
+        targets.forEach { notifier.cancel(it.id) }
+        pumpQueue()
+    }
+
+    private fun requestFor(item: DownloadItem): DownloadRequest = requestExtras.getOrPut(item.id) {
+        DownloadRequest(
+            url = item.url,
+            fileName = item.fileName,
+            mimeType = item.mimeType,
+            userAgent = item.userAgent,
+            cookies = item.cookies,
+            referer = item.referer,
+            category = item.category,
+            subfolder = item.subfolder,
+            format = item.format,
+        )
+    }
+
+    fun cancel(id: String) = act {
+        // Status first, so the ending job knows it was cancelled and not paused.
+        patch(id) { it.copy(status = DownloadStatus.CANCELLED, speedBytesPerSec = 0L) }
+        activeJobs[id]?.cancel()
+        engine.cancel(id)
+        requestExtras.remove(id)
+        notifier.cancel(id)
+        syncForegroundService()
     }
 
     fun delete(id: String, deleteFromStorage: Boolean = false) {
@@ -362,11 +299,13 @@ class DownloadRepository @Inject constructor(
 
     fun deleteMany(ids: Collection<String>, deleteFromStorage: Boolean = false) {
         if (ids.isEmpty()) return
-        scope.launch {
+        act {
             val idSet = ids.toSet()
             val targets = _items.value.filter { it.id in idSet }
+            _items.update { list -> list.filterNot { it.id in idSet } }
+            saveRequests.trySend(Unit)
             targets.forEach { item ->
-                activeJobs.remove(item.id)?.cancel()
+                activeJobs[item.id]?.cancel()
                 engine.cancel(item.id)
                 requestExtras.remove(item.id)
                 notifier.cancel(item.id)
@@ -374,66 +313,48 @@ class DownloadRepository @Inject constructor(
                     engine.deletePublishedFile(item.localUri)
                 }
             }
-            itemsMutex.withLock {
-                _items.value = store.removeAll { it.id in idSet }
-            }
             pumpQueue()
         }
     }
 
     fun clearCompleted(deleteFromStorage: Boolean = false) {
-        scope.launch {
-            val completed = _items.value.filter { it.status == DownloadStatus.COMPLETED }
-            if (deleteFromStorage) {
-                completed.forEach { engine.deletePublishedFile(it.localUri) }
-            }
-            completed.forEach {
-                requestExtras.remove(it.id)
-                engine.deleteWorkDir(it.id)
-            }
-            itemsMutex.withLock {
-                _items.value = store.removeAll { it.status == DownloadStatus.COMPLETED }
-            }
-        }
+        deleteMany(
+            _items.value.filter { it.status == DownloadStatus.COMPLETED }.map { it.id },
+            deleteFromStorage,
+        )
     }
 
     /** Marks a completed archive as extracted (after the user used the system file manager). */
-    fun markExtracted(id: String, extracted: Boolean = true) {
-        scope.launch {
-            patch(id) {
-                it.copy(
-                    extracted = extracted,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-        }
+    fun markExtracted(id: String, extracted: Boolean = true) = act {
+        patch(id) { it.copy(extracted = extracted) }
+    }
+
+    /** True when a finished download's file is no longer on the phone. */
+    suspend fun isFileMissing(item: DownloadItem): Boolean = withContext(Dispatchers.IO) {
+        item.status == DownloadStatus.COMPLETED && item.localUri?.let(engine::isFileMissing) != false
     }
 
     fun workDirFor(id: String) = engine.workDir(id)
 
-    fun rename(id: String, newName: String) {
-        scope.launch {
-            val trimmed = newName.trim()
-            if (trimmed.isBlank()) return@launch
+    fun rename(id: String, newName: String) = act {
+        val trimmed = newName.trim()
+        if (trimmed.isNotBlank()) {
             patch(id) { it.copy(fileName = trimmed, category = guessCategory(trimmed, it.mimeType)) }
         }
     }
 
-    fun setCategory(id: String, category: DownloadCategory) {
-        scope.launch { patch(id) { it.copy(category = category) } }
+    fun setCategory(id: String, category: DownloadCategory) = act {
+        patch(id) { it.copy(category = category) }
     }
 
-    fun schedule(id: String, atMs: Long) {
-        scope.launch {
-            patch(id) {
-                it.copy(
-                    scheduledAtMs = atMs.coerceAtLeast(0L),
-                    status = if (it.status == DownloadStatus.RUNNING) it.status else DownloadStatus.QUEUED,
-                    errorMessage = if (atMs > System.currentTimeMillis()) "Scheduled" else it.errorMessage,
-                )
-            }
-            pumpQueue()
+    fun schedule(id: String, atMs: Long) = act {
+        patch(id) {
+            it.copy(
+                scheduledAtMs = atMs.coerceAtLeast(0L),
+                status = if (it.status == DownloadStatus.RUNNING) it.status else DownloadStatus.QUEUED,
+            )
         }
+        pumpQueue()
     }
 
     fun setWifiOnly(enabled: Boolean) {
@@ -507,62 +428,40 @@ class DownloadRepository @Inject constructor(
         }
     }
 
-    private suspend fun pumpQueue() {
+    private fun pumpQueue() {
         if (wifiOnly && !network.isUnmetered()) {
             return
         }
         if (!network.hasNetwork()) return
         val now = System.currentTimeMillis()
-        val toStart = scheduleMutex.withLock {
-            itemsMutex.withLock {
-                buildList {
-                    while (runningCount + size < MAX_CONCURRENT) {
-                        val index = _items.value.indexOfFirst { item ->
-                            item.status == DownloadStatus.QUEUED && item.scheduledAtMs <= now
-                        }
-                        if (index < 0) break
-                        val next = _items.value[index]
-                        val list = _items.value.toMutableList()
-                        list[index] = next.copy(
-                            status = DownloadStatus.RUNNING,
-                            errorMessage = null,
-                            updatedAt = now,
-                        )
-                        _items.value = list
-                        add(next)
-                    }
-                }.also { batch ->
-                    if (batch.isNotEmpty()) runningCount += batch.size
-                }
+        val started = synchronized(slotLock) {
+            var claimed = emptyList<DownloadItem>()
+            _items.update { list ->
+                val (next, batch) = claimQueued(list, MAX_CONCURRENT - runningCount, now)
+                claimed = batch
+                next
             }
+            runningCount += claimed.size
+            claimed
         }
-        if (toStart.isEmpty()) return
-        itemsMutex.withLock { store.save(_items.value) }
+        if (started.isEmpty()) return
+        saveRequests.trySend(Unit)
         syncForegroundService()
-        toStart.forEach { item -> launchDownload(item) }
+        started.forEach(::launchDownload)
     }
 
     private fun launchDownload(item: DownloadItem) {
         scope.launch {
+            val job = coroutineContext[Job]!!
             try {
-                val latest = _items.value.firstOrNull { it.id == item.id } ?: return@launch
-                if (latest.status != DownloadStatus.RUNNING) return@launch
-                val request = requestExtras[item.id] ?: DownloadRequest(
-                    url = latest.url,
-                    fileName = latest.fileName,
-                    mimeType = latest.mimeType,
-                    userAgent = latest.userAgent,
-                    cookies = latest.cookies,
-                    referer = latest.referer,
-                ).also { requestExtras[item.id] = it }
-                activeJobs[item.id] = coroutineContext[Job]!!
-                syncForegroundService()
-                runDownload(item.id, request)
+                // A quick pause and resume: let the first run let go of the part file.
+                activeJobs.put(item.id, job)?.join()
+                if (find(item.id)?.status != DownloadStatus.RUNNING) return@launch
+                notifier.cancel(item.id)
+                runDownload(item.id)
             } finally {
-                activeJobs.remove(item.id)
-                scheduleMutex.withLock {
-                    runningCount = (runningCount - 1).coerceAtLeast(0)
-                }
+                activeJobs.remove(item.id, job)
+                synchronized(slotLock) { runningCount = (runningCount - 1).coerceAtLeast(0) }
                 syncForegroundService()
                 pumpQueue()
             }
@@ -580,49 +479,80 @@ class DownloadRepository @Inject constructor(
         }
     }
 
-    private suspend fun runDownload(id: String, request: DownloadRequest) {
-        val snapshot = _items.value.firstOrNull { it.id == id } ?: return
-        try {
-            val onProgress: DownloadProgressCallback = { bytes, total, speed ->
-                val now = System.currentTimeMillis()
-                // No suspension here (the callback is a plain function called from the engine's
-                // worker threads): mutate inside update{} so a concurrent patch or append is
-                // never overwritten by a whole-list write from this tick.
-                var updated: DownloadItem? = null
-                _items.update { list ->
-                    list.map { item ->
-                        if (item.id != id) {
-                            item
-                        } else {
-                            item.copy(
-                                bytesDownloaded = bytes,
-                                totalBytes = if (total > 0L) total else item.totalBytes,
-                                speedBytesPerSec = speed,
-                                updatedAt = now,
-                            ).also { updated = it }
-                        }
-                    }
-                }
-                updated?.let { notifier.notifyProgress(it) }
-                val last = lastPersistAt.getOrPut(id) { AtomicLong(0L) }
-                if (now - last.get() >= PERSIST_THROTTLE_MS) {
-                    last.set(now)
-                    scope.launch {
-                        itemsMutex.withLock {
-                            val snap = _items.value.firstOrNull { it.id == id } ?: return@withLock
-                            store.replace(id, snap)
-                        }
-                    }
+    private suspend fun runDownload(id: String) {
+        val snapshot = find(id) ?: return
+        val request = requestFor(snapshot)
+        val job = coroutineContext[Job]
+        // Only the run that owns the download may say how it ended: a pause, cancel or newer
+        // run has already set the status it wants.
+        fun ended(transform: (DownloadItem) -> DownloadItem): DownloadItem? {
+            if (activeJobs[id] !== job) return null
+            patch(id) { if (it.status == DownloadStatus.RUNNING) transform(it) else it }
+            return find(id)
+        }
+        fun paused() {
+            val bytes = partialBytes(snapshot.copy(bytesDownloaded = find(id)?.bytesDownloaded ?: 0L))
+            if (activeJobs[id] !== job) return
+            patch(id) {
+                when (it.status) {
+                    DownloadStatus.RUNNING, DownloadStatus.PAUSED -> it.copy(
+                        status = DownloadStatus.PAUSED,
+                        bytesDownloaded = bytes,
+                        speedBytesPerSec = 0L,
+                    )
+                    else -> it
                 }
             }
-            val onMeta: (String, String?) -> Unit = { name, mime ->
-                scope.launch {
-                    patch(id) {
-                        it.copy(
-                            fileName = name,
-                            mimeType = mime ?: it.mimeType,
-                            category = guessCategory(name, mime ?: it.mimeType),
-                        )
+            find(id)?.takeIf { it.status == DownloadStatus.PAUSED }?.let(notifier::notifyPaused)
+        }
+        fun failed(error: Exception) {
+            val failure = describeFailure(error)
+            val item = ended {
+                it.copy(
+                    status = DownloadStatus.FAILED,
+                    errorMessage = failure.text,
+                    speedBytesPerSec = 0L,
+                )
+            }
+            if (item?.status != DownloadStatus.FAILED) return
+            if (failure.retryNow && autoRetried.add(id)) {
+                act {
+                    delay(2_000L)
+                    requeue { it.id == id && it.status == DownloadStatus.FAILED }
+                }
+            } else {
+                notifier.notifyFailed(item)
+            }
+        }
+        try {
+            // The key is only kept for the session; without it the saved file would be encrypted.
+            if (request.megaKeyB64 == null && isMegaCdn(request.url)) {
+                throw IllegalStateException("This MEGA link has expired. Add it again from its page.")
+            }
+            val meter = ProgressMeter()
+            val onProgress: DownloadProgressCallback = { bytes, total, speed ->
+                val now = System.currentTimeMillis()
+                meter.tick(bytes, total, speed, now)?.let { shown ->
+                    // No suspension here: the engine calls this from its worker threads.
+                    _items.update { list ->
+                        list.map { item ->
+                            // A late tick must not put a speed back on a paused download.
+                            if (item.id != id || item.status != DownloadStatus.RUNNING) {
+                                item
+                            } else {
+                                item.copy(
+                                    bytesDownloaded = bytes,
+                                    totalBytes = if (total > 0L) total else item.totalBytes,
+                                    speedBytesPerSec = shown,
+                                    updatedAt = now,
+                                )
+                            }
+                        }
+                    }
+                    // The part files hold the real offset; this only keeps the shown one fresh.
+                    val last = lastProgressSaveAt.get()
+                    if (now - last >= PROGRESS_SAVE_MS && lastProgressSaveAt.compareAndSet(last, now)) {
+                        saveRequests.trySend(Unit)
                     }
                 }
             }
@@ -630,11 +560,19 @@ class DownloadRepository @Inject constructor(
                 item = snapshot,
                 request = request,
                 onProgress = onProgress,
-                onMetaResolved = onMeta,
+                onMetaResolved = { name, mime ->
+                    patch(id) {
+                        it.copy(
+                            fileName = name,
+                            mimeType = mime ?: it.mimeType,
+                            category = guessCategory(name, mime ?: it.mimeType),
+                        )
+                    }
+                },
             )
-            lastPersistAt.remove(id)
             engine.deleteWorkDir(id)
             requestExtras.remove(id)
+            autoRetried.remove(id)
             patch(id) {
                 it.copy(
                     status = DownloadStatus.COMPLETED,
@@ -642,117 +580,44 @@ class DownloadRepository @Inject constructor(
                     bytesDownloaded = if (it.totalBytes > 0L) it.totalBytes else it.bytesDownloaded,
                     speedBytesPerSec = 0L,
                     errorMessage = null,
-                    updatedAt = System.currentTimeMillis(),
                 )
             }
-            _items.value.firstOrNull { it.id == id }?.let { notifier.notifyCompleted(it) }
-        } catch (e: ParallelDownloadEngine.PauseRequestedException) {
-            val bytes = partialBytes(id, snapshot)
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.PAUSED,
-                    bytesDownloaded = bytes,
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-            _items.value.firstOrNull { it.id == id }?.let { notifier.notifyProgress(it) }
+            find(id)?.let(notifier::notifyCompleted)
         } catch (e: CancellationException) {
-            val latest = _items.value.firstOrNull { it.id == id }
-            if (latest?.status == DownloadStatus.CANCELLED) {
-                notifier.cancel(id)
-                return
-            }
-            val bytes = partialBytes(id, snapshot)
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.PAUSED,
-                    bytesDownloaded = bytes,
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-            _items.value.firstOrNull { it.id == id }?.let { notifier.notifyProgress(it) }
-        } catch (e: IOException) {
-            val msg = e.message.orEmpty()
-            val soft403 = msg.contains("403") || msg.contains("Forbidden", ignoreCase = true)
-            val diskFull = msg.contains("ENOSPC", ignoreCase = true) ||
-                msg.contains("No space", ignoreCase = true)
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.FAILED,
-                    errorMessage = when {
-                        soft403 -> "Blocked (403). Retry refreshes cookies from the browser."
-                        diskFull -> "Storage full. Free space and retry."
-                        else -> e.message?.takeIf { m -> m.isNotBlank() } ?: "The download failed."
-                    },
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-            notifier.cancel(id)
-            if (!soft403 && !diskFull && autoRetried.add(id)) {
-                scope.launch {
-                    delay(2_000L)
-                    val latest = _items.value.firstOrNull { it.id == id } ?: return@launch
-                    if (latest.status == DownloadStatus.FAILED) retry(id)
-                }
-            }
+            // A pause, or the process stopping the work: the part files stay for a resume.
+            paused()
         } catch (e: Exception) {
-            patch(id) {
-                it.copy(
-                    status = DownloadStatus.FAILED,
-                    errorMessage = e.message?.takeIf { msg -> msg.isNotBlank() }
-                        ?: "The download failed.",
-                    speedBytesPerSec = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                )
-            }
-            notifier.cancel(id)
+            failed(e)
         }
     }
 
-    private fun partialBytes(id: String, item: DownloadItem): Long {
-        val temp = java.io.File(engine.workDir(id), ParallelDownloadEngine.TEMP_FILE_NAME)
-        return when {
-            temp.isFile -> temp.length()
-            else -> item.bytesDownloaded
-        }
-    }
+    private fun isMegaCdn(url: String): Boolean = runCatching {
+        URI(url).host.orEmpty().lowercase().endsWith(".userstorage.mega.co.nz")
+    }.getOrDefault(false)
 
-    private suspend fun patch(id: String, transform: (DownloadItem) -> DownloadItem) {
-        itemsMutex.withLock {
-            _items.value = store.update(id) { current ->
-                val next = transform(current)
-                if (next.updatedAt == current.updatedAt) {
-                    next.copy(updatedAt = System.currentTimeMillis())
-                } else {
-                    next
-                }
+    private fun partialBytes(item: DownloadItem): Long = engine.savedBytes(item.id) ?: item.bytesDownloaded
+
+    private fun patch(id: String, transform: (DownloadItem) -> DownloadItem) =
+        patchAll { if (it.id == id) transform(it) else it }
+
+    private fun patchAll(transform: (DownloadItem) -> DownloadItem) {
+        val now = System.currentTimeMillis()
+        _items.update { list ->
+            list.map { item ->
+                val next = transform(item)
+                if (next == item) item else next.copy(updatedAt = now)
             }
         }
+        saveRequests.trySend(Unit)
     }
 
     private fun normalizeAfterLoad(items: List<DownloadItem>): List<DownloadItem> {
         val now = System.currentTimeMillis()
         return items.map { item ->
-            // Warm in-memory extras from disk so resume keeps original CDN session headers.
-            if (item.status != DownloadStatus.COMPLETED && item.status != DownloadStatus.CANCELLED) {
-                requestExtras[item.id] = DownloadRequest(
-                    url = item.url,
-                    fileName = item.fileName,
-                    mimeType = item.mimeType,
-                    userAgent = item.userAgent,
-                    cookies = item.cookies,
-                    referer = item.referer,
-                    scheduledAtMs = item.scheduledAtMs,
-                    category = item.category,
-                )
-            }
             when (item.status) {
                 // Process death / cold start: treat in-flight work as paused at the on-disk offset.
                 DownloadStatus.RUNNING -> {
-                    val bytes = partialBytes(item.id, item)
+                    val bytes = partialBytes(item)
                     item.copy(
                         status = DownloadStatus.PAUSED,
                         bytesDownloaded = bytes,
@@ -760,15 +625,13 @@ class DownloadRepository @Inject constructor(
                         updatedAt = now,
                     )
                 }
-                DownloadStatus.QUEUED -> item
                 else -> item
             }
         }
     }
 
-
     private companion object {
         const val MAX_CONCURRENT = 4
-        const val PERSIST_THROTTLE_MS = 500L
+        const val PROGRESS_SAVE_MS = 5_000L
     }
 }

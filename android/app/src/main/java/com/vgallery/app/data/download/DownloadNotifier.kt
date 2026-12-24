@@ -33,43 +33,32 @@ class DownloadNotifier @Inject constructor(
         }
     }
 
-    fun notifyProgress(item: DownloadItem) {
-        val progress = if (item.totalBytes > 0L) {
-            ((item.bytesDownloaded * 100) / item.totalBytes).toInt().coerceIn(0, 100)
-        } else {
-            0
-        }
-        val indeterminate = item.totalBytes <= 0L
+    // Running downloads share the foreground service's one notification: a notification each,
+    // redrawn on every tick, ran into Android's rate limit and could lose the "complete" one.
+
+    fun notifyPaused(item: DownloadItem) {
         val builder = baseBuilder(item.fileName)
-            .setContentText(progressLine(item, progress, indeterminate))
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .bigText(progressDetail(item, progress, indeterminate)),
-            )
-            .setProgress(100, progress, indeterminate && item.status == DownloadStatus.RUNNING)
-            .setOngoing(item.status == DownloadStatus.RUNNING)
+            .setContentText(item.progressText())
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
             .setContentIntent(openDownloadsPending(item.id.hashCode()))
-            .setAutoCancel(item.status != DownloadStatus.RUNNING)
+            .addAction(0, "Resume", actionPending(item.id, DownloadActionReceiver.ACTION_RESUME))
+            .addAction(0, "Cancel", actionPending(item.id, DownloadActionReceiver.ACTION_CANCEL))
+        item.progressFraction?.let { builder.setProgress(100, (it * 100).toInt(), false) }
+        notifySafe(item.id.hashCode(), builder.build())
+    }
 
-        when (item.status) {
-            DownloadStatus.RUNNING ->
-                builder.addAction(0, "Pause", actionPending(item.id, DownloadActionReceiver.ACTION_PAUSE))
-            DownloadStatus.PAUSED ->
-                builder.addAction(0, "Resume", actionPending(item.id, DownloadActionReceiver.ACTION_RESUME))
-            DownloadStatus.QUEUED ->
-                builder.addAction(0, "Start", actionPending(item.id, DownloadActionReceiver.ACTION_RESUME))
-            else -> Unit
-        }
-        builder.addAction(0, "Cancel", actionPending(item.id, DownloadActionReceiver.ACTION_CANCEL))
-
-        // Live speed/progress icon while running; otherwise the default download glyph.
-        if (item.status == DownloadStatus.RUNNING) {
-            builder.setSmallIcon(android.R.drawable.stat_sys_download)
-        } else {
-            builder.setSmallIcon(android.R.drawable.stat_sys_download_done)
-        }
-
+    fun notifyFailed(item: DownloadItem) {
+        val text = item.errorMessage ?: "The download failed."
+        val builder = baseBuilder(item.fileName)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setContentIntent(openDownloadsPending(item.id.hashCode()))
+            .addAction(0, "Retry", actionPending(item.id, DownloadActionReceiver.ACTION_RESUME))
         notifySafe(item.id.hashCode(), builder.build())
     }
 
@@ -87,55 +76,6 @@ class DownloadNotifier @Inject constructor(
     fun cancel(id: String) {
         NotificationManagerCompat.from(context).cancel(id.hashCode())
     }
-
-    /** Compact status line for the shade: `45% · 1.2 MB/s · 120 MB / 268 MB`. */
-    fun progressLine(item: DownloadItem, progress: Int = -1, indeterminate: Boolean? = null): String {
-        val pct = if (progress >= 0) {
-            progress
-        } else if (item.totalBytes > 0L) {
-            ((item.bytesDownloaded * 100) / item.totalBytes).toInt().coerceIn(0, 100)
-        } else {
-            0
-        }
-        val unknownSize = indeterminate ?: (item.totalBytes <= 0L)
-        return when (item.status) {
-            DownloadStatus.RUNNING -> buildString {
-                if (!unknownSize) append("$pct%") else append("Downloading…")
-                if (item.speedBytesPerSec > 0L) {
-                    append(" · ")
-                    append(formatSpeed(item.speedBytesPerSec))
-                }
-                append(" · ")
-                append(sizeProgress(item, unknownSize))
-            }
-            DownloadStatus.PAUSED -> buildString {
-                append("Paused")
-                if (!unknownSize) append(" · $pct%")
-                append(" · ")
-                append(sizeProgress(item, unknownSize))
-            }
-            DownloadStatus.QUEUED -> "Waiting…"
-            else -> item.status.name
-        }
-    }
-
-    private fun progressDetail(item: DownloadItem, progress: Int, indeterminate: Boolean): String =
-        buildString {
-            append(progressLine(item, progress, indeterminate))
-            if (item.status == DownloadStatus.RUNNING && item.speedBytesPerSec > 0L && item.totalBytes > 0L) {
-                val left = (item.totalBytes - item.bytesDownloaded).coerceAtLeast(0L)
-                val etaSec = left / item.speedBytesPerSec
-                append("\nETA ")
-                append(formatEta(etaSec))
-            }
-        }
-
-    private fun sizeProgress(item: DownloadItem, unknownSize: Boolean): String =
-        if (unknownSize) {
-            formatBytes(item.bytesDownloaded)
-        } else {
-            "${formatBytes(item.bytesDownloaded)} / ${formatBytes(item.totalBytes)}"
-        }
 
     private fun baseBuilder(title: String) = NotificationCompat.Builder(context, CHANNEL_ID)
         .setSmallIcon(android.R.drawable.stat_sys_download)
@@ -158,7 +98,7 @@ class DownloadNotifier @Inject constructor(
         )
     }
 
-    private fun actionPending(id: String, action: String): PendingIntent {
+    internal fun actionPending(id: String, action: String): PendingIntent {
         val intent = Intent(context, DownloadActionReceiver::class.java).apply {
             this.action = action
             putExtra(EXTRA_DOWNLOAD_ID, id)
@@ -204,17 +144,6 @@ class DownloadNotifier @Inject constructor(
         fun formatSpeed(bytesPerSec: Long): String {
             if (bytesPerSec <= 0L) return "0 B/s"
             return "${formatBytes(bytesPerSec)}/s"
-        }
-
-        fun formatEta(seconds: Long): String {
-            val s = seconds.coerceAtLeast(0L)
-            val h = s / 3600
-            val m = (s % 3600) / 60
-            val sec = s % 60
-            return when {
-                h > 0 -> String.format("%d:%02d:%02d", h, m, sec)
-                else -> String.format("%d:%02d", m, sec)
-            }
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "vgallery"
-version = "1.5.7"
+version = "1.5.8"
 description = "VGallery for Windows - your photo library, scrolled like reels."
 authors = ["M Junaid"]
 edition = "2021"
@@ -45,7 +45,7 @@ image = { version = "0.25", default-features = false, features = [
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
 
 [profile.release]
 codegen-units = 1

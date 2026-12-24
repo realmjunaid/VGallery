@@ -53,6 +53,7 @@ import kotlinx.coroutines.CancellationException
 fun SocialDownloadSheet(
     url: String,
     pageTitle: String,
+    fromPage: suspend (String) -> SocialVideo?,
     load: suspend (String) -> SocialVideo,
     onPick: (SocialVideo, SocialOption) -> Unit,
     onDismiss: () -> Unit,
@@ -66,6 +67,8 @@ fun SocialDownloadSheet(
             Result.failure(t)
         }
     }
+    // What the open page already knows, shown until the full reading replaces it.
+    val page by produceState<SocialVideo?>(initialValue = null, url) { value = fromPage(url) }
     ModalBottomSheet(onDismissRequest = onDismiss, shape = SoftShape) {
         Column(
             Modifier
@@ -74,7 +77,7 @@ fun SocialDownloadSheet(
                 .navigationBarsPadding()
                 .padding(bottom = 12.dp),
         ) {
-            val video = result?.getOrNull()
+            val video = if (result == null) page else result?.getOrNull()
             Text(
                 text = "Download video",
                 color = TextPrimary,
@@ -83,6 +86,10 @@ fun SocialDownloadSheet(
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )
             when {
+                video != null -> {
+                    VideoHeader(video)
+                    OptionGroups(video) { onPick(video, it) }
+                }
                 result == null -> {
                     // Nothing to wait for: these work before the video has been read.
                     Row(
@@ -96,16 +103,12 @@ fun SocialDownloadSheet(
                     val quick = SocialVideo(pageTitle.ifBlank { "video" }, QUICK_OPTIONS)
                     OptionGroups(quick) { onPick(quick, it) }
                 }
-                video == null -> Text(
+                else -> Text(
                     text = socialErrorText(result?.exceptionOrNull()?.message),
                     color = TextSecondary,
                     fontSize = 13.sp,
                     modifier = Modifier.padding(20.dp),
                 )
-                else -> {
-                    VideoHeader(video)
-                    OptionGroups(video) { onPick(video, it) }
-                }
             }
         }
     }

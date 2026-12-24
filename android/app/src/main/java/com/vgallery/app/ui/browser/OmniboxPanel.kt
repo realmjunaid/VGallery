@@ -150,7 +150,7 @@ internal fun OmniboxPanel(
                 .padding(start = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SiteIcon("https://www.google.com", 20)
+            SiteIcon(BrowserViewModel.activeSearchEngine.searchUrl(""), 20)
             Spacer12()
             BasicTextField(
                 value = draft,
@@ -164,7 +164,7 @@ internal fun OmniboxPanel(
                 decorationBox = { inner ->
                     Box(contentAlignment = Alignment.CenterStart) {
                         if (draft.text.isEmpty()) {
-                            Text("Search Google or type URL", color = TextMuted, fontSize = 16.sp, maxLines = 1)
+                            Text("Search or type web address", color = TextMuted, fontSize = 16.sp, maxLines = 1)
                         }
                         inner()
                     }
@@ -371,7 +371,7 @@ private fun SuggestionRow(
 
 @Composable
 private fun Action(icon: ImageVector, label: String, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
+    IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
         Icon(icon, label, tint = TextSecondary, modifier = Modifier.size(20.dp))
     }
 }

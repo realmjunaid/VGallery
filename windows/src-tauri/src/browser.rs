@@ -33,6 +33,43 @@ pub struct BrowserTitleEvent {
     pub title: String,
 }
 
+/// What a tab's page is doing, for the toolbar and the tab strip.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserStateEvent {
+    pub label: String,
+    /// `start`, `commit` (a real page replaced the old one), `history` or `done`.
+    pub kind: &'static str,
+    pub url: String,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub ok: bool,
+    pub error: Option<&'static str>,
+}
+
+/// A browser shortcut pressed while the page, not the app, had the keyboard.
+#[derive(Clone, serde::Serialize)]
+pub struct BrowserKeyEvent {
+    pub key: &'static str,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct BrowserFullscreenEvent {
+    pub label: String,
+    pub on: bool,
+}
+
+/// A link that asked for a new tab.
+#[derive(Clone, serde::Serialize)]
+pub struct BrowserPopupEvent {
+    pub label: String,
+    pub url: String,
+    pub background: bool,
+}
+
 fn main_window(app: &AppHandle) -> Result<Window, String> {
     app.get_window("main")
         .ok_or_else(|| "The main window is not available.".to_string())
@@ -152,6 +189,264 @@ fn core_action(
         .map_err(|e| e.to_string())
 }
 
+/// Why a page could not be reached, or `None` when the app should not cover the page.
+///
+/// Certificate problems keep WebView2's own warning, which explains the risk.
+/// Downloads and stopped loads end as "aborted"/"cancelled" and are not failures.
+fn navigation_error(status: i32) -> Option<&'static str> {
+    match status {
+        6 | 12 => Some("unreachable"),
+        7 => Some("timeout"),
+        8 => Some("bad-response"),
+        10 => Some("reset"),
+        11 => Some("offline"),
+        13 => Some("not-found"),
+        15 => Some("redirect"),
+        _ => None,
+    }
+}
+
+/// The JavaScript `key` of a browser shortcut the app handles, if this is one.
+///
+/// Everything else (Ctrl+F, Ctrl+R, Ctrl+P, copy, paste...) stays with the page.
+fn shortcut_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
+    if alt {
+        // Ctrl+Alt is AltGr on many keyboards: it types characters.
+        return (vk == 0x44 && !ctrl && !shift).then_some("d");
+    }
+    if !ctrl {
+        return None;
+    }
+    match vk {
+        0x09 => Some("tab"),
+        0x54 => Some("t"),
+        0xBB | 0x6B => Some("="),
+        0xBD | 0x6D => Some("-"),
+        _ if shift => None,
+        0x21 => Some("pageup"),
+        0x22 => Some("pagedown"),
+        0x44 => Some("d"),
+        0x4C => Some("l"),
+        0x57 => Some("w"),
+        0x30 | 0x60 => Some("0"),
+        0x31..=0x39 => {
+            const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            Some(DIGITS[(vk - 0x31) as usize])
+        }
+        _ => None,
+    }
+}
+
+fn key_down(vk: i32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+    unsafe { GetKeyState(vk) < 0 }
+}
+
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+const VK_ALT: i32 = 0x12;
+
+/// Reports loading, history, full screen and shortcuts of a tab to the app UI.
+fn watch_page(app: &AppHandle, webview: &tauri::Webview, label: &str) {
+    let app = app.clone();
+    let label = label.to_string();
+    let _ = webview.with_webview(move |platform| unsafe {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        };
+        use webview2_com::{
+            take_pwstr, AcceleratorKeyPressedEventHandler,
+            ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
+            HistoryChangedEventHandler, NavigationCompletedEventHandler,
+            NavigationStartingEventHandler, SourceChangedEventHandler,
+        };
+
+        let controller = platform.controller();
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        let mut token = 0i64;
+
+        let send = {
+            let app = app.clone();
+            let label = label.clone();
+            move |core: &ICoreWebView2,
+                  kind: &'static str,
+                  url: Option<String>,
+                  ok: bool,
+                  error: Option<&'static str>| {
+                let mut back = BOOL::default();
+                let mut forward = BOOL::default();
+                let _ = core.CanGoBack(&mut back);
+                let _ = core.CanGoForward(&mut forward);
+                let url = url.unwrap_or_else(|| {
+                    let mut raw = PWSTR::null();
+                    match core.Source(&mut raw) {
+                        Ok(()) => take_pwstr(raw),
+                        Err(_) => String::new(),
+                    }
+                });
+                let _ = app.emit(
+                    "vgallery:browser-state",
+                    BrowserStateEvent {
+                        label: label.clone(),
+                        kind,
+                        url,
+                        can_back: back.as_bool(),
+                        can_forward: forward.as_bool(),
+                        ok,
+                        error,
+                    },
+                );
+            }
+        };
+
+        // The newest navigation: an older one ending must not stop the spinner.
+        let current = Rc::new(Cell::new(0u64));
+        let target = Rc::new(RefCell::new(String::new()));
+
+        let (report, id, url) = (send.clone(), current.clone(), target.clone());
+        let _ = core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |core, args| {
+                let (Some(core), Some(args)) = (core, args) else {
+                    return Ok(());
+                };
+                // Host schemes (popup, video button) are cancelled before this runs.
+                let mut cancelled = BOOL::default();
+                args.Cancel(&mut cancelled)?;
+                if cancelled.as_bool() {
+                    return Ok(());
+                }
+                let mut navigation = 0u64;
+                args.NavigationId(&mut navigation)?;
+                let mut raw = PWSTR::null();
+                args.Uri(&mut raw)?;
+                let uri = take_pwstr(raw);
+                id.set(navigation);
+                url.replace(uri.clone());
+                report(&core, "start", Some(uri), true, None);
+                Ok(())
+            })),
+            &mut token,
+        );
+
+        let report = send.clone();
+        let _ = core.add_ContentLoading(
+            &ContentLoadingEventHandler::create(Box::new(move |core, args| {
+                let (Some(core), Some(args)) = (core, args) else {
+                    return Ok(());
+                };
+                let mut failed = BOOL::default();
+                args.IsErrorPage(&mut failed)?;
+                if !failed.as_bool() {
+                    report(&core, "commit", None, true, None);
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+
+        let (report, id, url) = (send.clone(), current, target);
+        let _ = core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |core, args| {
+                let (Some(core), Some(args)) = (core, args) else {
+                    return Ok(());
+                };
+                let mut navigation = 0u64;
+                args.NavigationId(&mut navigation)?;
+                // 0: the first load began before these handlers were attached.
+                if id.get() != 0 && id.get() != navigation {
+                    return Ok(());
+                }
+                let mut success = BOOL::default();
+                args.IsSuccess(&mut success)?;
+                let error = if success.as_bool() {
+                    None
+                } else {
+                    let mut status = Default::default();
+                    args.WebErrorStatus(&mut status)?;
+                    navigation_error(status.0)
+                };
+                let failed_url = error.map(|_| url.borrow().clone()).filter(|url| !url.is_empty());
+                report(&core, "done", failed_url, success.as_bool(), error);
+                Ok(())
+            })),
+            &mut token,
+        );
+
+        // Sites such as YouTube change the address without loading a page.
+        let report = send.clone();
+        let _ = core.add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |core, _| {
+                if let Some(core) = core {
+                    report(&core, "history", None, true, None);
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        let report = send;
+        let _ = core.add_HistoryChanged(
+            &HistoryChangedEventHandler::create(Box::new(move |core, _| {
+                if let Some(core) = core {
+                    report(&core, "history", None, true, None);
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+
+        // Without this a full-screen video only fills the tab's own rectangle.
+        let full_app = app.clone();
+        let _ = core.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |core, _| {
+                if let Some(core) = core {
+                    let mut on = BOOL::default();
+                    core.ContainsFullScreenElement(&mut on)?;
+                    let _ = full_app.emit(
+                        "vgallery:browser-fullscreen",
+                        BrowserFullscreenEvent { label: label.clone(), on: on.as_bool() },
+                    );
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+
+        // The page is a separate native view, so the app never sees its keys.
+        let _ = controller.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = Default::default();
+                args.KeyEventKind(&mut kind)?;
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    return Ok(());
+                }
+                let mut vk = 0u32;
+                args.VirtualKey(&mut vk)?;
+                let (ctrl, shift, alt) =
+                    (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_ALT));
+                if let Some(key) = shortcut_key(vk, ctrl, shift, alt) {
+                    args.SetHandled(true)?;
+                    let _ = app.emit(
+                        "vgallery:browser-key",
+                        BrowserKeyEvent { key, ctrl, shift, alt },
+                    );
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    });
+}
+
 /// Opens a tab's webview (or reuses it) at `url` over the host rectangle.
 #[tauri::command]
 pub async fn browser_open(
@@ -175,6 +470,7 @@ pub async fn browser_open(
     let environment = shared_environment(&app);
     let handle_download = app.clone();
     let handle_popup = app.clone();
+    let label_new = label.clone();
     let handle_extension = app.clone();
     let label_popup = label.clone();
     let handle_social = app.clone();
@@ -216,7 +512,15 @@ pub async fn browser_open(
         })
         .on_new_window(move |url, _features| {
             if !crate::adblock::is_blocked(url.as_str()) {
-                let _ = handle_popup.emit("vgallery:browser-popup", url.to_string());
+                let _ = handle_popup.emit(
+                    "vgallery:browser-popup",
+                    BrowserPopupEvent {
+                        label: label_new.clone(),
+                        url: url.to_string(),
+                        // Ctrl+click opens behind the current tab; adding Shift brings it forward.
+                        background: key_down(VK_CONTROL) && !key_down(VK_SHIFT),
+                    },
+                );
             }
             NewWindowResponse::Deny
         })
@@ -247,6 +551,7 @@ pub async fn browser_open(
         .add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(width, height))
         .map_err(|e| format!("Could not open the browser view: {e}"))?;
     crate::adblock::install(&webview);
+    watch_page(&app, &webview, &label);
     set_visible(&webview, true)?;
     Ok(())
 }
@@ -298,6 +603,63 @@ pub async fn browser_reload(app: AppHandle, label: String) -> Result<(), String>
 }
 
 #[tauri::command]
+pub async fn browser_stop(app: AppHandle, label: String) -> Result<(), String> {
+    core_action(&app, &label, |core| unsafe {
+        let _ = core.Stop();
+    })
+}
+
+/// Gives the keyboard to a tab's page, or back to the app (`main`).
+#[tauri::command]
+pub async fn browser_focus(app: AppHandle, label: String) -> Result<(), String> {
+    if label != "main" && !label.starts_with("vg-tab-") {
+        return Err("Not a browser tab.".to_string());
+    }
+    webview(&app, &label)?.set_focus().map_err(|e| e.to_string())
+}
+
+/// Fills the screen with the page's full-screen video, or restores the window.
+#[tauri::command]
+pub async fn browser_fullscreen(app: AppHandle, on: bool) -> Result<(), String> {
+    main_window(&app)?.set_fullscreen(on).map_err(|e| e.to_string())
+}
+
+/// Suspends a hidden tab to free its CPU and memory; showing it wakes it up.
+/// Returns false when the tab is still in use (visible or playing sound).
+#[tauri::command]
+pub async fn browser_sleep(app: AppHandle, label: String) -> Result<bool, String> {
+    let webview = webview(&app, &label)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    webview
+        .with_webview(move |platform| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_3, ICoreWebView2_8};
+            use webview2_com::TrySuspendCompletedHandler;
+            use windows::core::Interface;
+
+            let sleep = || -> windows::core::Result<bool> {
+                let controller = platform.controller();
+                let mut busy = BOOL::default();
+                controller.IsVisible(&mut busy)?;
+                if busy.as_bool() {
+                    return Ok(false);
+                }
+                let core = controller.CoreWebView2()?;
+                core.cast::<ICoreWebView2_8>()?.IsDocumentPlayingAudio(&mut busy)?;
+                if busy.as_bool() {
+                    return Ok(false);
+                }
+                core.cast::<ICoreWebView2_3>()?
+                    .TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))))?;
+                Ok(true)
+            };
+            let _ = tx.send(sleep().map_err(|e| e.message()));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(10))
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn browser_current_url(app: AppHandle, label: String) -> Result<String, String> {
     let webview = webview(&app, &label)?;
     webview.url().map(|u| u.to_string()).map_err(|e| e.to_string())
@@ -314,7 +676,7 @@ pub async fn browser_close(app: AppHandle, label: String) -> Result<(), String> 
     Ok(())
 }
 
-/// PNG snapshot (base64) of a tab's page.
+/// JPEG snapshot (base64) of a tab's page.
 ///
 /// In-app popovers are regular HTML, and a native child webview always paints
 /// above them. Taking a snapshot lets the app hide the child window while an
@@ -334,7 +696,7 @@ pub async fn browser_capture(app: AppHandle, label: String) -> Result<String, St
                 let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
                     move |status, json| {
                         let _ = done.send(match status {
-                            Ok(()) => png_data(&json),
+                            Ok(()) => image_data(&json),
                             Err(error) => Err(error.message()),
                         });
                         Ok(())
@@ -344,7 +706,7 @@ pub async fn browser_capture(app: AppHandle, label: String) -> Result<String, St
                     core.CallDevToolsProtocolMethod(
                         &HSTRING::from("Page.captureScreenshot"),
                         &HSTRING::from(
-                            r#"{"format":"png","fromSurface":true,"captureBeyondViewport":false}"#,
+                            r#"{"format":"jpeg","quality":85,"fromSurface":true,"captureBeyondViewport":false}"#,
                         ),
                         &handler,
                     )
@@ -361,7 +723,7 @@ pub async fn browser_capture(app: AppHandle, label: String) -> Result<String, St
 }
 
 /// Pulls `data` out of the `Page.captureScreenshot` result JSON.
-fn png_data(json: &str) -> Result<String, String> {
+fn image_data(json: &str) -> Result<String, String> {
     const KEY: &str = "\"data\":\"";
     let start = json
         .find(KEY)
@@ -944,6 +1306,43 @@ pub async fn browser_extensions_add(app: AppHandle, path: String) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unreachable_pages_get_the_error_screen() {
+        assert_eq!(navigation_error(13), Some("not-found"));
+        assert_eq!(navigation_error(11), Some("offline"));
+        // Unknown (4xx pages), bad certificates, downloads and stopped loads.
+        for status in [0, 1, 2, 3, 4, 5, 9, 14, 16, 17] {
+            assert_eq!(navigation_error(status), None, "status {status}");
+        }
+    }
+
+    #[test]
+    fn browser_shortcuts_are_taken_from_the_page() {
+        assert_eq!(shortcut_key(0x54, true, false, false), Some("t"));
+        assert_eq!(shortcut_key(0x54, true, true, false), Some("t"));
+        assert_eq!(shortcut_key(0x09, true, true, false), Some("tab"));
+        assert_eq!(shortcut_key(0x31, true, false, false), Some("1"));
+        assert_eq!(shortcut_key(0x39, true, false, false), Some("9"));
+        assert_eq!(shortcut_key(0x44, false, false, true), Some("d"));
+    }
+
+    #[test]
+    fn typing_and_page_shortcuts_stay_with_the_page() {
+        assert_eq!(shortcut_key(0x54, false, false, false), None);
+        assert_eq!(shortcut_key(0x46, true, false, false), None); // Ctrl+F
+        assert_eq!(shortcut_key(0x43, true, false, false), None); // Ctrl+C
+        assert_eq!(shortcut_key(0x4C, true, true, false), None); // Ctrl+Shift+L
+        assert_eq!(shortcut_key(0x54, true, false, true), None); // AltGr+T
+        assert_eq!(shortcut_key(0x44, true, false, true), None); // AltGr+D
+    }
+
+    #[test]
+    fn snapshot_data_is_extracted() {
+        assert_eq!(image_data(r#"{"data":"abc=="}"#).unwrap(), "abc==");
+        assert!(image_data(r#"{"data":""}"#).is_err());
+        assert!(image_data("{}").is_err());
+    }
 
     #[test]
     fn crx_v3_header_is_skipped() {

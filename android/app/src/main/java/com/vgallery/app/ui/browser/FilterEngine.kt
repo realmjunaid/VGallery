@@ -27,16 +27,26 @@ class FilterEngine private constructor(
     /** The style sheet that hides ad boxes on [pageHost]. */
     fun css(pageHost: String): String {
         val domains = domainAndParents(pageHost.lowercase()).toList()
-        val excluded = HashSet<String>(cssExceptions[""].orEmpty())
-        domains.forEach { excluded += cssExceptions[it].orEmpty() }
-        val generic = if (domains.any { it in noGenericCss }) emptySet() else genericCss
-        val out = StringBuilder()
-        // One rule per selector: a selector the engine cannot parse then drops only itself.
-        (generic.asSequence() + domains.asSequence().flatMap { siteCss[it].orEmpty().asSequence() })
-            .filter { it !in excluded }
-            .forEach { out.append(it).append("{display:none!important}\n") }
-        return out.toString()
+        val everywhere = cssExceptions[""].orEmpty()
+        val here = domains.flatMap { cssExceptions[it].orEmpty() }.toSet()
+        val site = domains.asSequence().flatMap { siteCss[it].orEmpty().asSequence() }
+            .filter { it !in here && it !in everywhere }
+        val generic = when {
+            domains.any { it in noGenericCss } -> ""
+            here.none { it in genericCss } -> genericSheet
+            else -> sheet(genericCss.asSequence().filter { it !in here && it !in everywhere })
+        }
+        return generic + sheet(site)
     }
+
+    /** The rules nearly every page gets: some thousands of lines, so written once. */
+    private val genericSheet: String by lazy {
+        sheet(genericCss.asSequence().filter { it !in cssExceptions[""].orEmpty() })
+    }
+
+    // One rule per selector: a selector the engine cannot parse then drops only itself.
+    private fun sheet(selectors: Sequence<String>): String =
+        StringBuilder().apply { selectors.forEach { append(it).append("{display:none!important}\n") } }.toString()
 
     private class Rule(
         val pattern: String,
@@ -85,8 +95,12 @@ class FilterEngine private constructor(
                 if (byDomain[domain]?.any { it.applies(page, third, type) } == true) return true
             }
             fun List<Rule>.hit() = any { it.applies(page, third, type) && it.matchesUrl(url) }
-            for (word in WORD.findAll(url)) {
-                if (byToken[word.value]?.hit() == true) return true
+            // The same words WORD finds, read by hand: this runs for every request of a page.
+            var start = 0
+            for (i in 0..url.length) {
+                if (i < url.length && url[i].let { it in 'a'..'z' || it in '0'..'9' || it == '%' }) continue
+                if (i - start >= 3 && byToken[url.substring(start, i)]?.hit() == true) return true
+                start = i + 1
             }
             return rest.hit()
         }

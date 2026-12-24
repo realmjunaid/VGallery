@@ -27,6 +27,7 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -49,7 +50,31 @@ data class BrowserTab(
     val muted: Boolean = false,
     /** Absolute path to a JPEG preview captured for the tab switcher, if any. */
     val previewPath: String? = null,
+    /** Shown as a desktop site. Kept per tab, so switching tabs never mixes the two up. */
+    val desktop: Boolean = false,
+    /** Load now although it is not on screen (a link opened behind the current page). */
+    val loadInBackground: Boolean = false,
 )
+
+/** Tabs just closed, with their old positions, while Undo is still offered. */
+data class ClosedTabs(
+    val tabs: List<IndexedValue<BrowserTab>>,
+    /** The tab that was on screen, when it is one of [tabs]. */
+    val activeTabId: String? = null,
+    /** The blank tab that took over because every tab was closed. */
+    val placeholderId: String? = null,
+)
+
+/** [current] with the [closed] tabs back where they were. */
+internal fun reopenTabs(current: List<BrowserTab>, closed: ClosedTabs): List<BrowserTab> {
+    val tabs = current
+        .filterNot { it.id == closed.placeholderId && BrowserViewModel.isNewTabPage(it.url) }
+        .toMutableList()
+    closed.tabs.sortedBy { it.index }.forEach { (index, tab) ->
+        tabs.add(index.coerceAtMost(tabs.size), tab)
+    }
+    return tabs
+}
 
 data class BrowserUiState(
     val tabs: List<BrowserTab>,
@@ -59,10 +84,9 @@ data class BrowserUiState(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isLoading: Boolean = false,
-    val loadProgress: Int = 0,
-    val desktopSite: Boolean = false,
     val adBlockEnabled: Boolean = true,
     val showTabSwitcher: Boolean = false,
+    val closedTabs: ClosedTabs? = null,
     val pendingLoadUrl: String? = null,
     /** Short one-shot status line (bookmark saved, etc.). */
     val statusToast: String? = null,
@@ -87,7 +111,9 @@ data class BrowserUiState(
     val popupSession: BrowserPopupSession? = null,
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val showSearchEnginePicker: Boolean = false,
-)
+) {
+    val desktopSite: Boolean get() = tabs.any { it.id == activeTabId && it.desktop }
+}
 
 data class BrowserPopupSession(
     val url: String = "",
@@ -118,7 +144,19 @@ class BrowserViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(initialBrowserState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
+    /** Apart from [uiState]: it ticks many times per load, and only the progress line needs it. */
+    private val _loadProgress = MutableStateFlow(0)
+    val loadProgress: StateFlow<Int> = _loadProgress.asStateFlow()
+
+    /** Sites the user switched to desktop, kept in step with the saved preference. */
+    private var desktopHosts: Set<String> = emptySet()
+
+    private fun wantsDesktop(url: String) = desktopPreferredFor(url, desktopHosts)
+
     init {
+        viewModelScope.launch {
+            preferences.desktopSiteHosts.collect { desktopHosts = it }
+        }
         viewModelScope.launch {
             preferences.browserAdBlockEnabled.collect { enabled ->
                 _uiState.update { it.copy(adBlockEnabled = enabled) }
@@ -130,12 +168,14 @@ class BrowserViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            preferences.browserBookmarksJson.collect { json ->
-                _uiState.update { it.copy(bookmarks = decodeBookmarks(json)) }
-            }
+            // Every saved preference re-emits all of them; decode only a list that changed, and
+            // off the main thread.
+            preferences.browserBookmarksJson.distinctUntilChanged()
+                .map(::decodeBookmarks).flowOn(Dispatchers.Default)
+                .collect { list -> _uiState.update { it.copy(bookmarks = list) } }
         }
         viewModelScope.launch {
-            preferences.browserHomeShortcutsJson.collect { json ->
+            preferences.browserHomeShortcutsJson.distinctUntilChanged().collect { json ->
                 if (json == null) {
                     val seeded = defaultHomeShortcuts()
                     preferences.setBrowserHomeShortcutsJson(encodeHomeShortcuts(seeded))
@@ -146,14 +186,14 @@ class BrowserViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            preferences.browserHistoryJson.collect { json ->
-                _uiState.update { it.copy(history = decodeHistory(json)) }
-            }
+            preferences.browserHistoryJson.distinctUntilChanged()
+                .map(::decodeHistory).flowOn(Dispatchers.Default)
+                .collect { list -> _uiState.update { it.copy(history = list) } }
         }
         viewModelScope.launch {
-            preferences.browserSavedPagesJson.collect { json ->
-                _uiState.update { it.copy(savedPages = decodeSavedPages(json)) }
-            }
+            preferences.browserSavedPagesJson.distinctUntilChanged()
+                .map(::decodeSavedPages).flowOn(Dispatchers.Default)
+                .collect { list -> _uiState.update { it.copy(savedPages = list) } }
         }
         viewModelScope.launch {
             preferences.popupSiteHosts.collect { hosts ->
@@ -180,7 +220,10 @@ class BrowserViewModel @Inject constructor(
         // Bring back last session's tabs, but only while this one is still untouched.
         viewModelScope.launch {
             val saved = SavedSession.parse(preferences.browserSessionJson.first())
-            if (saved != null) restoreSession(saved)
+            if (saved != null) {
+                desktopHosts = preferences.desktopSiteHosts.first()
+                restoreSession(saved)
+            }
             // Save the open tabs whenever they settle, so a restart (or a killed app) keeps them.
             _uiState
                 .map { state -> sessionOf(state) }
@@ -205,7 +248,14 @@ class BrowserViewModel @Inject constructor(
         _uiState.update { state ->
             val untouched = state.tabs.size == 1 && BrowserViewModel.isNewTabPage(state.tabs[0].url)
             if (!untouched) return@update state
-            val tabs = saved.tabs.map { BrowserTab(url = it.url, title = it.title.ifBlank { hostLabel(it.url) }, muted = it.muted) }
+            val tabs = saved.tabs.map {
+                BrowserTab(
+                    url = it.url,
+                    title = it.title.ifBlank { hostLabel(it.url) },
+                    muted = it.muted,
+                    desktop = wantsDesktop(it.url),
+                )
+            }
             val active = tabs[saved.activeIndex.coerceIn(0, tabs.lastIndex)]
             state.copy(
                 tabs = tabs,
@@ -249,10 +299,9 @@ class BrowserViewModel @Inject constructor(
                 state.copy(
                     addressBar = url,
                     pendingLoadUrl = url,
-                    desktopSite = desktop,
                     readerMode = false,
                     tabs = state.tabs.map { tab ->
-                        if (tab.id == state.activeTabId) tab.copy(url = url) else tab
+                        if (tab.id == state.activeTabId) tab.copy(url = url, desktop = desktop) else tab
                     },
                 )
             }
@@ -321,21 +370,13 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun onLoadingChanged(loading: Boolean) {
-        _uiState.update {
-            it.copy(
-                isLoading = loading,
-                loadProgress = if (loading) it.loadProgress.coerceAtLeast(1) else 0,
-            )
-        }
+        _loadProgress.value = if (loading) _loadProgress.value.coerceAtLeast(1) else 0
+        _uiState.update { it.copy(isLoading = loading) }
     }
 
     fun onProgressChanged(progress: Int) {
-        _uiState.update {
-            it.copy(
-                isLoading = progress < 100,
-                loadProgress = progress.coerceIn(0, 100),
-            )
-        }
+        _loadProgress.value = progress.coerceIn(0, 100)
+        _uiState.update { it.copy(isLoading = progress < 100) }
     }
 
     fun onNavigationStateChanged(canGoBack: Boolean, canGoForward: Boolean) {
@@ -343,7 +384,11 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun setDesktopSite(enabled: Boolean) {
-        _uiState.update { it.copy(desktopSite = enabled) }
+        _uiState.update { state ->
+            state.copy(
+                tabs = state.tabs.map { if (it.id == state.activeTabId) it.copy(desktop = enabled) else it },
+            )
+        }
         persistDesktopHost(enabled)
     }
 
@@ -448,28 +493,14 @@ class BrowserViewModel @Inject constructor(
                 canGoForward = false,
                 pendingLoadUrl = tab.url,
                 showTabSwitcher = false,
+                showFindInPage = false,
                 readerMode = false,
             )
         }
     }
 
     /** Close every tab and open a fresh new-tab page (Chrome “Close all tabs”). */
-    fun closeAllTabs() {
-        val tab = BrowserTab()
-        _uiState.update {
-            it.copy(
-                tabs = listOf(tab),
-                activeTabId = tab.id,
-                addressBar = tab.url,
-                pageTitle = tab.title,
-                canGoBack = false,
-                canGoForward = false,
-                pendingLoadUrl = tab.url,
-                showTabSwitcher = false,
-                readerMode = false,
-            )
-        }
-    }
+    fun closeAllTabs() = closeTabs(_uiState.value.tabs.map { it.id }.toSet())
 
     fun goHome() {
         onAddressBarChange(DEFAULT_HOME_URL)
@@ -538,49 +569,74 @@ class BrowserViewModel @Inject constructor(
                 canGoForward = false,
                 pendingLoadUrl = null,
                 showTabSwitcher = false,
+                showFindInPage = false,
                 readerMode = false,
             )
         }
     }
 
-    fun closeTab(id: String) {
+    fun closeTab(id: String) = closeTabs(setOf(id))
+
+    private fun closeTabs(ids: Set<String>) {
         val state = _uiState.value
-        state.tabs.find { it.id == id }?.previewPath?.let { path ->
-            runCatching { File(path).delete() }
+        val closing = state.tabs.withIndex().filter { it.value.id in ids }
+        if (closing.isEmpty()) return
+        // Only the latest close can be undone.
+        state.closedTabs?.let(::deletePreviews)
+        val remaining = state.tabs.filterNot { it.id in ids }
+        val blank = if (remaining.isEmpty()) BrowserTab() else null
+        val wasActive = state.activeTabId in ids
+        val next = when {
+            blank != null -> blank
+            wasActive -> remaining[(closing.first().index - 1).coerceAtLeast(0)]
+            else -> remaining.first { it.id == state.activeTabId }
         }
-        if (state.tabs.size <= 1) {
-            val tab = BrowserTab()
-            _uiState.update {
-                it.copy(
-                    tabs = listOf(tab),
-                    activeTabId = tab.id,
-                    addressBar = tab.url,
-                    pageTitle = tab.title,
-                    pendingLoadUrl = tab.url,
-                    showTabSwitcher = false,
-                )
-            }
-            return
-        }
-        val remaining = state.tabs.filterNot { it.id == id }
-        val switching = state.activeTabId == id
-        val next = if (switching) {
-            val idx = state.tabs.indexOfFirst { it.id == id }
-            remaining.getOrElse((idx - 1).coerceAtLeast(0)) { remaining.first() }
-        } else {
-            remaining.first { it.id == state.activeTabId }
-        }
+        val closed = ClosedTabs(
+            tabs = closing,
+            activeTabId = state.activeTabId.takeIf { wasActive },
+            placeholderId = blank?.id,
+        )
         // Switching to an existing tab must not force loadUrl — its WebView stays alive.
         _uiState.update {
             it.copy(
-                tabs = remaining,
+                tabs = blank?.let(::listOf) ?: remaining,
                 activeTabId = next.id,
                 addressBar = next.url,
                 pageTitle = next.title,
                 pendingLoadUrl = null,
-                showTabSwitcher = remaining.size > 1,
+                showTabSwitcher = blank == null && it.showTabSwitcher,
+                readerMode = it.readerMode && !wasActive,
+                // A blank tab is not worth an Undo.
+                closedTabs = closed.takeIf { closing.any { tab -> !isNewTabPage(tab.value.url) } },
             )
         }
+    }
+
+    fun undoCloseTabs() {
+        _uiState.update { state ->
+            val closed = state.closedTabs ?: return@update state
+            val tabs = reopenTabs(state.tabs, closed)
+            val active = tabs.firstOrNull { it.id == (closed.activeTabId ?: state.activeTabId) } ?: tabs.first()
+            state.copy(
+                tabs = tabs,
+                activeTabId = active.id,
+                addressBar = active.url,
+                pageTitle = active.title,
+                pendingLoadUrl = null,
+                closedTabs = null,
+            )
+        }
+    }
+
+    /** The Undo offer for [closed] is over. */
+    fun forgetClosedTabs(closed: ClosedTabs) {
+        if (_uiState.value.closedTabs !== closed) return
+        deletePreviews(closed)
+        _uiState.update { it.copy(closedTabs = null) }
+    }
+
+    private fun deletePreviews(closed: ClosedTabs) {
+        closed.tabs.forEach { (_, tab) -> tab.previewPath?.let { runCatching { File(it).delete() } } }
     }
 
     fun setTabPreview(tabId: String, previewPath: String?) {
@@ -657,7 +713,7 @@ class BrowserViewModel @Inject constructor(
                 pendingLoadUrl = url,
                 showHistory = false,
                 tabs = state.tabs.map { tab ->
-                    if (tab.id == state.activeTabId) tab.copy(url = url) else tab
+                    if (tab.id == state.activeTabId) tab.copy(url = url, desktop = wantsDesktop(url)) else tab
                 },
             )
         }
@@ -671,10 +727,19 @@ class BrowserViewModel @Inject constructor(
         persistHistory(emptyList())
     }
 
-    fun addBookmarkCurrent() {
+    fun isCurrentBookmarked(): Boolean =
+        _uiState.value.let { state -> state.bookmarks.any { it.url == state.addressBar } }
+
+    /** The star: saves the page, or removes it when it is already saved. */
+    fun toggleBookmarkCurrent() {
         val state = _uiState.value
         val url = state.addressBar
         if (url.isBlank() || isNewTabPage(url)) return
+        if (state.bookmarks.any { it.url == url }) {
+            persistBookmarks(state.bookmarks.filterNot { it.url == url })
+            _uiState.update { it.copy(statusToast = "Bookmark removed") }
+            return
+        }
         val bookmark = BrowserBookmark(
             id = UUID.randomUUID().toString(),
             title = state.pageTitle.ifBlank { hostLabel(url) },
@@ -704,7 +769,7 @@ class BrowserViewModel @Inject constructor(
                 pendingLoadUrl = url,
                 showBookmarks = false,
                 tabs = state.tabs.map { tab ->
-                    if (tab.id == state.activeTabId) tab.copy(url = url) else tab
+                    if (tab.id == state.activeTabId) tab.copy(url = url, desktop = wantsDesktop(url)) else tab
                 },
             )
         }
@@ -826,7 +891,12 @@ class BrowserViewModel @Inject constructor(
      */
     fun newTabWithUrl(url: String, switchToTab: Boolean = true) {
         val normalized = normalizeUrl(url)
-        val tab = BrowserTab(url = normalized, title = hostLabel(normalized))
+        val tab = BrowserTab(
+            url = normalized,
+            title = hostLabel(normalized),
+            desktop = wantsDesktop(normalized),
+            loadInBackground = !switchToTab,
+        )
         _uiState.update { state ->
             if (!switchToTab) {
                 state.copy(
@@ -841,8 +911,10 @@ class BrowserViewModel @Inject constructor(
                     pageTitle = tab.title,
                     canGoBack = false,
                     canGoForward = false,
-                    pendingLoadUrl = normalized,
+                    // The tab's WebView is created with tab.url; a pending load would be a second one.
+                    pendingLoadUrl = null,
                     showTabSwitcher = false,
+                    showFindInPage = false,
                     readerMode = false,
                 )
             }

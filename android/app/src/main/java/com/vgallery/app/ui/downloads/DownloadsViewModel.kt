@@ -1,6 +1,6 @@
 package com.vgallery.app.ui.downloads
 
-import android.webkit.CookieManager
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vgallery.app.data.download.DownloadCategory
@@ -8,26 +8,82 @@ import com.vgallery.app.data.download.DownloadItem
 import com.vgallery.app.data.download.DownloadRepository
 import com.vgallery.app.data.download.DownloadRequest
 import com.vgallery.app.data.download.DownloadStatus
+import com.vgallery.app.data.download.DownloadSummary
 import com.vgallery.app.data.download.GalleryAlbumCrawler
+import com.vgallery.app.data.download.summarize
 import com.vgallery.app.data.preferences.AppPreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 @HiltViewModel
 class DownloadsViewModel @Inject constructor(
     private val repository: DownloadRepository,
     private val preferences: AppPreferences,
+    @ApplicationContext context: Context,
 ) : ViewModel() {
 
-    val items: StateFlow<List<DownloadItem>> = repository.items
+    private val uiPrefs = context.getSharedPreferences("downloads_ui", Context.MODE_PRIVATE)
+
+    private val _tab = MutableStateFlow(DownloadsTab.ALL)
+    internal val tab: StateFlow<DownloadsTab> = _tab.asStateFlow()
+
+    /** Null while the search field is closed. */
+    private val _query = MutableStateFlow<String?>(null)
+    internal val query: StateFlow<String?> = _query.asStateFlow()
+
+    private val _sort = MutableStateFlow(
+        DownloadsSort.entries.firstOrNull { it.name == uiPrefs.getString(KEY_SORT, null) }
+            ?: DownloadsSort.NEWEST,
+    )
+    internal val sort: StateFlow<DownloadsSort> = _sort.asStateFlow()
+
+    /** The list at most four times a second, however many downloads report progress. */
+    private val ticks = repository.items.transform {
+        emit(it)
+        delay(250L)
+    }
+
+    /** Read by the rows one at a time, so a tick redraws only the rows it changed. */
+    internal val itemsById: StateFlow<Map<String, DownloadItem>> = ticks
+        .map { list -> list.associateBy { it.id } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    internal val list: StateFlow<DownloadsListState> =
+        combine(ticks, _tab, _query, _sort) { items, tab, query, sort ->
+            buildDownloadsList(items, tab, query.orEmpty(), sort)
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadsListState())
+
+    /** Null when nothing is running. */
+    internal val summary: StateFlow<DownloadSummary?> = ticks
+        .map { items -> summarize(items).takeIf { it.active > 0 } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** Finished downloads whose file has since been deleted or moved. */
+    private val _missing = MutableStateFlow<Set<String>>(emptySet())
+    val missing: StateFlow<Set<String>> = _missing.asStateFlow()
+    private val checkedFiles = ConcurrentHashMap.newKeySet<String>()
+
     val toast = repository.toast
 
     val wifiOnly: StateFlow<Boolean> = preferences.downloadWifiOnly
@@ -48,7 +104,12 @@ class DownloadsViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            repository.items.collect { list -> syncGalleryJobsFromItems(list) }
+            ticks.flowOn(Dispatchers.Default).collect { list ->
+                withContext(Dispatchers.Default) {
+                    syncGalleryJobsFromItems(list)
+                    checkFiles(list)
+                }
+            }
         }
         viewModelScope.launch {
             _galleryJobs.collect { jobs ->
@@ -66,7 +127,51 @@ class DownloadsViewModel @Inject constructor(
     fun resume(id: String) = repository.resume(id)
     fun start(id: String) = repository.start(id)
     fun cancel(id: String) = repository.cancel(id)
-    fun retry(id: String) = repository.retry(id)
+    fun retry(id: String) {
+        checkedFiles.remove(id)
+        _missing.update { it - id }
+        repository.retry(id)
+    }
+
+    fun pauseAll() = repository.pauseAllRunning()
+    fun resumeAll() = repository.resumeAll()
+    fun retryFailed() = repository.retryFailed()
+
+    internal fun selectTab(tab: DownloadsTab) {
+        _tab.value = tab
+    }
+
+    fun search(query: String?) {
+        _query.value = query
+    }
+
+    internal fun sortBy(sort: DownloadsSort) {
+        _sort.value = sort
+        uiPrefs.edit().putString(KEY_SORT, sort.name).apply()
+    }
+
+    fun finishedIds(): Set<String> = repository.items.value
+        .filter { it.status == DownloadStatus.COMPLETED }
+        .mapTo(HashSet()) { it.id }
+
+    /** Files can be deleted while the app is in the background, so look at them all again. */
+    fun recheckFiles() {
+        checkedFiles.clear()
+        viewModelScope.launch(Dispatchers.Default) { checkFiles(repository.items.value) }
+    }
+
+    private suspend fun checkFiles(items: List<DownloadItem>) {
+        items.forEach { item ->
+            if (item.status == DownloadStatus.COMPLETED && checkedFiles.add(item.id)) isMissing(item)
+        }
+    }
+
+    /** Looks at the disk now, and remembers the answer for the row. */
+    suspend fun isMissing(item: DownloadItem): Boolean {
+        val gone = repository.isFileMissing(item)
+        _missing.update { if (gone) it + item.id else it - item.id }
+        return gone
+    }
 
     /** Manual add from the FAB dialog: HTTP(S) download links only. */
     fun addLink(
@@ -248,6 +353,7 @@ class DownloadsViewModel @Inject constructor(
     }
 
     private fun syncGalleryJobsFromItems(list: List<DownloadItem>) {
+        if (_galleryJobs.value.isEmpty()) return
         _galleryJobs.update { jobs ->
             jobs.map { job ->
                 if (job.phase == GalleryJobProgress.Phase.SCANNING ||
@@ -339,4 +445,8 @@ class DownloadsViewModel @Inject constructor(
     fun verifyChecksum(id: String) = repository.verifyChecksum(id)
 
     fun storageBytesUsed(): Long = repository.storageBytesUsed()
+
+    private companion object {
+        const val KEY_SORT = "sort"
+    }
 }

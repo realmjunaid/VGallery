@@ -259,6 +259,7 @@ fun MainScaffold(
             if (downloadsKeptAlive) {
                 KeptAliveLayer(visible = destination == MainDestination.DOWNLOADS) {
                     DownloadsScreen(
+                        isActive = destination == MainDestination.DOWNLOADS,
                         onOpenUrl = { url ->
                             pendingBrowserUrl = url
                             browserKeptAlive = true

@@ -1,20 +1,27 @@
 //! Video and audio from social sites, through yt-dlp, ffmpeg and Deno.
 //!
 //! The tools are not part of the installer: they are fetched from their official
-//! releases on first use, checked against the published SHA-256, and yt-dlp updates
-//! itself once a day because these sites change often.
+//! releases on first use and checked against the published SHA-256. yt-dlp is looked
+//! up again once a day because these sites change often.
+//!
+//! yt-dlp is the unpacked build: the single-file exe unpacks itself for seconds at
+//! every start. Each build lives in its own folder and `yt-dlp.current` names the one
+//! in use, so an update never touches files that are running.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, Once};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
+
+mod direct;
 
 const HOSTS: [&str; 8] = [
     "youtube.com",
@@ -27,7 +34,7 @@ const HOSTS: [&str; 8] = [
     "x.com",
 ];
 
-const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
 const YTDLP_SUMS: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 const DENO: &str =
     "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
@@ -149,7 +156,17 @@ pub struct SocialVideo {
 
 // --- tools ---------------------------------------------------------------
 
-static INSTALL: Mutex<()> = Mutex::new(());
+#[derive(Clone, Copy)]
+enum Tool {
+    YtDlp,
+    Deno,
+    Ffmpeg,
+}
+
+/// One install at a time per tool, so a reading need not wait for ffmpeg.
+static INSTALL: [Mutex<()>; 3] = [Mutex::new(()), Mutex::new(()), Mutex::new(())];
+/// Bytes done and expected per tool; they arrive together and are shown as one number.
+static FETCHED: Mutex<[(u64, u64); 3]> = Mutex::new([(0, 0); 3]);
 
 fn tools_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
@@ -188,17 +205,25 @@ fn find_sha256(text: &str, name: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+fn published_sum(sums_url: &str, name: &str) -> Result<String, String> {
+    find_sha256(&http_text(sums_url)?, name)
+        .ok_or_else(|| "The download tool has no published checksum.".to_string())
+}
+
+fn show_progress(app: &AppHandle, tool: Tool, done: u64, total: u64) {
+    let Ok(mut all) = FETCHED.lock() else { return };
+    all[tool as usize] = (done, total);
+    let (done, total) = all.iter().fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+    let of = match total {
+        0 => String::new(),
+        t => format!(" of {}", t / 1_000_000),
+    };
+    let _ = app.emit("vgallery:social-tools", format!("{}{of} MB", done / 1_000_000));
+}
+
 /// Downloads `url` to `dest` and keeps it only if it matches the published hash.
-fn fetch_verified(
-    app: &AppHandle,
-    tool: &str,
-    url: &str,
-    sums_url: &str,
-    name: &str,
-    dest: &Path,
-) -> Result<(), String> {
-    let expected = find_sha256(&http_text(sums_url)?, name)
-        .ok_or_else(|| "The download tool has no published checksum.".to_string())?;
+/// `show` is empty for the daily update, which nobody is waiting for.
+fn fetch_verified(show: Option<(&AppHandle, Tool)>, url: &str, expected: &str, dest: &Path) -> Result<(), String> {
     let response = ureq_agent()?
         .get(url)
         .call()
@@ -221,11 +246,9 @@ fn fetch_verified(
         let megabytes = done / 1_000_000;
         if megabytes != shown {
             shown = megabytes;
-            let of = match total {
-                0 => String::new(),
-                t => format!(" of {}", t / 1_000_000),
-            };
-            let _ = app.emit("vgallery:social-tools", format!("{tool}: {megabytes}{of} MB"));
+            if let Some((app, tool)) = show {
+                show_progress(app, tool, done, total);
+            }
         }
     }
     drop(file);
@@ -259,56 +282,158 @@ fn unzip_where(zip_path: &Path, wanted: impl Fn(&str) -> bool, dir: &Path) -> Re
     Ok(())
 }
 
-/// Installs whatever is missing and returns the tools folder.
-pub fn ensure_tools(app: &AppHandle) -> Result<PathBuf, String> {
-    let _one_at_a_time = INSTALL.lock().map_err(|_| "Video tools are busy.".to_string())?;
-    let dir = tools_dir(app)?;
-    let stamp = dir.join("yt-dlp.checked");
+/// The checksum of the unpacked yt-dlp build in use.
+fn current_hash(dir: &Path) -> Option<String> {
+    find_sha256(&fs::read_to_string(dir.join("yt-dlp.current")).ok()?, "")
+}
 
-    if !dir.join("yt-dlp.exe").is_file() {
-        fetch_verified(app, "yt-dlp (1 of 3)", YTDLP, YTDLP_SUMS, "yt-dlp.exe", &dir.join("yt-dlp.exe"))?;
-        let _ = fs::write(&stamp, "");
+fn build_dir(dir: &Path, hash: &str) -> PathBuf {
+    dir.join(format!("yt-dlp-{}", &hash[..12]))
+}
+
+fn unpacked_ytdlp(dir: &Path) -> Option<PathBuf> {
+    let exe = build_dir(dir, &current_hash(dir)?).join("yt-dlp.exe");
+    exe.is_file().then_some(exe)
+}
+
+/// The unpacked build, or the single-file exe that older versions installed.
+fn ytdlp_exe(dir: &Path) -> PathBuf {
+    unpacked_ytdlp(dir).unwrap_or_else(|| dir.join("yt-dlp.exe"))
+}
+
+/// Unpacks a checked zip into its own folder and switches to it once `works` agrees.
+fn adopt_ytdlp(dir: &Path, zip_path: &Path, hash: &str, works: impl Fn(&Path) -> bool) -> Result<(), String> {
+    let build = build_dir(dir, hash);
+    if build.exists() {
+        fs::remove_dir_all(&build).map_err(|e| e.to_string())?;
     }
-    if !dir.join("deno.exe").is_file() {
-        let zip_path = dir.join("deno.zip");
-        fetch_verified(app, "Deno (2 of 3)", DENO, &format!("{DENO}.sha256sum"), "", &zip_path)?;
-        unzip_where(&zip_path, |name| name == "deno.exe", &dir)?;
-        let _ = fs::remove_file(&zip_path);
+    let file = File::open(zip_path).map_err(|e| e.to_string())?;
+    let unpacked = zip::ZipArchive::new(file).and_then(|mut archive| archive.extract(&build));
+    let _ = fs::remove_file(zip_path);
+    if let Err(error) = unpacked {
+        let _ = fs::remove_dir_all(&build);
+        return Err(error.to_string());
     }
-    // The marker is written last, so a half-extracted set is fetched again.
-    let ffmpeg_ready = dir.join("ffmpeg.ok");
-    if !ffmpeg_ready.is_file() {
-        let zip_path = dir.join("ffmpeg.zip");
-        let url = format!("{FFMPEG_DIR}/{FFMPEG}");
-        fetch_verified(app, "ffmpeg (3 of 3)", &url, &format!("{FFMPEG_DIR}/checksums.sha256"), FFMPEG, &zip_path)?;
-        unzip_where(&zip_path, |name| name.contains("/bin/") && !name.ends_with("ffplay.exe"), &dir)?;
-        let _ = fs::remove_file(&zip_path);
-        if !dir.join("ffmpeg.exe").is_file() || !dir.join("ffprobe.exe").is_file() {
-            return Err("The ffmpeg archive was incomplete.".into());
+    if !works(&build.join("yt-dlp.exe")) {
+        let _ = fs::remove_dir_all(&build);
+        return Err("The new yt-dlp did not start.".into());
+    }
+    let part = dir.join("yt-dlp.current.part");
+    fs::write(&part, hash).map_err(|e| e.to_string())?;
+    fs::rename(&part, dir.join("yt-dlp.current")).map_err(|e| e.to_string())
+}
+
+fn install_ytdlp(show: Option<(&AppHandle, Tool)>, dir: &Path, hash: &str) -> Result<(), String> {
+    let zip_path = dir.join("yt-dlp.zip");
+    fetch_verified(show, YTDLP, hash, &zip_path)?;
+    // Its first start is slow while Windows scans the new files, so do that here.
+    adopt_ytdlp(dir, &zip_path, hash, |exe| {
+        hidden(exe).arg("--version").output().is_ok_and(|out| out.status.success())
+    })?;
+    let _ = fs::write(dir.join("yt-dlp.checked"), "");
+    Ok(())
+}
+
+/// Deletes replaced builds. Only called before this run has started any yt-dlp.
+fn remove_old_builds(dir: &Path) {
+    let Some(current) = current_hash(dir).filter(|_| unpacked_ytdlp(dir).is_some()) else {
+        return;
+    };
+    let _ = fs::remove_file(dir.join("yt-dlp.exe"));
+    let keep = build_dir(dir, &current);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("yt-dlp-") || !path.is_dir() || path == keep {
+            continue;
         }
-        let _ = fs::write(&ffmpeg_ready, "");
-        let _ = app.emit("vgallery:social-tools", "Reading the video\u{2026}");
+        // Windows refuses to rename a folder in use, so this never deletes half a build.
+        let old = dir.join(format!("{name}.old"));
+        if fs::rename(&path, &old).is_ok() {
+            let _ = fs::remove_dir_all(&old);
+        }
     }
+}
 
+fn tool_ready(dir: &Path, tool: Tool) -> bool {
+    match tool {
+        Tool::YtDlp => ytdlp_exe(dir).is_file(),
+        Tool::Deno => dir.join("deno.exe").is_file(),
+        Tool::Ffmpeg => dir.join("ffmpeg.ok").is_file(),
+    }
+}
+
+fn install(app: &AppHandle, dir: &Path, tool: Tool) -> Result<(), String> {
+    let _one_at_a_time = INSTALL[tool as usize]
+        .lock()
+        .map_err(|_| "Video tools are busy.".to_string())?;
+    if tool_ready(dir, tool) {
+        return Ok(());
+    }
+    let show = Some((app, tool));
+    match tool {
+        Tool::YtDlp => install_ytdlp(show, dir, &published_sum(YTDLP_SUMS, "yt-dlp_win.zip")?),
+        Tool::Deno => {
+            let zip_path = dir.join("deno.zip");
+            let hash = published_sum(&format!("{DENO}.sha256sum"), "")?;
+            fetch_verified(show, DENO, &hash, &zip_path)?;
+            unzip_where(&zip_path, |name| name == "deno.exe", dir)?;
+            let _ = fs::remove_file(&zip_path);
+            Ok(())
+        }
+        Tool::Ffmpeg => {
+            let zip_path = dir.join("ffmpeg.zip");
+            let hash = published_sum(&format!("{FFMPEG_DIR}/checksums.sha256"), FFMPEG)?;
+            fetch_verified(show, &format!("{FFMPEG_DIR}/{FFMPEG}"), &hash, &zip_path)?;
+            unzip_where(&zip_path, |name| name.contains("/bin/") && !name.ends_with("ffplay.exe"), dir)?;
+            let _ = fs::remove_file(&zip_path);
+            if !dir.join("ffmpeg.exe").is_file() || !dir.join("ffprobe.exe").is_file() {
+                return Err("The ffmpeg archive was incomplete.".into());
+            }
+            // The marker is written last, so a half-extracted set is fetched again.
+            fs::write(dir.join("ffmpeg.ok"), "").map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Installs whichever of `tools` are missing, side by side, and returns their folder.
+fn ensure_tools(app: &AppHandle, tools: &[Tool]) -> Result<PathBuf, String> {
+    static CLEANED: Once = Once::new();
+    let dir = tools_dir(app)?;
+    CLEANED.call_once(|| remove_old_builds(&dir));
+    thread::scope(|scope| {
+        let jobs: Vec<_> = tools
+            .iter()
+            .filter(|tool| !tool_ready(&dir, **tool))
+            .map(|tool| scope.spawn(|| install(app, &dir, *tool)))
+            .collect();
+        jobs.into_iter()
+            .try_for_each(|job| job.join().unwrap_or_else(|_| Err("The video tools could not be installed.".into())))
+    })?;
     Ok(dir)
 }
 
-fn tools_present(dir: &Path) -> bool {
-    ["yt-dlp.exe", "deno.exe", "ffmpeg.ok"].iter().all(|name| dir.join(name).is_file())
-}
-
-/// yt-dlp's daily self-update, run after an answer so that nobody waits for it.
+/// The daily yt-dlp update, run after an answer so that nobody waits for it. The
+/// unpacked build cannot update itself. This also replaces the old single-file exe.
 fn update_if_stale(dir: &Path) {
+    let Ok(_one_at_a_time) = INSTALL[Tool::YtDlp as usize].try_lock() else {
+        return;
+    };
     let stamp = dir.join("yt-dlp.checked");
     let stale = fs::metadata(&stamp)
         .and_then(|meta| meta.modified())
         .map(|at| SystemTime::now().duration_since(at).unwrap_or_default())
         .map_or(true, |age| age > Duration::from_secs(24 * 60 * 60));
-    if stale {
-        // yt-dlp verifies its own update; a failure just keeps the current build.
-        let _ = hidden(&dir.join("yt-dlp.exe")).arg("-U").output();
-        let _ = fs::write(&stamp, "");
+    if !stale && unpacked_ytdlp(dir).is_some() {
+        return;
     }
+    // A failure just keeps the current build until tomorrow.
+    if let Ok(hash) = published_sum(YTDLP_SUMS, "yt-dlp_win.zip") {
+        if unpacked_ytdlp(dir).is_none() || current_hash(dir).as_deref() != Some(hash.as_str()) {
+            let _ = install_ytdlp(None, dir, &hash);
+        }
+    }
+    let _ = fs::write(&stamp, "");
 }
 
 fn hidden(exe: &Path) -> Command {
@@ -322,7 +447,7 @@ fn hidden(exe: &Path) -> Command {
 }
 
 fn ytdlp(dir: &Path) -> Command {
-    let mut command = hidden(&dir.join("yt-dlp.exe"));
+    let mut command = hidden(&ytdlp_exe(dir));
     command
         .args(["--ignore-config", "--no-playlist", "--no-warnings", "--encoding", "utf-8"])
         .arg("--js-runtimes")
@@ -340,10 +465,123 @@ fn friendly_error(stderr: &str) -> String {
         .map(|line| line.trim_start_matches("ERROR:").trim())
         .unwrap_or("The video could not be read.");
     let lower = line.to_ascii_lowercase();
-    if lower.contains("sign in") || lower.contains("login required") || lower.contains("log in") {
+    if lower.contains("not a bot") {
+        // It says "sign in" too, but it passes by itself.
+        "YouTube is limiting requests right now. Wait a minute, then try again.".into()
+    } else if lower.contains("sign in") || lower.contains("login required") || lower.contains("log in") {
         "This site asks you to sign in for this video, so it can't be downloaded.".into()
     } else {
         line.chars().take(200).collect()
+    }
+}
+
+// --- saved readings ------------------------------------------------------
+//
+// What yt-dlp read for the quality list is kept, so that the download need not read
+// the page again. The media links inside expire after some hours.
+
+const READING_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+const READING_COUNT: usize = 20;
+/// Waiting for a running reading always beats starting another, unless it hangs. Right
+/// after the first install one can take over a minute.
+const READING_WAIT: Duration = Duration::from_secs(180);
+
+/// Videos being read right now.
+static READING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct ReadingNow(String);
+
+impl ReadingNow {
+    fn start(key: &str) -> Self {
+        if let Ok(mut keys) = READING.lock() {
+            keys.push(key.to_string());
+        }
+        Self(key.to_string())
+    }
+
+    fn any(key: &str) -> bool {
+        READING.lock().is_ok_and(|keys| keys.iter().any(|one| one == key))
+    }
+}
+
+impl Drop for ReadingNow {
+    fn drop(&mut self) {
+        if let Ok(mut keys) = READING.lock() {
+            if let Some(at) = keys.iter().position(|one| *one == self.0) {
+                keys.swap_remove(at);
+            }
+        }
+    }
+}
+
+fn youtube_id(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let mut path = url.path_segments()?;
+    let id = if host == "youtu.be" {
+        path.next()?.to_string()
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+        match path.next()? {
+            "watch" => url.query_pairs().find(|(key, _)| key == "v")?.1.into_owned(),
+            "shorts" | "live" | "embed" => path.next()?.to_string(),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let valid = id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    valid.then_some(id)
+}
+
+/// The same YouTube video has many addresses (time, playlist, short link).
+fn video_key(url: &str) -> String {
+    youtube_id(url).map_or_else(|| url.trim().to_string(), |id| format!("youtube:{id}"))
+}
+
+fn readings_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("video-readings");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn reading_path(dir: &Path, key: &str) -> PathBuf {
+    // "2": readings made before the download's file name was part of them are not used.
+    let hash: String = Sha256::digest(format!("2 {key}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{hash}.json"))
+}
+
+fn file_age(path: &Path) -> Option<Duration> {
+    let at = fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
+    Some(SystemTime::now().duration_since(at).unwrap_or_default())
+}
+
+fn fresh_reading(dir: &Path, key: &str) -> Option<PathBuf> {
+    let path = reading_path(dir, key);
+    file_age(&path).filter(|age| *age < READING_AGE).map(|_| path)
+}
+
+/// Keeps one video's reading. A post with several videos cannot be loaded back, so of
+/// that only the fact is kept, which saves the download from reading it once more.
+fn save_reading(dir: &Path, key: &str, info: &serde_json::Value, json: &[u8]) {
+    let single = matches!(info["_type"].as_str(), None | Some("video"));
+    let usable = single && info["formats"].as_array().is_some_and(|formats| !formats.is_empty());
+    let json = if usable { json } else { b"{}" };
+    let path = reading_path(dir, key);
+    let part = path.with_extension("part");
+    if fs::write(&part, json).is_ok() {
+        let _ = fs::rename(&part, &path);
+    }
+    let mut files: Vec<(Duration, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some((file_age(&entry.path())?, entry.path())))
+        .collect();
+    files.sort();
+    for (index, (age, old)) in files.iter().enumerate() {
+        if index >= READING_COUNT || *age >= READING_AGE {
+            let _ = fs::remove_file(old);
+        }
     }
 }
 
@@ -351,25 +589,20 @@ fn friendly_error(stderr: &str) -> String {
 
 fn options_from(info: &serde_json::Value) -> Vec<SocialOption> {
     let formats = info["formats"].as_array().cloned().unwrap_or_default();
-    let size = |f: &serde_json::Value| {
-        f["filesize"]
-            .as_u64()
-            .or_else(|| f["filesize_approx"].as_f64().map(|v| v as u64))
-            .unwrap_or(0)
+    // Exactly what the download will take, so the size shown is the size that arrives.
+    let size = |choice: &str| {
+        let sizes: Vec<u64> = direct::pick(&formats, choice)
+            .into_iter()
+            .flatten()
+            .map(direct::size_of)
+            .collect();
+        if sizes.contains(&0) { 0 } else { sizes.iter().sum() }
     };
-    let has = |f: &serde_json::Value, key: &str| f[key].as_str().is_some_and(|c| c != "none");
-    let audio_size = formats
-        .iter()
-        .filter(|f| has(f, "acodec") && !has(f, "vcodec"))
-        .map(size)
-        .max()
-        .unwrap_or(0);
     // yt-dlp's "res" is the shorter side, so vertical videos get the usual labels too.
     let res = |f: &serde_json::Value| match (f["width"].as_u64(), f["height"].as_u64()) {
         (Some(w), Some(h)) => Some(w.min(h)),
         (_, h) => h,
     };
-    let rate = |f: &serde_json::Value, key: &str| f[key].as_f64().unwrap_or(0.0) as u64;
 
     let mut heights: Vec<u64> = formats
         .iter()
@@ -383,20 +616,12 @@ fn options_from(info: &serde_json::Value) -> Vec<SocialOption> {
     let mut options: Vec<SocialOption> = heights
         .iter()
         .map(|height| {
-            // The same pick as the download: highest frame rate, then bitrate.
-            let video = formats
-                .iter()
-                .filter(|f| f["vcodec"].as_str() != Some("none") && res(f) == Some(*height) && size(f) > 0)
-                .max_by_key(|f| (rate(f, "fps"), rate(f, "tbr")));
-            let mut bytes = video.map(size).unwrap_or(0);
-            if bytes > 0 && video.is_some_and(|f| !has(f, "acodec")) {
-                bytes += audio_size;
-            }
+            let format = format!("v:{height}");
             SocialOption {
                 label: format!("{height}p"),
-                format: format!("v:{height}"),
+                size_bytes: size(&format),
+                format,
                 is_audio: false,
-                size_bytes: bytes,
             }
         })
         .collect();
@@ -413,35 +638,130 @@ fn options_from(info: &serde_json::Value) -> Vec<SocialOption> {
             label: label.into(),
             format: format.into(),
             is_audio: true,
-            size_bytes: audio_size,
+            size_bytes: size(format),
         });
     }
     options
 }
 
+fn short_text(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(150).collect()
+}
+
+#[derive(Deserialize)]
+struct PageFormat {
+    mime: String,
+    width: u64,
+    height: u64,
+    fps: u64,
+    bitrate: u64,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct PageVideo {
+    id: String,
+    title: String,
+    author: String,
+    seconds: u64,
+    formats: Vec<PageFormat>,
+}
+
+/// Turns what a YouTube page says about its own player into choices. The page is not
+/// trusted: only typed, bounded values for the video in the address get through.
+fn video_from_page(url: &str, page: serde_json::Value) -> Result<SocialVideo, String> {
+    let page: PageVideo =
+        serde_json::from_value(page).map_err(|_| "The page gave no video details.".to_string())?;
+    if youtube_id(url).as_deref() != Some(page.id.as_str()) {
+        return Err("The page is playing another video.".into());
+    }
+    // In yt-dlp's own shape, so both lists follow the same rules.
+    let mut listed: Vec<&PageFormat> = page.formats.iter().take(200).collect();
+    listed.sort_by_key(|f| f.bitrate);
+    let formats: Vec<serde_json::Value> = listed
+        .into_iter()
+        .filter_map(|f| {
+            let video = f.mime.starts_with("video/") && (100..=20_000).contains(&f.width.min(f.height));
+            let audio = f.mime.starts_with("audio/");
+            (video || audio).then(|| {
+                serde_json::json!({
+                    "vcodec": if video { "page" } else { "none" },
+                    "acodec": if audio { "page" } else { "none" },
+                    "width": video.then_some(f.width),
+                    "height": video.then_some(f.height),
+                    "fps": video.then_some(f.fps.min(1000)),
+                    "tbr": f.bitrate,
+                    "protocol": "https",
+                    "filesize": (1..1 << 42).contains(&f.size).then_some(f.size),
+                })
+            })
+        })
+        .collect();
+    if !formats.iter().any(|f| f["vcodec"] == "page") {
+        return Err("The page gave no video qualities.".into());
+    }
+    Ok(SocialVideo {
+        title: short_text(&page.title),
+        thumbnail: format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", page.id),
+        uploader: short_text(&page.author),
+        duration: page.seconds.min(10_000_000),
+        options: options_from(&serde_json::json!({ "formats": formats })),
+    })
+}
+
+#[tauri::command]
+pub async fn social_from_page(url: String, page: serde_json::Value) -> Result<SocialVideo, String> {
+    video_from_page(&url, page)
+}
+
+/// Asks yt-dlp about a video; returns its JSON parsed and as written.
+fn read_info(
+    dir: &Path,
+    url: &str,
+    stopped: &impl Fn() -> Option<&'static str>,
+) -> Result<(serde_json::Value, Vec<u8>), String> {
+    let mut json = String::new();
+    let mut command = ytdlp(dir);
+    // The template puts the file name of the download into the answer.
+    command.args(["--windows-filenames", "-o", FILE_NAME, "-J", "--"]).arg(url.trim());
+    watch(&mut command, stopped, |line| json.push_str(&line))?;
+    let info = serde_json::from_str(&json).map_err(|_| "The video details could not be read.".to_string())?;
+    Ok((info, json.into_bytes()))
+}
+
+/// `prefetch` is a reading ahead of the user; it gives way to a newer one.
 #[tauri::command]
 pub async fn social_inspect(app: AppHandle, url: String, prefetch: Option<bool>) -> Result<SocialVideo, String> {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
     if !is_social_url(&url) {
         return Err("This page is not a supported video site.".into());
     }
+    let turn = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
+    let key = video_key(&url);
+    let reading = ReadingNow::start(&key);
     tauri::async_runtime::spawn_blocking(move || {
-        // Reading ahead must never start the large first-time tool download.
-        if prefetch == Some(true) && !tools_present(&tools_dir(&app)?) {
-            return Err("The video tools are not installed yet.".into());
+        let _reading = reading;
+        const NEEDED: [Tool; 2] = [Tool::YtDlp, Tool::Deno];
+        let dir = tools_dir(&app)?;
+        if !tool_ready(&dir, Tool::Ffmpeg) {
+            // Only the download needs it, so have it ready by then.
+            let app = app.clone();
+            thread::spawn(move || ensure_tools(&app, &[Tool::Ffmpeg]));
         }
-        let dir = ensure_tools(&app)?;
-        let output = ytdlp(&dir)
-            .args(["-J", "--"])
-            .arg(url.trim())
-            .output()
-            .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
-        if !output.status.success() {
-            return Err(friendly_error(&String::from_utf8_lossy(&output.stderr)));
+        let first_time = NEEDED.iter().any(|tool| !tool_ready(&dir, *tool));
+        ensure_tools(&app, &NEEDED)?;
+        if first_time {
+            let _ = app.emit("vgallery:social-tools", "Reading the video\u{2026}");
         }
-        let info: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "The video details could not be read.".to_string())?;
-        let tools = dir.clone();
-        thread::spawn(move || update_if_stale(&tools));
+        // The pages opened during a long install must not all be read at once after it.
+        if prefetch == Some(true) && LATEST.load(Ordering::Relaxed) != turn {
+            return Err("Another video was opened.".into());
+        }
+        let (info, json) = read_info(&dir, &url, &|| None)?;
+        if let Ok(readings) = readings_dir(&app) {
+            save_reading(&readings, &key, &info, &json);
+        }
+        thread::spawn(move || update_if_stale(&dir));
         Ok(SocialVideo {
             title: info["title"].as_str().unwrap_or("video").chars().take(150).collect(),
             thumbnail: info["thumbnail"].as_str().unwrap_or("").to_string(),
@@ -455,6 +775,13 @@ pub async fn social_inspect(app: AppHandle, url: String, prefetch: Option<bool>)
 }
 
 // --- download ------------------------------------------------------------
+
+const FILE_NAME: &str = "%(title).120B [%(id)s].%(ext)s";
+
+/// The user's own stop, as opposed to something that went wrong.
+fn is_stop(reason: &str) -> bool {
+    reason == "paused" || reason == "cancelled"
+}
 
 fn format_args(format: &str) -> Result<Vec<String>, String> {
     let owned = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -512,26 +839,133 @@ pub fn run(
     if !is_social_url(url) {
         return Err("This page is not a supported video site.".into());
     }
-    let args = format_args(format)?;
-    let tools = ensure_tools(app)?;
-    if let Some(reason) = stopped() {
-        return Err(reason.into());
+    format_args(format)?;
+    let tools = ensure_tools(app, &[Tool::YtDlp, Tool::Deno, Tool::Ffmpeg])?;
+    // The quality list is often still being read; its answer saves reading the page twice.
+    let key = video_key(url);
+    let waiting = Instant::now();
+    loop {
+        if let Some(reason) = stopped() {
+            return Err(reason.into());
+        }
+        if !ReadingNow::any(&key) || waiting.elapsed() > READING_WAIT {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
     }
     let work = work_dir(app, id)?;
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let readings = readings_dir(app)?;
+    let result = get(&tools, &readings, &work, url, format, &stopped, &mut progress);
+    if result.as_ref().is_err_and(|reason| reason == "cancelled") {
+        let _ = fs::remove_dir_all(&work);
+    }
+    result
+}
 
-    let mut child = ytdlp(&tools)
+/// Gets the file into `work`: straight from the links of a reading, or else with yt-dlp.
+fn get(
+    tools: &Path,
+    readings: &Path,
+    work: &Path,
+    url: &str,
+    format: &str,
+    stopped: &impl Fn() -> Option<&'static str>,
+    progress: &mut impl FnMut(u64, i64, u64),
+) -> Result<PathBuf, String> {
+    let args = format_args(format)?;
+    let key = video_key(url);
+    for again in [false, true] {
+        if fresh_reading(readings, &key).is_none() {
+            // yt-dlp would read the page now anyway; this way its links are kept.
+            let _reading = ReadingNow::start(&key);
+            let (info, json) = read_info(tools, url, stopped)?;
+            save_reading(readings, &key, &info, &json);
+        }
+        let Some(saved) = fresh_reading(readings, &key) else {
+            break;
+        };
+        let info: serde_json::Value = fs::read(&saved).ok().and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default();
+        if info["formats"].is_null() {
+            break;
+        }
+        let Some(plan) = direct::plan(&info, format) else {
+            // Streams in many pieces and other special cases are yt-dlp's work.
+            match fetch(tools, work, &args, Source::Saved(&saved), stopped, progress) {
+                Err(reason) if !is_stop(&reason) => {}
+                result => return result,
+            }
+            let _ = fs::remove_file(&saved);
+            break;
+        };
+        match direct::run(&plan, || hidden(&tools.join("ffmpeg.exe")), work, stopped, progress) {
+            Ok(file) => return Ok(file),
+            Err(failed) if is_stop(&failed.reason) => return Err(failed.reason),
+            Err(failed) => {
+                // Its links can have expired. New ones carry on where these stopped.
+                let _ = fs::remove_file(&saved);
+                if again || !failed.moved {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(direct::folder(work));
+    fetch(tools, work, &args, Source::Page(url), stopped, progress)
+}
+
+enum Source<'a> {
+    Saved(&'a Path),
+    Page(&'a str),
+}
+
+/// One yt-dlp run into `work`.
+fn fetch(
+    tools: &Path,
+    work: &Path,
+    args: &[String],
+    source: Source,
+    stopped: &impl Fn() -> Option<&'static str>,
+    progress: &mut impl FnMut(u64, i64, u64),
+) -> Result<PathBuf, String> {
+    let mut command = ytdlp(tools);
+    command
         .args(args)
         .args(["--newline", "--progress", "--windows-filenames", "--progress-template"])
         .arg("download:VG %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s %(progress.speed)s")
         .arg("-o")
-        .arg(work.join("%(title).120B [%(id)s].%(ext)s"))
-        .arg("--")
-        .arg(url)
+        .arg(work.join(FILE_NAME));
+    match source {
+        Source::Saved(json) => command.arg("--load-info-json").arg(json),
+        Source::Page(url) => command.arg("--").arg(url),
+    };
+    // Video and audio arrive one after the other; report them as one download.
+    let (mut finished, mut last_done, mut last_total) = (0u64, 0u64, 0i64);
+    watch(&mut command, stopped, |line| {
+        if let Some((done, total, speed)) = parse_progress(&line) {
+            if done < last_done {
+                finished += last_total.max(0) as u64;
+            }
+            (last_done, last_total) = (done, total);
+            let whole = if total > 0 { total + finished as i64 } else { total };
+            progress(done + finished, whole, speed);
+        }
+    })?;
+    finished_file(work).ok_or_else(|| "yt-dlp finished without a file.".into())
+}
+
+/// Runs a tool to its end, handing over each line it prints. The user can stop it.
+fn watch(
+    command: &mut Command,
+    stopped: &impl Fn() -> Option<&'static str>,
+    mut on_line: impl FnMut(String),
+) -> Result<(), String> {
+    let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+        .map_err(|e| format!("Could not start the video tool: {e}"))?;
 
     let stdout = child.stdout.take().ok_or("yt-dlp gave no output.")?;
     let mut stderr = child.stderr.take().ok_or("yt-dlp gave no output.")?;
@@ -549,8 +983,6 @@ pub fn run(
         String::from_utf8_lossy(&bytes).into_owned()
     });
 
-    // Video and audio arrive one after the other; report them as one download.
-    let (mut finished, mut last_done, mut last_total) = (0u64, 0u64, 0i64);
     loop {
         if let Some(reason) = stopped() {
             // /T also ends the ffmpeg that yt-dlp started.
@@ -558,22 +990,10 @@ pub fn run(
                 .args(["/T", "/F", "/PID", &child.id().to_string()])
                 .output();
             let _ = child.wait();
-            if reason == "cancelled" {
-                let _ = fs::remove_dir_all(&work);
-            }
             return Err(reason.into());
         }
         match received.recv_timeout(Duration::from_millis(250)) {
-            Ok(line) => {
-                if let Some((done, total, speed)) = parse_progress(&line) {
-                    if done < last_done {
-                        finished += last_total.max(0) as u64;
-                    }
-                    (last_done, last_total) = (done, total);
-                    let whole = if total > 0 { total + finished as i64 } else { total };
-                    progress(done + finished, whole, speed);
-                }
-            }
+            Ok(line) => on_line(line),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -583,7 +1003,7 @@ pub fn run(
     if !status.success() {
         return Err(friendly_error(&errors.join().unwrap_or_default()));
     }
-    finished_file(&work).ok_or_else(|| "yt-dlp finished without a file.".into())
+    Ok(())
 }
 
 fn parse_progress(line: &str) -> Option<(u64, i64, u64)> {
@@ -617,6 +1037,13 @@ mod tests {
     }
 
     #[test]
+    fn a_robot_check_is_not_called_a_sign_in() {
+        let said = friendly_error("ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies");
+        assert!(said.contains("Wait a minute"));
+        assert!(friendly_error("ERROR: [youtube] x: Sign in to confirm your age").contains("asks you to sign in"));
+    }
+
+    #[test]
     fn progress_and_checksums_parse() {
         assert_eq!(parse_progress("VG 10 100.5 NA"), Some((10, 100, 0)));
         assert_eq!(parse_progress("VG 10 NA 5.9"), Some((10, -1, 5)));
@@ -638,5 +1065,209 @@ mod tests {
         let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(labels, ["720p", "360p", "Audio (M4A)", "Audio (MP3)"]);
         assert_eq!(options[0].size_bytes, 110);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vgallery-social-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_zip(path: &Path) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for name in ["yt-dlp.exe", "_internal/python.dll"] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(b"x").unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn a_new_build_replaces_the_old_ones_only_when_it_works() {
+        let dir = temp("build");
+        let (first, second) = ("a".repeat(64), "b".repeat(64));
+        let zip_path = dir.join("yt-dlp.zip");
+        // An older install has just the single-file exe.
+        fs::write(dir.join("yt-dlp.exe"), "old").unwrap();
+        remove_old_builds(&dir);
+        assert!(tool_ready(&dir, Tool::YtDlp));
+        assert_eq!(ytdlp_exe(&dir), dir.join("yt-dlp.exe"));
+
+        fake_zip(&zip_path);
+        assert!(adopt_ytdlp(&dir, &zip_path, &first, |_| false).is_err());
+        assert_eq!(ytdlp_exe(&dir), dir.join("yt-dlp.exe"));
+
+        fake_zip(&zip_path);
+        adopt_ytdlp(&dir, &zip_path, &first, |exe| exe.is_file()).unwrap();
+        assert_eq!(current_hash(&dir), Some(first.clone()));
+        assert!(build_dir(&dir, &first).join("_internal/python.dll").is_file());
+
+        // The replaced build stays until the next run, as it can still be downloading.
+        fake_zip(&zip_path);
+        adopt_ytdlp(&dir, &zip_path, &second, |_| true).unwrap();
+        assert_eq!(ytdlp_exe(&dir), build_dir(&dir, &second).join("yt-dlp.exe"));
+        assert!(build_dir(&dir, &first).is_dir());
+        remove_old_builds(&dir);
+        assert!(!build_dir(&dir, &first).exists() && !dir.join("yt-dlp.exe").exists());
+        assert!(ytdlp_exe(&dir).is_file());
+
+        // A broken zip leaves the build in use alone.
+        fs::write(&zip_path, "not a zip").unwrap();
+        assert!(adopt_ytdlp(&dir, &zip_path, &first, |_| true).is_err());
+        assert_eq!(current_hash(&dir), Some(second));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readings_are_shared_by_video_and_bounded() {
+        let key = video_key("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=9s&list=PL1");
+        assert_eq!(key, "youtube:aqz-KE-bpKQ");
+        assert_eq!(video_key("https://youtu.be/aqz-KE-bpKQ?si=1"), key);
+        assert_eq!(video_key("https://m.youtube.com/shorts/aqz-KE-bpKQ"), key);
+        assert_eq!(video_key("https://x.com/a/status/1"), "https://x.com/a/status/1");
+        assert_eq!(youtube_id("https://youtube.com.evil.test/watch?v=aqz-KE-bpKQ"), None);
+
+        let dir = temp("readings");
+        let info = serde_json::json!({ "_type": "video", "formats": [{}] });
+        save_reading(&dir, "post", &serde_json::json!({ "_type": "playlist", "formats": [{}] }), b"[1]");
+        assert_eq!(fs::read(fresh_reading(&dir, "post").unwrap()).unwrap(), b"{}");
+        for index in 0..READING_COUNT + 5 {
+            save_reading(&dir, &format!("video {index}"), &info, b"{}");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), READING_COUNT);
+
+        save_reading(&dir, &key, &info, b"{}");
+        let saved = fresh_reading(&dir, &key).unwrap();
+        let old = SystemTime::now() - READING_AGE - Duration::from_secs(1);
+        File::options().write(true).open(&saved).unwrap().set_modified(old).unwrap();
+        assert_eq!(fresh_reading(&dir, &key), None);
+        save_reading(&dir, "newer", &info, b"{}");
+        assert!(!saved.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_running_reading_is_seen_until_it_ends() {
+        let first = ReadingNow::start("test:one");
+        let second = ReadingNow::start("test:one");
+        drop(first);
+        assert!(ReadingNow::any("test:one") && !ReadingNow::any("test:two"));
+        drop(second);
+        assert!(!ReadingNow::any("test:one"));
+    }
+
+    #[test]
+    fn page_details_are_checked() {
+        let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let format = |mime: &str, width: u64, height: u64, size: u64| {
+            serde_json::json!({ "mime": mime, "width": width, "height": height, "fps": 30, "bitrate": 1, "size": size })
+        };
+        let page = |id: &str, formats: Vec<serde_json::Value>| {
+            serde_json::json!({ "id": id, "title": "A\n".repeat(500), "author": "b", "seconds": 61, "formats": formats })
+        };
+        let good = vec![
+            format("video/webm", 1080, 1920, 100),
+            format("video/mp4", 640, 360, 0),
+            format("video/mp4", 999_999, 999_999, 5),
+            format("audio/mp4", 0, 0, 10),
+            format("text/html", 640, 480, 7),
+        ];
+        let video = video_from_page(url, page("aqz-KE-bpKQ", good.clone())).unwrap();
+        let options: Vec<_> = video.options.iter().map(|o| (o.label.as_str(), o.size_bytes)).collect();
+        assert_eq!(options, [("1080p", 110), ("360p", 0), ("Audio (M4A)", 10), ("Audio (MP3)", 10)]);
+        assert_eq!(video.title, "A".repeat(150));
+        assert!(video_from_page(url, page("xxxxxxxxxxx", good)).is_err());
+        assert!(video_from_page(url, page("aqz-KE-bpKQ", vec![format("audio/mp4", 0, 0, 1)])).is_err());
+        assert!(video_from_page(url, page("aqz-KE-bpKQ", vec![serde_json::json!({ "mime": 5 })])).is_err());
+    }
+
+    /// An older install moves to the unpacked build, from the real release.
+    #[test]
+    #[ignore = "needs the network"]
+    fn real_update() {
+        let dir = temp("update");
+        fs::write(dir.join("yt-dlp.exe"), "old").unwrap();
+        update_if_stale(&dir);
+        let exe = unpacked_ytdlp(&dir).expect("the unpacked build");
+        println!("installed {}", exe.display());
+        assert!(!dir.join("yt-dlp.zip").exists() && dir.join("yt-dlp.checked").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Links that no longer work must still end in the whole file, by way of yt-dlp.
+    #[test]
+    #[ignore = "needs the network and the video tools"]
+    fn real_fallback() {
+        let tools = PathBuf::from(std::env::var("VG_TOOLS").unwrap());
+        let (readings, work) = (temp("fallback-readings"), temp("fallback"));
+        let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let (mut info, _) = read_info(&tools, url, &|| None).unwrap();
+        for format in info["formats"].as_array_mut().unwrap() {
+            let broken = format["url"].as_str().unwrap().replace("sig=", "sig=x").replace("expire=1", "expire=2");
+            format["url"] = broken.into();
+        }
+        let plan = direct::plan(&info, "v:144").expect("a plan");
+        let failed = direct::run(&plan, || hidden(Path::new("none")), &work, &|| None, &mut |_, _, _| {}).err().unwrap();
+        println!("the site said: {}", failed.reason);
+        save_reading(&readings, &video_key(url), &info, info.to_string().as_bytes());
+        let started = Instant::now();
+        let file = get(&tools, &readings, &work, url, "v:144", &|| None, &mut |_, _, _| {}).unwrap();
+        println!("fell back in {:.1?}, {} bytes", started.elapsed(), fs::metadata(&file).unwrap().len());
+        assert!(!direct::folder(&work).exists());
+        // With no reading at all, one is made and its links are used.
+        let started = Instant::now();
+        let file = get(&tools, &readings, &work, url, "v:144", &|| None, &mut |_, _, _| {}).unwrap();
+        println!("no reading: {:.1?}, {} bytes", started.elapsed(), fs::metadata(&file).unwrap().len());
+        let _ = (fs::remove_dir_all(&readings), fs::remove_dir_all(&work));
+    }
+
+    /// Times the real thing: `VG_TOOLS=<tools folder> cargo test real_download -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the network and the video tools"]
+    fn real_download() {
+        let tools = PathBuf::from(std::env::var("VG_TOOLS").unwrap());
+        let choices = std::env::var("VG_CHOICES").unwrap_or_else(|_| "v:144".into());
+        let dir = temp("real");
+        let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let started = Instant::now();
+        let (info, json) = read_info(&tools, url, &|| None).unwrap();
+        save_reading(&dir, &video_key(url), &info, &json);
+        let saved = fresh_reading(&dir, &video_key(url)).unwrap();
+        println!("inspect {:.1?}", started.elapsed());
+        for choice in choices.split(',') {
+            let args = format_args(choice).unwrap();
+            for name in ["direct", "yt-dlp"] {
+                let work = dir.join(format!("{name}-{}", choice.replace(':', "")));
+                fs::create_dir_all(&work).unwrap();
+                let (started, mut first) = (Instant::now(), None);
+                let mut progress = |done: u64, _: i64, _: u64| {
+                    if done > 0 {
+                        first.get_or_insert(started.elapsed());
+                    }
+                };
+                let file = if name == "direct" {
+                    let info: serde_json::Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+                    let plan = direct::plan(&info, choice).expect("a plan");
+                    direct::run(&plan, || hidden(&tools.join("ffmpeg.exe")), &work, &|| None, &mut progress)
+                        .map_err(|failed| failed.reason)
+                } else {
+                    fetch(&tools, &work, &args, Source::Saved(&saved), &|| None, &mut progress)
+                }
+                .unwrap();
+                println!(
+                    "{choice} {name}: first bytes {first:.1?}, done {:.1?}, {} bytes, {:?}",
+                    started.elapsed(),
+                    fs::metadata(&file).unwrap().len(),
+                    file.file_name().unwrap()
+                );
+                if let Ok(keep) = std::env::var("VG_KEEP") {
+                    let kept = format!("{name}-{}", choice.replace(':', ""));
+                    fs::copy(&file, Path::new(&keep).join(kept).with_extension(file.extension().unwrap())).unwrap();
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

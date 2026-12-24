@@ -3,7 +3,6 @@ package com.vgallery.app.ui.downloads
 import com.vgallery.app.ui.theme.SoftShape
 
 import com.vgallery.app.ui.theme.ErrorRed
-import com.vgallery.app.ui.theme.Violet500
 import com.vgallery.app.ui.theme.TextMuted
 import com.vgallery.app.ui.theme.TextPrimary
 import com.vgallery.app.ui.theme.SurfaceCard
@@ -12,6 +11,33 @@ import com.vgallery.app.ui.theme.SurfaceVariant
 import com.vgallery.app.ui.theme.Black
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.ReadOnlyComposable
+import android.app.DownloadManager
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import coil3.compose.AsyncImage
+import com.vgallery.app.data.download.DownloadNotifier
+import com.vgallery.app.data.download.progressFraction
+import com.vgallery.app.util.thumbnail.gridImageRequest
+import kotlinx.coroutines.launch
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -36,7 +62,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -54,7 +79,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -77,7 +101,6 @@ import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Unarchive
-import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -104,7 +127,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -127,14 +149,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 private val DmBg: Color
     @Composable @ReadOnlyComposable get() = Black
 private val DmRow: Color
     @Composable @ReadOnlyComposable get() = SurfaceVariant
-private val DmFinished: Color
-    @Composable @ReadOnlyComposable get() = Violet500.copy(alpha = 0.10f)
 private val DmTabActive: Color
     @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 private val DmResumeYes: Color
@@ -152,28 +171,41 @@ private val DmProgress: Color
 private val DmError: Color
     @Composable @ReadOnlyComposable get() = ErrorRed
 
-private enum class DownloadsTab { ALL, DOWNLOADING, FINISHED, ERROR }
+/** Digits of one width, so a changing speed or percentage does not shake the line. */
+private val Tabular = TextStyle(fontFeatureSettings = "tnum")
+
+internal enum class RowAction {
+    TOGGLE, SELECT, PAUSE, START, RETRY, CANCEL, OPEN, SHARE, FOLDER, REMOVE, COPY_LINK, RENAME, PROPERTIES
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DownloadsScreen(
     /** Open a page or download URL in the in-app browser (Properties link taps). */
     onOpenUrl: (String) -> Unit = {},
+    /** False while another tab is in front: this screen stays composed but must not take Back. */
+    isActive: Boolean = true,
     viewModel: DownloadsViewModel = hiltViewModel(),
 ) {
-    val items by viewModel.items.collectAsStateWithLifecycle()
+    val list by viewModel.list.collectAsStateWithLifecycle()
+    // Not read here: each row reads its own entry, so progress never redraws the screen.
+    val itemsById = viewModel.itemsById.collectAsStateWithLifecycle()
+    val summary = viewModel.summary.collectAsStateWithLifecycle()
+    val missing by viewModel.missing.collectAsStateWithLifecycle()
+    val tab by viewModel.tab.collectAsStateWithLifecycle()
+    val query by viewModel.query.collectAsStateWithLifecycle()
+    val sort by viewModel.sort.collectAsStateWithLifecycle()
     val wifiOnly by viewModel.wifiOnly.collectAsStateWithLifecycle()
     val speedLimit by viewModel.speedLimitKbps.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    var tab by remember { mutableStateOf(DownloadsTab.ALL) }
+    val scope = rememberCoroutineScope()
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var deleteConfirmIds by remember { mutableStateOf<Set<String>?>(null) }
     var deleteFromStorage by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<DownloadItem?>(null) }
     var renameText by remember { mutableStateOf("") }
     var propertiesItem by remember { mutableStateOf<DownloadItem?>(null) }
-    var settingsOpen by remember { mutableStateOf(false) }
     var markExtractedPromptId by remember { mutableStateOf<String?>(null) }
     var fabExpanded by remember { mutableStateOf(false) }
     var addLinkOpen by remember { mutableStateOf(false) }
@@ -191,43 +223,43 @@ fun DownloadsScreen(
     val visibleGalleryJobs = remember(galleryJobs, tab) {
         when (tab) {
             DownloadsTab.ALL -> galleryJobs
-            DownloadsTab.DOWNLOADING -> galleryJobs.filter {
+            DownloadsTab.ACTIVE -> galleryJobs.filter {
                 it.phase == GalleryJobProgress.Phase.SCANNING ||
                     it.phase == GalleryJobProgress.Phase.DOWNLOADING
             }
             DownloadsTab.FINISHED -> galleryJobs.filter {
                 it.phase == GalleryJobProgress.Phase.DONE
             }
-            DownloadsTab.ERROR -> galleryJobs.filter {
+            DownloadsTab.FAILED -> galleryJobs.filter {
                 it.phase == GalleryJobProgress.Phase.FAILED
             }
         }
     }
 
-    val downloading = remember(items) {
-        items.filter {
-            it.status == DownloadStatus.RUNNING ||
-                it.status == DownloadStatus.QUEUED ||
-                it.status == DownloadStatus.PAUSED
-        }
-    }
-    val finished = remember(items) { items.filter { it.status == DownloadStatus.COMPLETED } }
-    val errors = remember(items) {
-        items.filter {
-            it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED
-        }
-    }
-    val visible = remember(items, tab) {
-        when (tab) {
-            DownloadsTab.ALL -> items
-            DownloadsTab.DOWNLOADING -> downloading
-            DownloadsTab.FINISHED -> finished
-            DownloadsTab.ERROR -> errors
-        }
-    }
-    val allIds = remember(visible) { visible.map { it.id }.toSet() }
+    val visible = list.ids
+    // The summary is one line that is there only while something runs.
+    val showSummary by remember { derivedStateOf { summary.value != null } }
+    val listState = rememberLazyListState()
 
-    BackHandler(enabled = selectionMode) { selectedIds = emptySet() }
+    BackHandler(enabled = isActive && query != null && !selectionMode) { viewModel.search(null) }
+    BackHandler(enabled = isActive && selectionMode) { selectedIds = emptySet() }
+
+    LifecycleResumeEffect(viewModel) {
+        viewModel.recheckFiles()
+        onPauseOrDispose { }
+    }
+
+    // New rows (and the summary line) are added at the top; follow them when the list is there.
+    // This runs before the list is measured, while it still remembers its old position.
+    val firstId = listOf(showSummary, visibleGalleryJobs.firstOrNull()?.id, visible.firstOrNull())
+    val shownFirst = remember { arrayOf(firstId) }
+    SideEffect {
+        if (shownFirst[0] != firstId) {
+            shownFirst[0] = firstId
+            if (listState.firstVisibleItemIndex == 0) listState.requestScrollToItem(0)
+        }
+    }
+    LaunchedEffect(tab, sort) { listState.scrollToItem(0) }
 
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -249,6 +281,44 @@ fun DownloadsScreen(
         }
     }
 
+    // One function for every row, so a row is skipped unless its own download changed.
+    val onRowAction: (RowAction, DownloadItem) -> Unit = remember(viewModel, context, scope) {
+        { action, item ->
+            when (action) {
+                RowAction.TOGGLE ->
+                    selectedIds = if (item.id in selectedIds) selectedIds - item.id else selectedIds + item.id
+                RowAction.SELECT -> selectedIds = selectedIds + item.id
+                RowAction.PAUSE -> viewModel.pause(item.id)
+                RowAction.START -> viewModel.start(item.id)
+                RowAction.RETRY -> viewModel.retry(item.id)
+                RowAction.CANCEL -> viewModel.cancel(item.id)
+                RowAction.OPEN, RowAction.SHARE -> scope.launch {
+                    when {
+                        viewModel.isMissing(item) ->
+                            Toast.makeText(context, "This file was deleted or moved", Toast.LENGTH_SHORT).show()
+                        action == RowAction.SHARE -> shareDownload(context, item)
+                        openDownload(context, item) && item.isArchive() && !item.extracted ->
+                            markExtractedPromptId = item.id
+                    }
+                }
+                RowAction.FOLDER -> openDownloadsFolder(context)
+                RowAction.REMOVE -> {
+                    deleteFromStorage = false
+                    deleteConfirmIds = setOf(item.id)
+                }
+                RowAction.COPY_LINK -> {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("download", item.url))
+                    Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                }
+                RowAction.RENAME -> {
+                    renameTarget = item
+                    renameText = item.fileName
+                }
+                RowAction.PROPERTIES -> propertiesItem = item
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -270,10 +340,10 @@ fun DownloadsScreen(
             if (selecting) {
                 SelectionHeader(
                     count = selectedIds.size,
-                    allSelected = selectedIds.size == allIds.size && allIds.isNotEmpty(),
+                    allSelected = visible.isNotEmpty() && selectedIds.containsAll(visible),
                     onClose = { selectedIds = emptySet() },
                     onSelectAll = {
-                        selectedIds = if (selectedIds.size == allIds.size) emptySet() else allIds
+                        selectedIds = if (selectedIds.containsAll(visible)) emptySet() else visible.toSet()
                     },
                     onDelete = {
                         deleteFromStorage = false
@@ -282,79 +352,51 @@ fun DownloadsScreen(
                 )
             } else {
                 Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(start = 4.dp, end = 4.dp, top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        DmTab(
-                            label = "ALL (${items.size})",
-                            selected = tab == DownloadsTab.ALL,
-                            onClick = { tab = DownloadsTab.ALL },
-                        )
-                        DmTab(
-                            label = "DOWNLOADING (${downloading.size})",
-                            selected = tab == DownloadsTab.DOWNLOADING,
-                            onClick = { tab = DownloadsTab.DOWNLOADING },
-                        )
-                        DmTab(
-                            label = "FINISHED (${finished.size})",
-                            selected = tab == DownloadsTab.FINISHED,
-                            onClick = { tab = DownloadsTab.FINISHED },
-                        )
-                        DmTab(
-                            label = "ERROR${if (errors.isNotEmpty()) " (${errors.size})" else ""}",
-                            selected = tab == DownloadsTab.ERROR,
-                            onClick = { tab = DownloadsTab.ERROR },
-                        )
-                        Spacer(Modifier.weight(1f))
-                        Box {
-                            IconButton(onClick = { settingsOpen = true }, modifier = Modifier.size(36.dp)) {
-                                Icon(Icons.Outlined.MoreVert, "Options", tint = DmMuted, modifier = Modifier.size(20.dp))
+                    DownloadsHeader(
+                        list = list,
+                        tab = tab,
+                        onTab = viewModel::selectTab,
+                        query = query,
+                        onQuery = viewModel::search,
+                    ) { close ->
+                        if (list.canPause) {
+                            DmMenuItem("Pause all") { close(); viewModel.pauseAll() }
+                        }
+                        if (list.canResume) {
+                            DmMenuItem("Resume all") { close(); viewModel.resumeAll() }
+                        }
+                        if (list.failed > 0) {
+                            DmMenuItem("Retry failed (${list.failed})") { close(); viewModel.retryFailed() }
+                        }
+                        if (list.canPause || list.canResume || list.failed > 0) {
+                            HorizontalDivider(color = SurfaceElevated)
+                        }
+                        DownloadsSort.entries.forEach { choice ->
+                            DmMenuItem(choice.label, checked = sort == choice) {
+                                close()
+                                viewModel.sortBy(choice)
                             }
-                            DropdownMenu(
-                                expanded = settingsOpen,
-                                onDismissRequest = { settingsOpen = false },
-                                modifier = Modifier.background(SurfaceCard),
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(if (wifiOnly) "Wi‑Fi only ✓" else "Wi‑Fi only", color = DmText) },
-                                    leadingIcon = { Icon(Icons.Outlined.Wifi, null, tint = DmText) },
-                                    onClick = {
-                                        viewModel.setWifiOnly(!wifiOnly)
-                                        settingsOpen = false
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            if (speedLimit == 0) "Speed: Unlimited" else "Speed: ${speedLimit} KB/s",
-                                            color = DmText,
-                                        )
-                                    },
-                                    onClick = {
-                                        val next = when (speedLimit) {
-                                            0 -> 512
-                                            512 -> 1024
-                                            1024 -> 2048
-                                            else -> 0
-                                        }
-                                        viewModel.setSpeedLimitKbps(next)
-                                        settingsOpen = false
-                                    },
-                                )
-                                if (finished.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text("Clear finished", color = DmText) },
-                                        onClick = {
-                                            settingsOpen = false
-                                            deleteFromStorage = false
-                                            deleteConfirmIds = finished.map { it.id }.toSet()
-                                        },
-                                    )
-                                }
+                        }
+                        HorizontalDivider(color = SurfaceElevated)
+                        DmMenuItem("Wi‑Fi only", checked = wifiOnly) { close(); viewModel.setWifiOnly(!wifiOnly) }
+                        DmMenuItem(
+                            if (speedLimit == 0) "Speed limit: off" else "Speed limit: $speedLimit KB/s",
+                        ) {
+                            close()
+                            viewModel.setSpeedLimitKbps(
+                                when (speedLimit) {
+                                    0 -> 512
+                                    512 -> 1024
+                                    1024 -> 2048
+                                    else -> 0
+                                },
+                            )
+                        }
+                        if ((list.counts[DownloadsTab.FINISHED] ?: 0) > 0) {
+                            DmMenuItem("Clear finished") {
+                                close()
+                                deleteFromStorage = false
+                                deleteConfirmIds = viewModel.finishedIds()
                             }
                         }
                     }
@@ -381,16 +423,16 @@ fun DownloadsScreen(
                             modifier = Modifier.size(40.dp),
                         )
                         Text(
-                            text = when (currentTab) {
+                            text = if (!query.isNullOrBlank()) "No downloads match your search" else when (currentTab) {
                                 DownloadsTab.ALL -> "No downloads yet"
-                                DownloadsTab.DOWNLOADING -> "Nothing downloading"
+                                DownloadsTab.ACTIVE -> "Nothing is downloading"
                                 DownloadsTab.FINISHED -> "No finished downloads"
-                                DownloadsTab.ERROR -> "No errors"
+                                DownloadsTab.FAILED -> "No failed downloads"
                             },
                             color = DmMuted,
                             fontSize = 14.sp,
                         )
-                        if (currentTab == DownloadsTab.ALL) {
+                        if (currentTab == DownloadsTab.ALL && query.isNullOrBlank()) {
                             Text(
                                 text = "Tap + to add a link, or save media from the browser",
                                 color = DmMuted.copy(alpha = 0.7f),
@@ -401,10 +443,28 @@ fun DownloadsScreen(
                 }
             }
         } else {
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                // Room to scroll the last row's buttons out from under the + button.
+                contentPadding = PaddingValues(bottom = 72.dp),
+            ) {
+                if (showSummary && (tab == DownloadsTab.ALL || tab == DownloadsTab.ACTIVE)) {
+                    item(key = "summary", contentType = "summary") {
+                        Text(
+                            text = summary.value?.text.orEmpty(),
+                            style = Tabular,
+                            color = DmMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+                        )
+                    }
+                }
                 // Both lists are keyed by their own stable id, so rows animate in,
                 // out and past each other instead of snapping.
-                items(visibleGalleryJobs, key = { "gallery-${it.id}" }) { job ->
+                items(visibleGalleryJobs, key = { "gallery-${it.id}" }, contentType = { "gallery" }) { job ->
                     DmGalleryJobRow(
                         job = job,
                         onDismiss = { viewModel.dismissGalleryJob(job.id) },
@@ -412,47 +472,20 @@ fun DownloadsScreen(
                     )
                     HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
                 }
-                items(visible, key = { it.id }) { item ->
-                    DmDownloadRow(
-                        item = item,
-                        wifiOnly = wifiOnly,
-                        selectionMode = selectionMode,
-                        selected = item.id in selectedIds,
-                        modifier = motionAnimateItem(),
-                        onToggleSelect = {
-                            selectedIds =
-                                if (item.id in selectedIds) selectedIds - item.id else selectedIds + item.id
-                        },
-                        onLongPress = { selectedIds = selectedIds + item.id },
-                        onPause = { viewModel.pause(item.id) },
-                        onResume = { viewModel.resume(item.id) },
-                        onStart = { viewModel.start(item.id) },
-                        onRetry = { viewModel.retry(item.id) },
-                        onOpen = {
-                            val opened = openDownload(context, item)
-                            if (opened && item.isArchive() && !item.extracted) {
-                                markExtractedPromptId = item.id
-                            }
-                        },
-                        onShare = { shareDownload(context, item) },
-                        onOpenFolder = { openContainingFolder(context, item) },
-                        onRedownload = { viewModel.retry(item.id) },
-                        onRemove = {
-                            deleteFromStorage = false
-                            deleteConfirmIds = setOf(item.id)
-                        },
-                        onCopyLink = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("download", item.url))
-                            Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
-                        },
-                        onRename = {
-                            renameTarget = item
-                            renameText = item.fileName
-                        },
-                        onProperties = { propertiesItem = item },
-                    )
-                    HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
+                items(visible, key = { it }, contentType = { "download" }) { id ->
+                    val item by remember(id) { derivedStateOf { itemsById.value[id] } }
+                    Column(motionAnimateItem()) {
+                        item?.let {
+                            DownloadRow(
+                                item = it,
+                                missing = id in missing,
+                                selectionMode = selectionMode,
+                                selected = id in selectedIds,
+                                onAction = onRowAction,
+                            )
+                        }
+                        HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
+                    }
                 }
             }
         }
@@ -487,28 +520,6 @@ fun DownloadsScreen(
             )
         }
 
-        if (galleryBusy && galleryStatus != null) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(16.dp)
-                    .clip(SoftShape)
-                    .background(SurfaceCard)
-                    .padding(12.dp),
-            ) {
-                Text("Gallery album", color = DmAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = DmProgress,
-                    trackColor = DmProgressTrack,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(galleryStatus.orEmpty(), color = DmText, fontSize = 12.sp)
-            }
-        }
     }
 
     if (addLinkOpen) {
@@ -612,7 +623,7 @@ fun DownloadsScreen(
     renameTarget?.let { item ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
-            title = { Text("Rename") },
+            title = { Text("Rename in list") },
             text = {
                 OutlinedTextField(
                     value = renameText,
@@ -641,12 +652,12 @@ fun DownloadsScreen(
             wifiOnly = wifiOnly,
             onDismiss = { propertiesItem = null },
             onShare = {
-                shareDownload(context, item)
                 propertiesItem = null
+                onRowAction(RowAction.SHARE, item)
             },
             onOpen = {
-                openDownload(context, item)
                 propertiesItem = null
+                onRowAction(RowAction.OPEN, item)
             },
             onOpenUrl = { url ->
                 propertiesItem = null
@@ -703,13 +714,11 @@ private fun AddDownloadFab(
                 FabSpeedItem(
                     label = "Gallery album",
                     icon = Icons.Outlined.Image,
-                    color = Color(0xFFAB47BC),
                     onClick = onGalleryAlbum,
                 )
                 FabSpeedItem(
                     label = "Add link",
                     icon = Icons.Outlined.Link,
-                    color = Color(0xFF42A5F5),
                     onClick = onAddLink,
                 )
             }
@@ -745,7 +754,6 @@ private fun AddDownloadFab(
 private fun FabSpeedItem(
     label: String,
     icon: ImageVector,
-    color: Color,
     onClick: () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -757,7 +765,7 @@ private fun FabSpeedItem(
             modifier = Modifier
                 .clip(SoftShape)
                 .pressScale(interactionSource, pressedScale = 0.95f)
-                .background(color)
+                .background(SurfaceCard)
                 .clickable(
                     interactionSource = interactionSource,
                     indication = LocalIndication.current,
@@ -765,14 +773,14 @@ private fun FabSpeedItem(
                 )
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
-            Text(label, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(label, color = DmText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
         }
         Box(
             modifier = Modifier
                 .size(40.dp)
                 .clip(SoftShape)
                 .pressScale(interactionSource, pressedScale = 0.9f)
-                .background(color)
+                .background(SurfaceCard)
                 .clickable(
                     interactionSource = interactionSource,
                     indication = LocalIndication.current,
@@ -780,7 +788,7 @@ private fun FabSpeedItem(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(22.dp))
+            Icon(icon, contentDescription = label, tint = DmText, modifier = Modifier.size(22.dp))
         }
     }
 }
@@ -824,7 +832,7 @@ private fun AddLinkDialog(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (galleryMode) "Download gallery album" else "Download file!",
+                    if (galleryMode) "Download gallery album" else "Add download",
                     color = DmText,
                     fontWeight = FontWeight.Bold,
                     fontSize = 18.sp,
@@ -922,7 +930,7 @@ private fun AddLinkDialog(
                     checked = wifiOnly,
                     onCheckedChange = onWifiOnlyChange,
                 )
-                Text("Wifi only", color = DmText, fontSize = 13.sp)
+                Text("Wi‑Fi only", color = DmText, fontSize = 13.sp)
             }
             Text(
                 if (galleryMode) {
@@ -945,27 +953,107 @@ private fun AddLinkDialog(
             Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.End,
             ) {
+                TextButton(onClick = onDismiss) { Text("Cancel", color = DmMuted) }
                 TextButton(onClick = onAdd) {
                     Text(
-                        if (galleryMode) "GRAB ALL" else "ADD",
+                        if (galleryMode) "Grab all" else "Add",
                         color = DmAccent,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
-                Row {
-                    TextButton(onClick = onDismiss) {
-                        Text("CANCEL", color = DmAccent, fontWeight = FontWeight.Bold)
-                    }
-                    TextButton(onClick = onAdd) {
-                        Text(
-                            if (galleryMode) "START" else "CONNECT",
-                            color = DmAccent,
-                            fontWeight = FontWeight.Bold,
+            }
+        }
+    }
+}
+
+@Composable
+private fun DmMenuItem(label: String, checked: Boolean = false, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label, color = DmText) },
+        trailingIcon = if (checked) {
+            { Icon(Icons.Outlined.Check, "On", tint = DmAccent, modifier = Modifier.size(18.dp)) }
+        } else {
+            null
+        },
+        onClick = onClick,
+    )
+}
+
+/** Tabs or the search field, then the search and options buttons: always one row. */
+@Composable
+internal fun DownloadsHeader(
+    list: DownloadsListState,
+    tab: DownloadsTab,
+    onTab: (DownloadsTab) -> Unit,
+    query: String?,
+    onQuery: (String?) -> Unit,
+    menu: @Composable (close: () -> Unit) -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (query == null) {
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(start = 4.dp)) {
+                DownloadsTab.entries.forEach { entry ->
+                    val count = list.counts[entry] ?: 0
+                    // Failures get a tab only when there are any.
+                    if (entry != DownloadsTab.FAILED || count > 0 || tab == entry) {
+                        DmTab(
+                            label = if (count > 0) "${entry.label} ($count)" else entry.label,
+                            selected = tab == entry,
+                            onClick = { onTab(entry) },
                         )
                     }
                 }
+            }
+            IconButton(onClick = { onQuery("") }) {
+                Icon(Icons.Outlined.Search, "Search downloads", tint = DmMuted, modifier = Modifier.size(20.dp))
+            }
+        } else {
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { focus.requestFocus() }
+            IconButton(onClick = { onQuery(null) }) {
+                Icon(
+                    Icons.AutoMirrored.Outlined.ArrowBack,
+                    "Close search",
+                    tint = DmText,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQuery,
+                singleLine = true,
+                textStyle = TextStyle(color = DmText, fontSize = 15.sp),
+                cursorBrush = SolidColor(DmAccent),
+                modifier = Modifier.weight(1f).focusRequester(focus),
+                decorationBox = { inner ->
+                    Box(Modifier.fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) Text("Search by name", color = DmMuted, fontSize = 15.sp)
+                        inner()
+                    }
+                },
+            )
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { onQuery("") }) {
+                    Icon(Icons.Outlined.Close, "Clear search", tint = DmMuted, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+        Box {
+            IconButton(onClick = { menuOpen = true }) {
+                Icon(Icons.Outlined.MoreVert, "Options", tint = DmMuted, modifier = Modifier.size(20.dp))
+            }
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                modifier = Modifier.background(SurfaceCard),
+            ) {
+                menu { menuOpen = false }
             }
         }
     }
@@ -996,27 +1084,32 @@ private fun DmTab(
     Column(
         modifier = Modifier
             .pressScale(interactionSource, pressedScale = 0.94f)
-            .clickable(
+            .selectable(
+                selected = selected,
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
+                role = Role.Tab,
                 onClick = onClick,
             )
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .fillMaxHeight()
+            .width(IntrinsicSize.Max)
+            .padding(horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(
-            text = label,
-            color = textColor,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            letterSpacing = 0.4.sp,
-        )
-        Spacer(Modifier.height(6.dp))
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                style = Tabular,
+                color = textColor,
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
         Box(
             modifier = Modifier
                 .height(2.dp)
-                .widthIn(min = 28.dp)
-                .fillMaxWidth(0.9f)
+                .fillMaxWidth()
                 .graphicsLayer {
                     scaleX = underlineScale
                 }
@@ -1048,31 +1141,30 @@ private fun DmGalleryJobRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(SurfaceCard)
-            .padding(horizontal = 10.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
                 .size(40.dp)
                 .clip(SoftShape)
-                .background(Color(0xFFAB47BC).copy(alpha = 0.9f)),
+                .background(SurfaceElevated),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Outlined.Image,
                 contentDescription = null,
-                tint = Color.White,
+                tint = DmText,
                 modifier = Modifier.size(22.dp),
             )
         }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = job.title,
                 color = DmText,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1085,14 +1177,14 @@ private fun DmGalleryJobRow(
                     GalleryJobProgress.Phase.FAILED -> "Gallery · failed"
                 },
                 color = DmAccent,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
             )
             Spacer(Modifier.height(6.dp))
             LinearProgressIndicator(
                 progress = { animatedProgress },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(4.dp)
+                    .height(3.dp)
                     .clip(SoftShape),
                 color = accent,
                 trackColor = DmProgressTrack,
@@ -1101,8 +1193,8 @@ private fun DmGalleryJobRow(
             Text(
                 text = job.statusLine,
                 color = if (job.phase == GalleryJobProgress.Phase.FAILED) DmError else DmMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                style = Tabular,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1110,23 +1202,7 @@ private fun DmGalleryJobRow(
                 Text(
                     text = "Total on post: ${job.grabTotal}",
                     color = DmMuted,
-                    fontSize = 10.sp,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
-            if (job.phase == GalleryJobProgress.Phase.DOWNLOADING ||
-                job.phase == GalleryJobProgress.Phase.DONE
-            ) {
-                Text(
-                    text = buildString {
-                        append("${job.downloadCompleted} done")
-                        if (job.downloadRunning > 0) append(" · ${job.downloadRunning} active")
-                        if (job.downloadQueued > 0) append(" · ${job.downloadQueued} queued")
-                        if (job.downloadFailed > 0) append(" · ${job.downloadFailed} failed")
-                        append(" / ${job.downloadTotal} total")
-                    },
-                    color = DmMuted,
-                    fontSize = 10.sp,
+                    fontSize = 12.sp,
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
@@ -1134,7 +1210,7 @@ private fun DmGalleryJobRow(
         if (job.phase == GalleryJobProgress.Phase.DONE ||
             job.phase == GalleryJobProgress.Phase.FAILED
         ) {
-            IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+            IconButton(onClick = onDismiss) {
                 Icon(Icons.Outlined.Close, contentDescription = "Dismiss", tint = DmMuted)
             }
         }
@@ -1143,105 +1219,54 @@ private fun DmGalleryJobRow(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DmDownloadRow(
+internal fun DownloadRow(
     item: DownloadItem,
-    wifiOnly: Boolean,
+    missing: Boolean,
     selectionMode: Boolean,
     selected: Boolean,
-    onToggleSelect: () -> Unit,
-    onLongPress: () -> Unit,
-    onPause: () -> Unit,
-    onResume: () -> Unit,
-    onStart: () -> Unit,
-    onRetry: () -> Unit,
-    onOpen: () -> Unit,
-    onShare: () -> Unit,
-    onOpenFolder: () -> Unit,
-    onRedownload: () -> Unit,
-    onRemove: () -> Unit,
-    onCopyLink: () -> Unit,
-    onRename: () -> Unit,
-    onProperties: () -> Unit,
-    modifier: Modifier = Modifier,
+    onAction: (RowAction, DownloadItem) -> Unit,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
     val finished = item.status == DownloadStatus.COMPLETED
-    val progress = when {
-        item.totalBytes > 0L ->
-            ((item.bytesDownloaded.toDouble() / item.totalBytes.toDouble()) * 100.0)
-                .coerceIn(0.0, 100.0)
-                .roundToInt()
-        finished -> 100
-        else -> 0
-    }
-    val sizeLabel = when {
-        item.totalBytes > 0L -> formatBytesCompact(item.totalBytes)
-        item.bytesDownloaded > 0L -> formatBytesCompact(item.bytesDownloaded)
-        else -> "—"
-    }
-    val canResume = item.bytesDownloaded > 0L ||
-        item.status == DownloadStatus.PAUSED ||
-        item.status == DownloadStatus.RUNNING ||
-        finished
-
-    val animatedProgress by animateFloatAsState(
-        targetValue = (progress / 100f).coerceIn(0f, 1f),
-        animationSpec = motionSpec(Motion.Fast),
-        label = "downloadProgress",
-    )
+    val gone = finished && missing
+    val failed = item.status == DownloadStatus.FAILED
+    val retryable = failed || item.status == DownloadStatus.CANCELLED
 
     Row(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
-            .background(if (finished) DmFinished else DmRow)
+            .background(if (selected) DmRow else Color.Transparent)
             .combinedClickable(
                 onClick = {
                     when {
-                        selectionMode -> onToggleSelect()
-                        finished -> onOpen()
-                        item.status == DownloadStatus.PAUSED -> onResume()
-                        item.status == DownloadStatus.QUEUED -> onStart()
-                        item.status == DownloadStatus.FAILED ||
-                            item.status == DownloadStatus.CANCELLED -> onRetry()
+                        selectionMode -> onAction(RowAction.TOGGLE, item)
+                        finished -> onAction(RowAction.OPEN, item)
+                        item.status == DownloadStatus.PAUSED || item.status == DownloadStatus.QUEUED ->
+                            onAction(RowAction.START, item)
+                        retryable -> onAction(RowAction.RETRY, item)
                     }
                 },
-                onLongClick = onLongPress,
+                onLongClick = { onAction(RowAction.SELECT, item) },
             )
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .heightIn(min = 64.dp)
+            .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (selectionMode) {
             Icon(
                 imageVector = if (selected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
-                contentDescription = null,
+                contentDescription = if (selected) "Selected" else "Not selected",
                 tint = if (selected) DmTabActive else DmMuted,
-                modifier = Modifier
-                    .padding(end = 8.dp)
-                    .size(20.dp)
-                    .clickable(onClick = onToggleSelect),
+                modifier = Modifier.padding(end = 12.dp).size(20.dp),
             )
         }
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(SoftShape)
-                .background(Color.White.copy(alpha = 0.92f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = categoryIcon(item),
-                contentDescription = null,
-                tint = Color.Black,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-        Spacer(Modifier.width(10.dp))
+        DownloadThumb(item, showPicture = finished && !missing)
+        Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = item.fileName,
-                    color = DmText,
-                    fontSize = 13.sp,
+                    color = if (gone) DmMuted else DmText,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1252,134 +1277,131 @@ private fun DmDownloadRow(
                     Icon(
                         imageVector = Icons.Outlined.Unarchive,
                         contentDescription = "Extracted",
-                        tint = DmAccent,
+                        tint = DmMuted,
                         modifier = Modifier.size(14.dp),
                     )
                 }
-                Spacer(Modifier.width(4.dp))
-                Text("(Resume: ", color = DmMuted, fontSize = 11.sp)
-                Text(
-                    text = if (canResume) "Yes" else "No",
-                    color = if (canResume) DmResumeYes else DmError,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(")", color = DmMuted, fontSize = 11.sp)
             }
-            if (!finished && item.status != DownloadStatus.FAILED && item.status != DownloadStatus.CANCELLED) {
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { animatedProgress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(SoftShape),
-                    color = DmProgress,
-                    trackColor = DmProgressTrack,
-                )
-            }
-            Spacer(Modifier.height(5.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "$progress% | $sizeLabel",
-                    color = DmMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-                Text(
-                    text = rightMeta(item),
-                    color = when (item.status) {
-                        DownloadStatus.FAILED, DownloadStatus.CANCELLED -> DmError
-                        else -> DmMuted
-                    },
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 8.dp),
-                )
-            }
+            DownloadBar(item)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = rowStatusText(item, missing),
+                style = Tabular,
+                color = if (failed || gone) DmError else DmMuted,
+                fontSize = 12.sp,
+                maxLines = if (failed) 2 else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
-        Spacer(Modifier.width(4.dp))
-        when (item.status) {
-            DownloadStatus.RUNNING -> {
-                IconButton(onClick = onPause, modifier = Modifier.size(40.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .border(1.2.dp, DmMuted, SoftShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Filled.Pause, "Pause", tint = DmText, modifier = Modifier.size(18.dp))
-                    }
-                }
+        if (selectionMode) {
+            Spacer(Modifier.width(12.dp))
+        } else {
+            when {
+                item.status == DownloadStatus.RUNNING ->
+                    RowButton(Icons.Filled.Pause, "Pause") { onAction(RowAction.PAUSE, item) }
+                item.status == DownloadStatus.PAUSED ->
+                    RowButton(Icons.Filled.PlayArrow, "Resume") { onAction(RowAction.START, item) }
+                item.status == DownloadStatus.QUEUED ->
+                    RowButton(Icons.Filled.PlayArrow, "Start now") { onAction(RowAction.START, item) }
+                retryable -> RowButton(Icons.Outlined.Refresh, "Retry") { onAction(RowAction.RETRY, item) }
+                gone -> RowButton(Icons.Outlined.Refresh, "Redownload") { onAction(RowAction.RETRY, item) }
             }
-            DownloadStatus.PAUSED, DownloadStatus.QUEUED -> {
-                IconButton(
-                    onClick = if (item.status == DownloadStatus.QUEUED) onStart else onResume,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .border(1.2.dp, DmMuted, SoftShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Filled.PlayArrow, "Resume", tint = DmText, modifier = Modifier.size(18.dp))
+            RowMenu(item, missing, onAction)
+        }
+    }
+}
+
+/** The file's own picture once it is saved, otherwise the icon of its type. */
+@Composable
+private fun DownloadThumb(item: DownloadItem, showPicture: Boolean) {
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .clip(SoftShape)
+            .background(SurfaceElevated),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(categoryIcon(item), contentDescription = null, tint = DmMuted, modifier = Modifier.size(22.dp))
+        val uri = item.localUri
+        if (showPicture && uri != null &&
+            (item.category == DownloadCategory.IMAGE || item.category == DownloadCategory.VIDEO)
+        ) {
+            val context = LocalContext.current
+            AsyncImage(
+                model = remember(uri) { gridImageRequest(context, Uri.parse(uri)) },
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DownloadBar(item: DownloadItem) {
+    val running = item.status == DownloadStatus.RUNNING
+    val waiting = item.status == DownloadStatus.PAUSED || item.status == DownloadStatus.QUEUED
+    val fraction = item.progressFraction
+    if (!running && !(waiting && item.bytesDownloaded > 0L && fraction != null)) return
+    val modifier = Modifier
+        .padding(top = 6.dp)
+        .fillMaxWidth()
+        .height(3.dp)
+        .clip(SoftShape)
+    if (fraction == null) {
+        LinearProgressIndicator(modifier = modifier, color = DmProgress, trackColor = DmProgressTrack)
+    } else {
+        val shown by animateFloatAsState(fraction, motionSpec(Motion.Standard), label = "downloadProgress")
+        LinearProgressIndicator(
+            progress = { shown },
+            modifier = modifier,
+            color = if (running) DmProgress else DmMuted,
+            trackColor = DmProgressTrack,
+            gapSize = 0.dp,
+            drawStopIndicator = {},
+        )
+    }
+}
+
+@Composable
+private fun RowButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(icon, label, tint = DmText, modifier = Modifier.size(22.dp))
+    }
+}
+
+@Composable
+private fun RowMenu(item: DownloadItem, missing: Boolean, onAction: (RowAction, DownloadItem) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) {
+            Icon(Icons.Outlined.MoreVert, "More", tint = DmMuted, modifier = Modifier.size(20.dp))
+        }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            modifier = Modifier.background(SurfaceCard),
+        ) {
+            @Composable
+            fun entry(label: String, action: RowAction) =
+                DmMenuItem(label) { open = false; onAction(action, item) }
+
+            when (item.status) {
+                DownloadStatus.COMPLETED -> {
+                    if (!missing) {
+                        entry("Open", RowAction.OPEN)
+                        entry("Share", RowAction.SHARE)
+                        entry("Open Downloads folder", RowAction.FOLDER)
                     }
+                    entry("Redownload", RowAction.RETRY)
                 }
+                DownloadStatus.FAILED, DownloadStatus.CANCELLED -> entry("Retry", RowAction.RETRY)
+                else -> entry("Cancel", RowAction.CANCEL)
             }
-            else -> {
-                Box {
-                    IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(40.dp)) {
-                        Icon(Icons.Outlined.MoreVert, "More", tint = DmMuted)
-                    }
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false },
-                        modifier = Modifier.background(SurfaceCard),
-                    ) {
-                        if (finished) {
-                            DropdownMenuItem(
-                                text = { Text("Open", color = DmText) },
-                                onClick = { menuOpen = false; onOpen() },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Share", color = DmText) },
-                                onClick = { menuOpen = false; onShare() },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Open folder", color = DmText) },
-                                onClick = { menuOpen = false; onOpenFolder() },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("Redownload", color = DmText) },
-                            onClick = { menuOpen = false; onRedownload() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Remove", color = DmText) },
-                            onClick = { menuOpen = false; onRemove() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Copy download link", color = DmText) },
-                            onClick = { menuOpen = false; onCopyLink() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Copy/Move/Rename file(s)", color = DmText) },
-                            onClick = { menuOpen = false; onRename() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Properties", color = DmText) },
-                            onClick = { menuOpen = false; onProperties() },
-                        )
-                    }
-                }
-            }
+            entry("Copy download link", RowAction.COPY_LINK)
+            entry("Rename in list", RowAction.RENAME)
+            entry("Properties", RowAction.PROPERTIES)
+            entry("Remove", RowAction.REMOVE)
         }
     }
 }
@@ -1425,7 +1447,7 @@ private fun PropertiesDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Properties!",
+                    text = "Properties",
                     color = DmText,
                     fontWeight = FontWeight.Bold,
                     fontSize = 18.sp,
@@ -1456,12 +1478,11 @@ private fun PropertiesDialog(
                     onClick = { onOpenUrl(item.url) },
                 )
                 PropRow("Path", path)
-                PropRow("Wifi only", if (wifiOnly) "Yes" else "No")
-                PropRow("Resume", "Yes")
+                PropRow("Wi‑Fi only", if (wifiOnly) "Yes" else "No")
                 PropRow(
                     "Size",
                     if (item.totalBytes > 0L) {
-                        "${formatBytesCompact(item.totalBytes)} (${item.totalBytes} bytes)"
+                        "${DownloadNotifier.formatBytes(item.totalBytes)} (${item.totalBytes} bytes)"
                     } else {
                         "—"
                     },
@@ -1469,12 +1490,12 @@ private fun PropertiesDialog(
                 PropRow(
                     "Finished",
                     if (item.bytesDownloaded > 0L) {
-                        "${formatBytesCompact(item.bytesDownloaded)} (${item.bytesDownloaded} bytes)"
+                        "${DownloadNotifier.formatBytes(item.bytesDownloaded)} (${item.bytesDownloaded} bytes)"
                     } else {
                         "—"
                     },
                 )
-                PropRow("Average speed", formatSpeedDetailed(avgSpeed))
+                PropRow("Average speed", if (avgSpeed > 0L) DownloadNotifier.formatSpeed(avgSpeed) else "—")
                 PropRow("Date added", dateFmt.format(Date(item.createdAt)))
                 PropRow("Active time", formatDuration(activeMs))
                 if (item.status == DownloadStatus.COMPLETED) {
@@ -1486,7 +1507,7 @@ private fun PropertiesDialog(
                 Spacer(Modifier.height(8.dp))
                 Text("Additional information", color = DmMuted, fontSize = 12.sp)
                 Spacer(Modifier.height(4.dp))
-                PropRow("Category", item.category.name)
+                PropRow("Category", item.category.name.lowercase().replaceFirstChar(Char::uppercase))
                 PropRow("MIME", item.mimeType ?: "—")
                 item.checksumSha256?.let { PropRow("SHA-256", it) }
             }
@@ -1496,14 +1517,10 @@ private fun PropertiesDialog(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = onShare) {
-                    Text("SHARE", color = DmAccent, fontWeight = FontWeight.Bold)
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("CLOSE", color = DmAccent, fontWeight = FontWeight.Bold)
-                }
-                TextButton(onClick = onOpen) {
-                    Text("OPEN", color = DmAccent, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onDismiss) { Text("Close", color = DmMuted) }
+                if (item.status == DownloadStatus.COMPLETED) {
+                    TextButton(onClick = onShare) { Text("Share", color = DmAccent) }
+                    TextButton(onClick = onOpen) { Text("Open", color = DmAccent) }
                 }
             }
         }
@@ -1587,68 +1604,6 @@ private fun categoryIcon(item: DownloadItem): ImageVector = when (item.category)
     DownloadCategory.OTHER -> Icons.Outlined.Description
 }
 
-private fun rightMeta(item: DownloadItem): String {
-    val elapsed = formatDuration(max(0L, System.currentTimeMillis() - item.createdAt))
-    return when (item.status) {
-        DownloadStatus.RUNNING -> {
-            val speed = formatSpeedCompact(item.speedBytesPerSec)
-            val eta = etaLabel(item)
-            val active = formatDuration(max(0L, System.currentTimeMillis() - item.createdAt))
-            if (eta != null) "$speed $active/$eta" else "$speed $active"
-        }
-        DownloadStatus.PAUSED -> "Paused ${formatDuration(max(0L, item.updatedAt - item.createdAt))}"
-        DownloadStatus.QUEUED ->
-            if (item.scheduledAtMs > System.currentTimeMillis()) "Scheduled" else "Waiting…"
-        DownloadStatus.COMPLETED ->
-            "Completed ${formatDuration(max(0L, item.updatedAt - item.createdAt))}"
-        DownloadStatus.FAILED -> item.errorMessage?.take(28) ?: "Failed"
-        DownloadStatus.CANCELLED -> "Cancelled"
-    }
-}
-
-private fun etaLabel(item: DownloadItem): String? {
-    if (item.totalBytes <= 0L || item.speedBytesPerSec <= 0L) return null
-    val left = item.totalBytes - item.bytesDownloaded
-    if (left <= 0L) return null
-    val ms = (left * 1000L) / item.speedBytesPerSec
-    return formatDuration(ms)
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes < 0L) return "—"
-    if (bytes < 1024L) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024.0) return "${kb.roundToInt()} KB"
-    val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format("%.1f MB", mb)
-    return String.format("%.2f GB", mb / 1024.0)
-}
-
-private fun formatBytesCompact(bytes: Long): String {
-    if (bytes < 0L) return "—"
-    if (bytes < 1024L) return "${bytes}B"
-    val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format("%.0fKB", kb)
-    val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format("%.2fMB", mb)
-    return String.format("%.2fGB", mb / 1024.0)
-}
-
-private fun formatSpeedCompact(bytesPerSec: Long): String {
-    if (bytesPerSec <= 0L) return "0B/s"
-    return "${formatBytesCompact(bytesPerSec)}/s"
-}
-
-private fun formatSpeedDetailed(bytesPerSec: Long): String {
-    if (bytesPerSec <= 0L) return "—"
-    val kb = bytesPerSec / 1024.0
-    return if (kb < 1024.0) {
-        String.format("%.2fKB/s", kb)
-    } else {
-        String.format("%.2fMB/s", kb / 1024.0)
-    }
-}
-
 private fun formatDuration(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
     val h = totalSec / 3600L
@@ -1708,8 +1663,12 @@ private fun shareDownload(context: Context, item: DownloadItem) {
     context.startActivity(Intent.createChooser(intent, "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-private fun openContainingFolder(context: Context, item: DownloadItem) {
-    if (!openDownload(context, item)) {
-        Toast.makeText(context, "Open the Downloads/VGallery folder in Files", Toast.LENGTH_LONG).show()
+private fun openDownloadsFolder(context: Context) {
+    try {
+        context.startActivity(
+            Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (_: Exception) {
+        Toast.makeText(context, "Open the Download/VGallery folder in Files", Toast.LENGTH_LONG).show()
     }
 }

@@ -43,6 +43,9 @@ object MediaGrabber {
 
     fun sniffNetwork(tabId: String, url: String?, mimeType: String? = null): GrabbedMedia? {
         if (tabId.isBlank() || url.isNullOrBlank()) return null
+        // Only MEGA links are kept ([isGrabbable]). Every request of a page comes through here,
+        // so the rest leave before the patterns below.
+        if (!url.contains("mega.", ignoreCase = true)) return null
         if (url.startsWith("blob:", true) || url.startsWith("data:", true) ||
             url.startsWith("javascript:", true)
         ) {

@@ -29,39 +29,6 @@ class DownloadStore @Inject constructor(
         writeQueueFile(items)
     }
 
-    suspend fun update(
-        id: String,
-        transform: (DownloadItem) -> DownloadItem,
-    ): List<DownloadItem> = mutex.withLock {
-        val updated = readQueueFile().map { if (it.id == id) transform(it) else it }
-        writeQueueFile(updated)
-        updated
-    }
-
-    suspend fun replace(id: String, item: DownloadItem): List<DownloadItem> = mutex.withLock {
-        val updated = readQueueFile().map { if (it.id == id) item else it }
-        writeQueueFile(updated)
-        updated
-    }
-
-    suspend fun append(item: DownloadItem): List<DownloadItem> = mutex.withLock {
-        val updated = readQueueFile() + item
-        writeQueueFile(updated)
-        updated
-    }
-
-    suspend fun remove(id: String): List<DownloadItem> = mutex.withLock {
-        val updated = readQueueFile().filterNot { it.id == id }
-        writeQueueFile(updated)
-        updated
-    }
-
-    suspend fun removeAll(predicate: (DownloadItem) -> Boolean): List<DownloadItem> = mutex.withLock {
-        val updated = readQueueFile().filterNot(predicate)
-        writeQueueFile(updated)
-        updated
-    }
-
     private fun readQueueFile(): List<DownloadItem> {
         val atomic = AtomicFile(queueFile)
         val bytes = try {

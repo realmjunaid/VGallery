@@ -6,11 +6,15 @@ import {
   downloadsFolder,
   downloadsList,
   downloadsMarkExtracted,
+  downloadsMissing,
   downloadsPause,
+  downloadsPauseAll,
   downloadsRemove,
   downloadsRename,
   downloadsResume,
+  downloadsResumeAll,
   downloadsRetry,
+  downloadsRetryFailed,
   downloadsSchedule,
   downloadsSetSpeedLimit,
   downloadsStart,
@@ -22,8 +26,8 @@ import {
   type DownloadItem,
   type DownloadPrefs,
 } from "../lib/api";
-import { askDialog, animateOut, clear, enterNow, enterOnce, h, hasOverlay, iconButton, openSheet, toast } from "../lib/dom";
-import { formatBytes } from "../lib/format";
+import { askDialog, animateOut, enterNow, enterOnce, h, hasOverlay, iconButton, openSheet, toast } from "../lib/dom";
+import { formatBytes, naturalCompare } from "../lib/format";
 import { icon, type IconName } from "../lib/icons";
 
 type Filter = "all" | "active" | "scheduled" | "completed" | "failed";
@@ -78,6 +82,48 @@ interface EnqueueResult {
 
 export interface DownloadsContext {
   onOpenBrowser?: (url: string) => void;
+}
+
+type SortKey = "added" | "name" | "size";
+
+interface Sort {
+  key: SortKey;
+  desc: boolean;
+}
+
+const NEWEST: Sort = { key: "added", desc: true };
+const SORT_KEY = "vgallery.downloads.sort.v1";
+
+function loadSort(): Sort {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SORT_KEY) || "null") as Partial<Sort> | null;
+    if (raw && (raw.key === "added" || raw.key === "name" || raw.key === "size")) {
+      return { key: raw.key, desc: raw.desc === true };
+    }
+  } catch {
+    /* a damaged value falls back to newest first */
+  }
+  return NEWEST;
+}
+
+/** The order after a click on a column: its natural direction, the reverse, then newest first again. */
+function nextSort(current: Sort, key: SortKey): Sort {
+  const first = key !== "name";
+  if (current.key !== key) return { key, desc: first };
+  if (current.desc === first) return { key, desc: !first };
+  return NEWEST;
+}
+
+function compareItems(sort: Sort): (a: DownloadItem, b: DownloadItem) => number {
+  const size = (item: DownloadItem) => Math.max(item.totalBytes || 0, item.bytesDownloaded || 0);
+  const newest = (a: DownloadItem, b: DownloadItem) => b.createdAt - a.createdAt || naturalCompare(b.id, a.id);
+  return (a, b) => {
+    const order =
+      sort.key === "name" ? naturalCompare(a.fileName, b.fileName)
+      : sort.key === "size" ? size(a) - size(b)
+      : -newest(a, b);
+    return (sort.desc ? -order : order) || newest(a, b);
+  };
 }
 
 const MAGNET_TOAST = "Torrent / magnet links are not supported";
@@ -246,8 +292,19 @@ function formatBytesExact(bytes: number): string {
   return `${formatBytes(bytes)} (${Math.round(bytes)} bytes)`;
 }
 
+/** yt-dlp is still reading the page: nothing has arrived yet. */
+function isPreparing(item: DownloadItem): boolean {
+  return item.status === "RUNNING" && Boolean(item.format) && !item.bytesDownloaded;
+}
+
+/** Running with no known size, so a percentage would be made up. */
+function indeterminate(item: DownloadItem): boolean {
+  return item.status === "RUNNING" && (isPreparing(item) || (item.totalBytes || 0) <= 0);
+}
+
 function progressPct(item: DownloadItem): number {
   if (item.status === "COMPLETED") return 100;
+  if (indeterminate(item)) return 0;
   const total = item.totalBytes || 0;
   const done = item.bytesDownloaded || 0;
   if (total <= 0) return 0;
@@ -257,8 +314,9 @@ function progressPct(item: DownloadItem): number {
 function sizeCell(item: DownloadItem): string {
   const done = item.bytesDownloaded || 0;
   const total = item.totalBytes || 0;
+  if (item.status === "COMPLETED" && (total > 0 || done > 0)) return formatBytes(Math.max(total, done));
   if (total > 0) return `${formatBytes(done)} / ${formatBytes(total)}`;
-  if (done > 0) return `${formatBytes(done)} / -`;
+  if (done > 0) return formatBytes(done);
   return "-";
 }
 
@@ -267,12 +325,13 @@ function formatEta(ms: number): string {
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
-  if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m ${seconds}s`;
   return `${seconds}s`;
 }
 
 function etaText(item: DownloadItem): string {
+  if (item.status !== "RUNNING") return "";
   const total = item.totalBytes || 0;
   const speed = item.speedBytesPerSec || 0;
   const done = item.bytesDownloaded || 0;
@@ -285,6 +344,23 @@ function etaText(item: DownloadItem): string {
 function speedCell(item: DownloadItem): string {
   if (item.status !== "RUNNING" || item.speedBytesPerSec <= 0) return "-";
   return formatSpeed(item.speedBytesPerSec);
+}
+
+/** "2 active · 4.1 MB/s · 3m 20s left", or nothing while idle. */
+function summaryText(items: DownloadItem[]): string {
+  const running = items.filter((item) => item.status === "RUNNING");
+  if (running.length === 0) return "";
+  const speed = running.reduce((sum, item) => sum + (item.speedBytesPerSec || 0), 0);
+  const parts = [`${running.length} active`];
+  if (speed > 0) {
+    parts.push(formatSpeed(speed));
+    // One unknown size makes any total a guess, so leave the time out.
+    if (!running.some(indeterminate)) {
+      const left = running.reduce((sum, item) => sum + Math.max(0, item.totalBytes - item.bytesDownloaded), 0);
+      if (left > 0) parts.push(`${formatEta((left * 1000) / speed)} left`);
+    }
+  }
+  return parts.join(" · ");
 }
 
 function formatModified(ms: number): string {
@@ -300,27 +376,28 @@ function formatModified(ms: number): string {
   });
 }
 
-function snippet(message: string | undefined): string {
-  const text = (message || "").replace(/\s+/g, " ").trim();
-  if (!text) return "";
-  return text.length > 48 ? `${text.slice(0, 45)}…` : text;
-}
-
 interface StatusInfo {
   label: string;
   tone: string;
 }
 
-function statusInfo(item: DownloadItem): StatusInfo {
+function statusInfo(item: DownloadItem, missing: boolean): StatusInfo {
   if (isScheduled(item)) return { label: "Scheduled", tone: "scheduled" };
   switch (item.status) {
-    case "RUNNING": return { label: "Downloading", tone: "running" };
+    case "RUNNING": return { label: isPreparing(item) ? "Preparing…" : "Downloading", tone: "running" };
     case "QUEUED": return { label: "Queued", tone: "queued" };
     case "PAUSED": return { label: "Paused", tone: "paused" };
-    case "COMPLETED": return { label: "Completed", tone: "completed" };
+    case "COMPLETED": return missing ? { label: "Missing", tone: "failed" } : { label: "Completed", tone: "completed" };
     case "FAILED": return { label: "Failed", tone: "failed" };
     case "CANCELLED": return { label: "Cancelled", tone: "cancelled" };
   }
+}
+
+/** The line under the name. Only a failure or a missing file needs one. */
+function problemText(item: DownloadItem, missing: boolean): string {
+  if (missing) return "The file was moved or deleted.";
+  if (item.status !== "FAILED") return "";
+  return (item.errorMessage || "").replace(/\s+/g, " ").trim() || "The download failed.";
 }
 
 function activeMs(item: DownloadItem): number {
@@ -340,7 +417,8 @@ function nextSpeed(kbps: number): number {
   return 0;
 }
 
-function emptyTitle(filter: Filter, type: TypeFilter): string {
+function emptyTitle(filter: Filter, type: TypeFilter, query: string): string {
+  if (query) return "No matches";
   if (type !== "any") return `No ${typeLabel(type).toLowerCase()} downloads`;
   if (filter === "active") return "Nothing active";
   if (filter === "scheduled") return "Nothing scheduled";
@@ -463,28 +541,47 @@ function checksumFrom(result: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+/** A row that stays on screen between updates; `patch` refreshes only its changing cells. */
+interface LiveRow {
+  el: HTMLElement;
+  /** Everything that needs a new element when it changes. */
+  sig: string;
+  patch: () => void;
+}
+
+const FOCUSABLE = "button, input, a[href]";
+
+function setText(el: HTMLElement, text: string): void {
+  if (el.textContent !== text) el.textContent = text;
+}
+
 export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext = {}): Promise<() => void> {
   let items: DownloadItem[] = [];
   let prefs: DownloadPrefs = { speedLimitKbps: 0 };
   let filter: Filter = "all";
   let typeFilter: TypeFilter = "any";
+  let query = "";
+  let sort = loadSort();
   let folder = "";
   let pollTimer = 0;
   let disposed = false;
   let fabOpen = false;
   let headerMenu = false;
   let rowMenuId: string | null = null;
-  let listScroll = 0;
-  let lockingScroll = false;
   let suppressClick = false;
   let loaded = false;
   /** True for the paint right after the FAB opens, so its speed items animate once. */
   let fabFresh = false;
   /** Pause repaints for the few frames an exit animation plays. */
   let holdPaint = false;
-  /** True for the paint that follows opening a menu, so it animates once. */
-  let menuFresh = false;
-  /** Last painted progress per row, so each repaint glides instead of jumping. */
+  /** Rows whose numbers moved since the last frame. */
+  const movedRows = new Set<string>();
+  let frame = 0;
+  let paintNeeded = false;
+  let paintedAt = 0;
+  /** Finished rows whose file is no longer on disk. */
+  let missingIds = new Set<string>();
+  /** Last painted progress per row, so a replaced row glides instead of jumping. */
   const lastPct = new Map<string, number>();
   const selectedIds = new Set<string>();
   const galleryJobs = new Map<string, GalleryJob>();
@@ -492,8 +589,54 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   const extractedLocal = new Set<string>();
   const unlisteners: UnlistenFn[] = [];
 
-  const shell = h("div", { class: "downloads-view" });
+  // The frame is built once. paint() swaps only the parts whose content changed,
+  // so scroll, focus, an open menu and the search text survive every update.
+  const searchInput = h("input", {
+    class: "search-input",
+    type: "search",
+    placeholder: "Search downloads",
+    "aria-label": "Search downloads",
+    oninput: () => {
+      query = searchInput.value.trim().toLowerCase();
+      resetView();
+    },
+    onkeydown: (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !searchInput.value) return;
+      event.preventDefault();
+      event.stopPropagation();
+      searchInput.value = "";
+      query = "";
+      resetView();
+    },
+  }) as HTMLInputElement;
+  searchInput.spellcheck = false;
+  const headTitle = h("div", { class: "dl-title" });
+  const headActions = h("div", { class: "dl-head-actions" });
+  const filtersSlot = h("div", { class: "dl-filters", role: "tablist", "aria-label": "Status" });
+  const summary = h("p", { class: "dl-summary" });
+  const railSlot = h("aside", { class: "dl-type-rail", "aria-label": "File type" });
+  const list = h("div", { class: "dl-list" });
+  const selectSlot = h("div", { class: "dl-select-slot" });
+  const fabSlot = h("div");
+  const shell = h(
+    "div",
+    { class: "downloads-view" },
+    selectSlot,
+    h("header", { class: "dl-head" }, headTitle, h("div", { class: "search dl-search" }, icon("search", 15), searchInput), headActions),
+    h(
+      "div",
+      { class: "dl-body" },
+      railSlot,
+      h("div", { class: "dl-main" }, h("div", { class: "dl-bar" }, filtersSlot, summary), list),
+    ),
+    fabSlot,
+  );
   root.append(shell);
+  list.addEventListener("scroll", onListScroll, { passive: true });
+
+  const slotSigs = new Map<HTMLElement, string>();
+  const liveRows = new Map<string, LiveRow>();
+  let menu: { el: HTMLElement; sig: string } | null = null;
 
   function rememberExtracted(list: DownloadItem[]): DownloadItem[] {
     return list.map((item) => {
@@ -506,12 +649,57 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
 
   function storeItem(next: DownloadItem): void {
     let item = next;
+    if (item.status !== "COMPLETED") missingIds.delete(item.id);
     if (item.extracted) extractedLocal.add(item.id);
     else if (item.extracted === false) extractedLocal.delete(item.id);
     else if (extractedLocal.has(item.id)) item = { ...item, extracted: true };
     const idx = items.findIndex((entry) => entry.id === item.id);
-    if (idx >= 0) items[idx] = item;
-    else items.unshift(item);
+    if (idx < 0) {
+      items.unshift(item);
+      paintNeeded = true;
+      return;
+    }
+    const before = items[idx];
+    items[idx] = item;
+    // A size sort can move the row once its total is known.
+    if (rowSig(before) !== rowSig(item) || before.totalBytes !== item.totalBytes) paintNeeded = true;
+    else movedRows.add(item.id);
+  }
+
+  /** One update per frame, however many events arrived. */
+  function schedulePaint(): void {
+    if (frame || disposed) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (disposed || holdPaint) return;
+      if (paintNeeded) {
+        paint();
+        return;
+      }
+      for (const id of movedRows) liveRows.get(id)?.patch();
+      movedRows.clear();
+      setText(summary, summaryText(items));
+    });
+  }
+
+  function isMissing(item: DownloadItem): boolean {
+    return item.status === "COMPLETED" && missingIds.has(item.id);
+  }
+
+  async function checkMissing(): Promise<void> {
+    try {
+      const next = new Set(await downloadsMissing());
+      if (disposed) return;
+      const same = next.size === missingIds.size && [...next].every((id) => missingIds.has(id));
+      missingIds = next;
+      if (!same) paint();
+    } catch {
+      /* the list still works without the check */
+    }
+  }
+
+  function onWindowFocus(): void {
+    void checkMissing();
   }
 
   function hasActiveJobs(): boolean {
@@ -523,7 +711,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       if (!pollTimer) {
         pollTimer = window.setInterval(() => {
           void refresh({ silent: true });
-        }, 1000);
+        }, 5000); // Events carry the progress; this only repairs a missed one.
       }
     } else if (pollTimer) {
       window.clearInterval(pollTimer);
@@ -537,6 +725,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       if (disposed) return;
       items = rememberExtracted(snap.items);
       prefs = snap.prefs;
+      for (const item of items) if (item.status !== "COMPLETED") missingIds.delete(item.id);
       for (const id of selectedIds) {
         if (!items.some((item) => item.id === id)) selectedIds.delete(id);
       }
@@ -564,8 +753,8 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     return items.filter((item) => {
       if (filter !== "all" && statusGroup(item) !== filter) return false;
       if (typeFilter !== "any" && itemType(item) !== typeFilter) return false;
-      return true;
-    });
+      return !query || (item.fileName || "").toLowerCase().includes(query);
+    }).sort(compareItems(sort));
   }
 
   function counts(): Record<Filter, number> {
@@ -586,6 +775,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   function visibleJobs(): GalleryJob[] {
     if (typeFilter !== "any" && typeFilter !== "images") return [];
     return [...galleryJobs.values()].filter((job) => {
+      if (query && !job.title.toLowerCase().includes(query)) return false;
       if (filter === "all") return true;
       if (filter === "active") return job.phase === "SCANNING" || job.phase === "DOWNLOADING";
       if (filter === "completed") return job.phase === "DONE";
@@ -601,93 +791,182 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     return null;
   }
 
-  function paint(): void {
-    if (disposed || holdPaint) return;
-    const prevList = shell.querySelector(".dl-list");
-    if (prevList) listScroll = prevList.scrollTop;
-    if (rowMenuId && !items.some((item) => item.id === rowMenuId)) rowMenuId = null;
-    clear(shell);
-
-    if (selectedIds.size > 0) shell.append(selectionBar());
-
-    const list = h("div", { class: "dl-list" });
-    const jobs = visibleJobs();
-    const rows = filtered();
-    if (jobs.length === 0 && rows.length === 0) {
-      if (!loaded) {
-        // First fetch is still in flight: shimmer instead of an empty state.
-        for (let i = 0; i < 6; i += 1) {
-          list.append(h("div", { class: "dl-skeleton", style: { animationDelay: `${i * 90}ms` } }));
-        }
-      } else {
-        list.append(
-          h(
-            "div",
-            { class: "empty-state compact dl-empty" },
-            icon("download", 40),
-            h("h2", {}, emptyTitle(filter, typeFilter)),
-            h(
-              "p",
-              {},
-              typeFilter === "any"
-                ? "Use + to add a link, grab a gallery, or import a text file."
-                : "Nothing matches this type filter yet.",
-            ),
-            h(
-              "div",
-              { class: "dl-empty-actions" },
-              h(
-                "button",
-                { class: "btn btn-ghost", type: "button", onclick: () => showAddSheet({ url: "", gallery: false }) },
-                "Add link",
-              ),
-            ),
-          ),
-        );
-      }
-    } else {
-      jobs.forEach((job, index) => list.append(enterOnce(galleryRow(job), `dl-gallery:${job.id}`, index)));
-      if (rows.length > 0) {
-        list.append(tableHead());
-        rows.forEach((item, index) => list.append(enterOnce(downloadRow(item), `dl:${item.id}`, index)));
-      }
+  /** Run a DOM change and put keyboard focus back on the control in the same place. */
+  function keepFocus(box: HTMLElement, change: () => void): void {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !box.contains(active)) {
+      change();
+      return;
     }
-    if (selectedIds.size > 0) {
-      shell.append(list);
-    } else {
-      const main = h("div", { class: "dl-main" }, filterRow(), list);
-      const rail = h("aside", { class: "dl-type-rail", "aria-label": "File type" }, typeFilterRow());
-      shell.append(header(), h("div", { class: "dl-body" }, rail, main));
-    }
-    if (selectedIds.size === 0) shell.append(fabDock());
-
-    if (headerMenu) {
-      const anchor = findAnchor("header");
-      if (anchor) mountMenu(anchor, headerEntries());
-    } else if (rowMenuId) {
-      const item = items.find((entry) => entry.id === rowMenuId);
-      const anchor = findAnchor(rowMenuId);
-      if (item && anchor) mountMenu(anchor, entriesFor(item));
-    }
-
-    lockingScroll = true;
-    list.scrollTop = listScroll;
-    lockingScroll = false;
-    list.addEventListener("scroll", onListScroll, { passive: true });
+    const key = active.closest<HTMLElement>("[data-dl-id]")?.dataset.dlId;
+    const scope = (): HTMLElement | null =>
+      key ? box.querySelector<HTMLElement>(`[data-dl-id="${CSS.escape(key)}"]`) : box;
+    const index = [...(scope()?.querySelectorAll(FOCUSABLE) ?? [])].indexOf(active);
+    change();
+    if (document.activeElement === active) return;
+    scope()?.querySelectorAll<HTMLElement>(FOCUSABLE)[index]?.focus({ preventScroll: true });
   }
 
-  function onListScroll(event: Event): void {
-    const list = event.currentTarget;
-    if (!(list instanceof HTMLElement) || lockingScroll) return;
-    listScroll = list.scrollTop;
+  /** Rebuild one part of the frame, only when what it shows has changed. */
+  function fill(slot: HTMLElement, sig: string, build: () => HTMLElement[]): void {
+    if (slotSigs.get(slot) === sig) return;
+    slotSigs.set(slot, sig);
+    keepFocus(slot, () => slot.replaceChildren(...build()));
+  }
+
+  /** The visible set changed on purpose: start it from the top. */
+  function resetView(): void {
+    rowMenuId = null;
+    paint();
+    list.scrollTop = 0;
+  }
+
+  function paint(): void {
+    if (disposed || holdPaint) return;
+    paintNeeded = false;
+    movedRows.clear();
+    if (rowMenuId && !items.some((item) => item.id === rowMenuId)) rowMenuId = null;
+
+    const selecting = selectedIds.size > 0;
+    const rows = filtered();
+    shell.classList.toggle("is-selecting", selecting);
+    const allOn = rows.length > 0 && rows.every((item) => selectedIds.has(item.id));
+    fill(selectSlot, selecting ? `${selectedIds.size}|${allOn}` : "", () => (selecting ? [selectionBar(allOn)] : []));
+
+    const path = folder || "Download\\VGallery";
+    fill(headTitle, path, () => [h("h2", {}, "Downloads"), h("p", { title: path }, path)]);
+    const can = bulkActions();
+    fill(headActions, [prefs.speedLimitKbps, can.pause, can.resume, can.retry].join("|"), () => headerButtons(can));
+    fill(filtersSlot, `${filter}|${Object.values(counts()).join("|")}`, filterRow);
+    fill(railSlot, typeFilter, () => [typeFilterRow()]);
+    fill(fabSlot, String(fabOpen), () => [fabDock()]);
+    setText(summary, summaryText(items));
+
+    keepFocus(list, () => syncList(visibleJobs(), rows, allOn));
+    syncMenu();
+    paintedAt = performance.now();
+  }
+
+  /** Bring the list in line with the data, reusing every row that is still right. */
+  function syncList(jobs: GalleryJob[], rows: DownloadItem[], allOn: boolean): void {
+    const wanted: HTMLElement[] = [];
+    const seen = new Set<string>();
+    const place = (key: string, sig: string, build: () => Omit<LiveRow, "sig">): void => {
+      seen.add(key);
+      let live = liveRows.get(key);
+      // A row that played its exit but is still listed needs a fresh element.
+      if (!live || live.sig !== sig || live.el.classList.contains("leave")) {
+        live = { ...build(), sig };
+        liveRows.set(key, live);
+      }
+      live.patch();
+      wanted.push(live.el);
+    };
+
+    if (jobs.length === 0 && rows.length === 0) {
+      if (loaded) {
+        place("#empty", `${filter}|${typeFilter}|${query}`, () => ({ el: emptyState(), patch: () => undefined }));
+      } else {
+        // First fetch is still in flight: shimmer instead of an empty state.
+        for (let i = 0; i < 6; i += 1) {
+          place(`#wait${i}`, "", () => ({
+            el: h("div", { class: "dl-skeleton", style: { animationDelay: `${i * 90}ms` } }),
+            patch: () => undefined,
+          }));
+        }
+      }
+    }
+    jobs.forEach((job, index) =>
+      place(`gallery:${job.id}`, [job.phase, job.title, job.local].join("|"), () => {
+        const live = galleryRow(job);
+        enterOnce(live.el, `dl-gallery:${job.id}`, index);
+        return live;
+      }),
+    );
+    if (rows.length > 0) {
+      place("#head", `${sort.key}|${sort.desc}`, tableHead);
+      const all = liveRows.get("#head")?.el.querySelector<HTMLInputElement>(".dl-select-all");
+      if (all) all.checked = allOn;
+    }
+    rows.forEach((item, index) =>
+      place(item.id, rowSig(item), () => {
+        const live = downloadRow(item);
+        enterOnce(live.el, `dl:${item.id}`, index);
+        return live;
+      }),
+    );
+
+    for (const key of [...liveRows.keys()]) if (!seen.has(key)) liveRows.delete(key);
+    const keep = new Set<Node>(wanted);
+    for (const node of [...list.childNodes]) if (!keep.has(node)) node.remove();
+    wanted.forEach((el, index) => {
+      if (list.childNodes[index] !== el) list.insertBefore(el, list.childNodes[index] ?? null);
+    });
+  }
+
+  function emptyState(): HTMLElement {
+    const hint = query
+      ? "No download has that in its name."
+      : typeFilter !== "any"
+        ? "Nothing matches this type filter yet."
+        : filter === "all"
+          ? "Add a link or a gallery album with +, or download from the browser."
+          : "";
+    return h(
+      "div",
+      { class: "empty-state compact dl-empty" },
+      icon("download", 40),
+      h("h2", {}, emptyTitle(filter, typeFilter, query)),
+      hint ? h("p", {}, hint) : null,
+      query
+        ? null
+        : h(
+            "div",
+            { class: "dl-empty-actions" },
+            h(
+              "button",
+              { class: "btn btn-ghost", type: "button", onclick: () => showAddSheet({ url: "", gallery: false }) },
+              "Add link",
+            ),
+          ),
+    );
+  }
+
+  function onListScroll(): void {
     if (!headerMenu && !rowMenuId) return;
+    // The browser shifts the list itself when a row above grows; the menu just follows.
+    if (performance.now() - paintedAt < 150) {
+      syncMenu();
+      return;
+    }
     headerMenu = false;
     rowMenuId = null;
     paint();
   }
 
-  function header(): HTMLElement {
-    const path = folder || "Download\\VGallery";
+  /** Which of the whole-list actions would do something right now. */
+  function bulkActions(): { pause: boolean; resume: boolean; retry: boolean } {
+    return {
+      pause: items.some((item) => item.status === "RUNNING" || (item.status === "QUEUED" && !isScheduled(item))),
+      resume: items.some((item) => item.status === "PAUSED"),
+      retry: items.some((item) => item.status === "FAILED"),
+    };
+  }
+
+  async function bulk(action: () => Promise<number>, done: (count: number) => string): Promise<void> {
+    try {
+      toast(done(await action()));
+      await refresh();
+    } catch (error) {
+      toast(errorText(error), "error");
+    }
+  }
+
+  const pauseAll = () => void bulk(downloadsPauseAll, (n) => `Paused ${n}`);
+  const resumeAll = () => void bulk(downloadsResumeAll, (n) => `Resumed ${n}`);
+  const retryFailed = () => void bulk(downloadsRetryFailed, (n) => `Retrying ${n}`);
+
+  function headerButtons(can: ReturnType<typeof bulkActions>): HTMLElement[] {
     const action = (name: IconName, label: string, onClick: () => void): HTMLButtonElement =>
       iconButton(
         name,
@@ -698,49 +977,42 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         },
         "dl-head-btn",
       );
-    return h(
-      "header",
-      { class: "dl-head" },
-      h("div", { class: "dl-title" }, h("h2", {}, "Downloads"), h("p", { title: path }, path)),
+    return [
+      ...(can.pause ? [action("pause", "Pause all", pauseAll)] : []),
+      ...(can.resume ? [action("play", "Resume all", resumeAll)] : []),
+      ...(can.retry ? [action("refresh", "Retry failed", retryFailed)] : []),
+      action("plus", "Add link", () => showAddSheet({ url: "", gallery: false })),
+      action("share", "From clipboard", () => void fromClipboard()),
+      action("photos", "Gallery album", () => showAddSheet({ url: "", gallery: true })),
+      action("clock", `Speed limit: ${speedLabel(prefs)}`, () => void cycleSpeed()),
+      action("check", "Clear finished", () => void clearFinished()),
       h(
         "div",
-        { class: "dl-head-actions" },
-        action("plus", "Add link", () => showAddSheet({ url: "", gallery: false })),
-        action("share", "From clipboard", () => void fromClipboard()),
-        action("photos", "Gallery album", () => showAddSheet({ url: "", gallery: true })),
-        action("clock", `Speed limit: ${speedLabel(prefs)}`, () => void cycleSpeed()),
-        action("check", "Clear finished", () => void clearFinished()),
-        h(
-          "div",
-          { class: "dl-more-anchor", dataset: { menuAnchor: "header" } },
-          iconButton(
-            "more",
-            "Download options",
-            (event) => {
-              event.stopPropagation();
-              rowMenuId = null;
-              headerMenu = !headerMenu;
-              menuFresh = headerMenu;
-              paint();
-            },
-            "dl-head-menu-btn",
-          ),
+        { class: "dl-more-anchor", dataset: { menuAnchor: "header" } },
+        iconButton(
+          "more",
+          "Download options",
+          (event) => {
+            event.stopPropagation();
+            rowMenuId = null;
+            headerMenu = !headerMenu;
+            paint();
+          },
+          "dl-head-menu-btn",
         ),
       ),
-    );
+    ];
   }
 
-  function filterRow(): HTMLElement {
+  function filterRow(): HTMLElement[] {
     const c = counts();
-    return h(
-      "div",
-      { class: "dl-filters", role: "tablist", "aria-label": "Status" },
+    return [
       filterBtn("all", "All", c.all),
       filterBtn("active", "Active", c.active),
       filterBtn("scheduled", "Scheduled", c.scheduled),
       filterBtn("completed", "Completed", c.completed),
       filterBtn("failed", "Failed", c.failed),
-    );
+    ];
   }
 
   function typeFilterRow(): HTMLElement {
@@ -767,8 +1039,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
             "aria-pressed": typeFilter === type ? "true" : "false",
             onclick: () => {
               typeFilter = type;
-              rowMenuId = null;
-              paint();
+              resetView();
             },
           },
           typeLabel(type),
@@ -787,8 +1058,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         "aria-pressed": filter === id ? "true" : "false",
         onclick: () => {
           filter = id;
-          rowMenuId = null;
-          paint();
+          resetView();
         },
       },
       label,
@@ -796,9 +1066,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     );
   }
 
-  function selectionBar(): HTMLElement {
-    const visible = filtered();
-    const allOn = visible.length > 0 && visible.every((item) => selectedIds.has(item.id));
+  function selectionBar(allOn: boolean): HTMLElement {
     return h(
       "div",
       { class: "dl-select-bar" },
@@ -832,10 +1100,27 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     paint();
   }
 
-  function tableHead(): HTMLElement {
-    const visible = filtered();
-    const allOn = visible.length > 0 && visible.every((item) => selectedIds.has(item.id));
-    return h(
+  function tableHead(): Omit<LiveRow, "sig"> {
+    const head = (key: SortKey, label: string, column: string): HTMLElement => {
+      const on = sort.key === key;
+      return h(
+        "button",
+        {
+          class: `dl-cell dl-sort ${column} ${on ? "active" : ""}`.trim(),
+          type: "button",
+          title: `Sort by ${label.toLowerCase()}`,
+          "aria-label": `Sort by ${label.toLowerCase()}${on ? (sort.desc ? ", descending" : ", ascending") : ""}`,
+          onclick: () => {
+            sort = nextSort(sort, key);
+            localStorage.setItem(SORT_KEY, JSON.stringify(sort));
+            resetView();
+          },
+        },
+        label,
+        on ? h("span", { "aria-hidden": "true" }, sort.desc ? "↓" : "↑") : null,
+      );
+    };
+    const el = h(
       "div",
       { class: "dl-table-head" },
       h(
@@ -844,75 +1129,81 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         h("input", {
           class: "dl-select dl-select-all",
           type: "checkbox",
-          checked: allOn ? true : undefined,
-          "aria-label": allOn ? "Clear selection" : "Select all",
+          "aria-label": "Select all",
           onchange: () => selectAllVisible(),
         }),
       ),
-      h("span", { class: "dl-cell dl-col-name" }, "Name"),
+      head("name", "Name", "dl-col-name"),
       h("span", { class: "dl-cell dl-col-type" }, "Type"),
-      h("span", { class: "dl-cell dl-col-size" }, "Size"),
+      head("size", "Size", "dl-col-size"),
       h("span", { class: "dl-cell dl-col-progress" }, "Progress"),
       h("span", { class: "dl-cell dl-col-speed" }, "Speed"),
-      h("span", { class: "dl-cell dl-col-eta" }, "ETA"),
+      h("span", { class: "dl-cell dl-col-eta" }, "Time left"),
       h("span", { class: "dl-cell dl-col-status" }, "Status"),
-      h("span", { class: "dl-cell dl-col-modified" }, "Modified"),
+      head("added", "Added", "dl-col-modified"),
       h("span", { class: "dl-cell dl-col-actions", "aria-hidden": "true" }),
     );
+    return { el, patch: () => undefined };
   }
 
-  /**
-   * A progress fill that starts at the last painted width and eases to the new
-   * one. Rows are rebuilt on every poll, so a plain width transition on a new
-   * element would never run; seeding the old width makes each repaint glide.
-   */
-  function progressFill(key: string, pct: number, extraClass = ""): HTMLElement {
+  /** A progress fill that starts at the last painted width, so a replaced row glides on. */
+  function progressFill(key: string, extraClass = ""): { el: HTMLElement; set: (pct: number) => void } {
+    const el = h("div", { class: `dl-progress-fill ${extraClass}`.trim() });
     const previous = lastPct.get(key);
-    lastPct.set(key, pct);
-    const fill = h("div", { class: `dl-progress-fill ${extraClass}`.trim() });
-    fill.style.width = `${previous ?? pct}%`;
-    if (previous !== undefined && previous !== pct) {
-      requestAnimationFrame(() => {
-        fill.style.width = `${pct}%`;
-      });
-    }
-    return fill;
+    if (previous !== undefined) el.style.width = `${previous}%`;
+    const set = (pct: number): void => {
+      if (lastPct.get(key) === pct && el.style.width === `${pct}%`) return;
+      lastPct.set(key, pct);
+      // A new element must be drawn at its old width once for the change to ease.
+      if (previous !== undefined && !el.isConnected) requestAnimationFrame(() => (el.style.width = `${lastPct.get(key)}%`));
+      else el.style.width = `${pct}%`;
+    };
+    return { el, set };
   }
 
-  function downloadRow(item: DownloadItem): HTMLElement {
-    const pct = progressPct(item);
-    const name = item.fileName || "download";
-    const category = item.category || "OTHER";
-    const ext = fileExtension(item.fileName);
+  /** What a row shows besides its moving numbers. A change here replaces the row. */
+  function rowSig(item: DownloadItem): string {
+    const missing = isMissing(item);
+    return [
+      item.status,
+      statusInfo(item, missing).label,
+      item.fileName,
+      item.category,
+      item.extracted === true,
+      problemText(item, missing),
+    ].join("|");
+  }
+
+  function downloadRow(seed: DownloadItem): Omit<LiveRow, "sig"> {
+    const id = seed.id;
+    // Handlers outlive this data, so they always look up the current row.
+    const live = (): DownloadItem => items.find((entry) => entry.id === id) ?? seed;
+    const name = seed.fileName || "download";
+    const category = seed.category || "OTHER";
+    const ext = fileExtension(seed.fileName);
     const typeText = ext ? ext.toUpperCase() : categoryLabel(category).toUpperCase();
-    const status = statusInfo(item);
-    const error = item.errorMessage ? snippet(item.errorMessage) : "";
-    const canResume =
-      item.bytesDownloaded > 0 ||
-      item.status === "PAUSED" ||
-      item.status === "RUNNING" ||
-      item.status === "COMPLETED";
+    const missing = isMissing(seed);
+    const status = statusInfo(seed, missing);
+    const problem = problemText(seed, missing);
+    const check = h("input", {
+      class: "dl-select",
+      type: "checkbox",
+      "aria-label": `Select ${name}`,
+      onclick: (event: Event) => {
+        event.stopPropagation();
+        toggleSelect(id);
+      },
+    }) as HTMLInputElement;
+    const bar = progressFill(`dl:${id}`);
+    const track = h("div", { class: "dl-progress-track" }, bar.el);
+    const pctText = h("span", { class: "dl-progress-pct" });
+    const size = h("span", { class: "dl-cell dl-col-size" });
+    const speed = h("span", { class: "dl-cell dl-col-speed" });
+    const eta = h("span", { class: "dl-cell dl-col-eta" });
     const row = h(
       "article",
-      {
-        class: `dl-row status-${item.status.toLowerCase()} ${selectedIds.has(item.id) ? "is-selected" : ""}`.trim(),
-        title: `Resume: ${canResume ? "Yes" : "No"}`,
-        dataset: { dlId: item.id },
-      },
-      h(
-        "div",
-        { class: "dl-cell dl-col-check" },
-        h("input", {
-          class: "dl-select",
-          type: "checkbox",
-          checked: selectedIds.has(item.id) ? true : undefined,
-          "aria-label": `Select ${name}`,
-          onclick: (event: Event) => {
-            event.stopPropagation();
-            toggleSelect(item.id);
-          },
-        }),
-      ),
+      { class: `dl-row status-${missing ? "missing" : seed.status.toLowerCase()}`, dataset: { dlId: id } },
+      h("div", { class: "dl-cell dl-col-check" }, check),
       h(
         "div",
         { class: "dl-cell dl-col-name" },
@@ -922,34 +1213,15 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
           icon(categoryIcon(category), 15),
         ),
         h("strong", { class: "dl-name", title: name }, name),
-        item.extracted
-          ? enterOnce(
-              h("span", { class: "dl-extracted", title: "Extracted" }, "Extracted"),
-              `extracted:${item.id}`,
-            )
+        seed.extracted
+          ? enterOnce(h("span", { class: "dl-extracted", title: "Extracted" }, "Extracted"), `extracted:${id}`)
           : null,
       ),
       h("span", { class: "dl-cell dl-col-type" }, h("span", { class: "dl-type-chip" }, typeText)),
-      h("span", { class: "dl-cell dl-col-size" }, sizeCell(item)),
-      h(
-        "div",
-        { class: "dl-cell dl-col-progress" },
-        h(
-          "div",
-          { class: "dl-progress-track" },
-          progressFill(`dl:${item.id}`, pct),
-        ),
-        h("span", { class: "dl-progress-pct" }, `${pct}%`),
-      ),
-      h(
-        "span",
-        { class: "dl-cell dl-col-speed" },
-        item.status === "RUNNING" && item.speedBytesPerSec > 0
-          ? h("span", { class: "dl-speed-arrow", "aria-hidden": "true" }, "↓")
-          : null,
-        speedCell(item),
-      ),
-      h("span", { class: "dl-cell dl-col-eta" }, etaText(item) || "-"),
+      size,
+      h("div", { class: "dl-cell dl-col-progress" }, track, pctText),
+      speed,
+      eta,
       h(
         "div",
         { class: "dl-cell dl-col-status" },
@@ -959,39 +1231,56 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
           h("span", { class: `dl-status-dot tone-${status.tone}`, "aria-hidden": "true" }),
           status.label,
         ),
-        error ? h("span", { class: "dl-status-error", title: item.errorMessage }, error) : null,
       ),
-      h("span", { class: "dl-cell dl-col-modified" }, formatModified(item.updatedAt)),
+      h("span", { class: "dl-cell dl-col-modified" }, formatModified(seed.createdAt)),
       h(
         "div",
         { class: "dl-cell dl-col-actions" },
-        transportFor(item),
+        transportFor(seed, missing, live),
         h(
           "div",
-          { class: "dl-more-anchor", dataset: { menuAnchor: item.id } },
+          { class: "dl-more-anchor", dataset: { menuAnchor: id } },
           iconButton(
             "more",
             "More",
             (event) => {
               event.stopPropagation();
               headerMenu = false;
-              rowMenuId = rowMenuId === item.id ? null : item.id;
-              menuFresh = rowMenuId !== null;
+              rowMenuId = rowMenuId === id ? null : id;
               paint();
             },
             "dl-more-btn",
           ),
         ),
       ),
+      problem ? h("p", { class: "dl-status-error", title: problem }, problem) : null,
     );
-    bindRow(row, item);
-    return row;
+    bindRow(row, id, live);
+    const patch = (): void => {
+      const item = live();
+      const selected = selectedIds.has(id);
+      row.classList.toggle("is-selected", selected);
+      if (check.checked !== selected) check.checked = selected;
+      const unknown = indeterminate(item);
+      const pct = progressPct(item);
+      track.classList.toggle("is-indeterminate", unknown);
+      bar.set(pct);
+      setText(pctText, unknown ? "" : `${pct}%`);
+      setText(size, sizeCell(item));
+      setText(speed, speedCell(item));
+      setText(eta, etaText(item) || "-");
+    };
+    return { el: row, patch };
   }
 
-  function transportFor(item: DownloadItem): HTMLButtonElement | null {
-    if (item.status === "RUNNING") return transportButton("pause", "Pause", () => void pauseItem(item));
-    if (item.status === "PAUSED") return transportButton("play", "Resume", () => void resumeItem(item));
-    if (item.status === "QUEUED") return transportButton("play", "Start", () => void startItem(item));
+  function transportFor(item: DownloadItem, missing: boolean, live: () => DownloadItem): HTMLButtonElement | null {
+    if (item.status === "RUNNING") return transportButton("pause", "Pause", () => void pauseItem(live()));
+    if (item.status === "PAUSED") return transportButton("play", "Resume", () => void resumeItem(live()));
+    if (item.status === "QUEUED") return transportButton("play", "Start", () => void startItem(live()));
+    if (item.status === "FAILED" || item.status === "CANCELLED") {
+      return transportButton("refresh", "Retry", () => void retryItem(live()));
+    }
+    if (missing) return transportButton("refresh", "Redownload", () => void retryItem(live()));
     return null;
   }
 
@@ -1012,7 +1301,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     );
   }
 
-  function bindRow(row: HTMLElement, item: DownloadItem): void {
+  function bindRow(row: HTMLElement, id: string, live: () => DownloadItem): void {
     let timer = 0;
     let startX = 0;
     let startY = 0;
@@ -1030,7 +1319,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       timer = window.setTimeout(() => {
         timer = 0;
         suppressClick = true;
-        selectedIds.add(item.id);
+        selectedIds.add(id);
         paint();
         window.setTimeout(() => {
           suppressClick = false;
@@ -1053,18 +1342,19 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       const target = eventElement(event);
       if (target?.closest("button, input, a, .dl-menu")) return;
       if (selectedIds.size > 0) {
-        toggleSelect(item.id);
+        toggleSelect(id);
         return;
       }
-      void activate(item);
+      void activate(live());
     });
   }
 
-  function galleryRow(job: GalleryJob): HTMLElement {
-    const pct = galleryFraction(job);
+  function galleryRow(job: GalleryJob): Omit<LiveRow, "sig"> {
     const failed = job.phase === "FAILED";
     const canDismiss = job.phase === "DONE" || job.phase === "FAILED" || job.local;
-    return h(
+    const bar = progressFill(`dl-gallery:${job.id}`, failed ? "is-error" : "");
+    const status = h("p", { class: `dl-gallery-status ${failed ? "is-error" : ""}`.trim() });
+    const el = h(
       "article",
       { class: `dl-row dl-gallery phase-${job.phase.toLowerCase()}`, dataset: { dlId: `gallery:${job.id}` } },
       h("div", { class: "dl-gallery-icon", title: "Gallery" }, icon("photos", 18)),
@@ -1077,16 +1367,8 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
           h("strong", { class: "dl-name", title: job.title }, job.title),
           h("span", { class: "dl-gallery-phase" }, galleryPhaseLabel(job.phase)),
         ),
-        h(
-          "div",
-          { class: "dl-progress-track" },
-          progressFill(`dl-gallery:${job.id}`, pct, failed ? "is-error" : ""),
-        ),
-        h(
-          "p",
-          { class: `dl-gallery-status ${failed ? "is-error" : ""}`.trim() },
-          galleryStatusLine(job),
-        ),
+        h("div", { class: "dl-progress-track" }, bar.el),
+        status,
       ),
       canDismiss
         ? iconButton("close", "Dismiss", (event) => {
@@ -1095,6 +1377,12 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
           })
         : null,
     );
+    const patch = (): void => {
+      const now = galleryJobs.get(job.id) ?? job;
+      bar.set(galleryFraction(now));
+      setText(status, galleryStatusLine(now));
+    };
+    return { el, patch };
   }
 
   function fabDock(): HTMLElement {
@@ -1149,8 +1437,29 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     );
   }
 
-  function mountMenu(anchor: HTMLElement, entries: MenuEntry[]): void {
-    const menu = h(
+  /** Show, keep or close the menu. An open one stays put while its row keeps updating. */
+  function syncMenu(): void {
+    const item = rowMenuId ? items.find((entry) => entry.id === rowMenuId) : undefined;
+    const anchor = headerMenu ? findAnchor("header") : item ? findAnchor(item.id) : null;
+    if (!anchor) {
+      menu?.el.remove();
+      menu = null;
+      return;
+    }
+    const entries = headerMenu ? headerEntries() : item ? entriesFor(item) : [];
+    const sig = `${headerMenu ? "header" : item?.id}|${entries.map((entry) => entry.label).join("|")}`;
+    if (menu?.sig !== sig) {
+      const fresh = !menu;
+      menu?.el.remove();
+      menu = { el: buildMenu(entries), sig };
+      if (fresh) menu.el.classList.add("menu-in");
+      shell.append(menu.el);
+    }
+    placeMenu(menu.el, anchor);
+  }
+
+  function buildMenu(entries: MenuEntry[]): HTMLElement {
+    return h(
       "div",
       { class: "dl-menu", role: "menu" },
       ...entries.map((entry) =>
@@ -1173,9 +1482,12 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         ),
       ),
     );
-    shell.append(menu);
+  }
+
+  function placeMenu(el: HTMLElement, anchor: HTMLElement): void {
     const anchorRect = anchor.getBoundingClientRect();
-    const menuRect = menu.getBoundingClientRect();
+    // Offsets, not the rect: the opening animation scales the rect.
+    const menuRect = { width: el.offsetWidth, height: el.offsetHeight };
     const margin = 8;
     let top = anchorRect.bottom + 6;
     if (top + menuRect.height > window.innerHeight - margin) {
@@ -1183,16 +1495,18 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
     }
     let left = anchorRect.right - menuRect.width;
     left = Math.max(margin, Math.min(left, window.innerWidth - menuRect.width - margin));
-    menu.style.top = `${top}px`;
-    menu.style.left = `${left}px`;
-    if (menuFresh) {
-      menuFresh = false;
-      menu.classList.add("menu-in");
-    }
+    el.style.top = `${top}px`;
+    el.style.left = `${left}px`;
   }
 
   function headerEntries(): MenuEntry[] {
+    const can = bulkActions();
+    const bulkEntries: MenuEntry[] = [];
+    if (can.pause) bulkEntries.push({ label: "Pause all", icon: "pause", run: pauseAll });
+    if (can.resume) bulkEntries.push({ label: "Resume all", icon: "play", run: resumeAll });
+    if (can.retry) bulkEntries.push({ label: "Retry failed", icon: "refresh", run: retryFailed });
     return [
+      ...bulkEntries,
       { label: `Speed: ${speedLabel(prefs)}`, icon: "clock", run: () => void cycleSpeed() },
       { label: "Clear finished", icon: "check", run: () => void clearFinished() },
     ];
@@ -1211,22 +1525,33 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
         entries.push({ label: "Schedule in 1 hour", icon: "clock", run: () => void scheduleItem(item, 1) });
       }
       entries.push(
-        { label: "Properties", icon: "info", run: () => showProperties(item) },
+        { label: "Properties", icon: "info", run: () => showProperties(items.find((entry) => entry.id === item.id) ?? item) },
         { label: "Copy link", icon: "globe", run: () => void copyLink(item) },
         { label: "Rename", run: () => void renameItem(item) },
         { label: "Remove", icon: "trash", danger: true, run: () => void confirmRemove([item.id]) },
       );
       return entries;
     }
+    // A failed or missing download has no file to open or share.
+    const onDisk = item.status === "COMPLETED" && !isMissing(item);
+    const openEntries: MenuEntry[] = onDisk
+      ? [
+          { label: "Open", icon: "external", run: () => void openItem(item) },
+          { label: "Reveal folder", icon: "folder", run: () => void revealItem(item) },
+          { label: "Share", icon: "share", run: () => void shareItem(item) },
+        ]
+      : [{ label: "Open folder", icon: "folder", run: () => void revealItem(item) }];
     const entries: MenuEntry[] = [
-      { label: "Open", icon: "external", run: () => void openItem(item) },
-      { label: "Reveal folder", icon: "folder", run: () => void revealItem(item) },
-      { label: "Share", icon: "share", run: () => void shareItem(item) },
-      { label: "Redownload", icon: "refresh", run: () => void retryItem(item) },
+      ...openEntries,
+      {
+        label: item.status === "COMPLETED" ? "Redownload" : "Retry",
+        icon: "refresh",
+        run: () => void retryItem(item),
+      },
       { label: "Remove", icon: "trash", danger: true, run: () => void confirmRemove([item.id]) },
       { label: "Copy link", icon: "globe", run: () => void copyLink(item) },
       { label: "Rename", run: () => void renameItem(item) },
-      { label: "Properties", icon: "info", run: () => showProperties(item) },
+      { label: "Properties", icon: "info", run: () => showProperties(items.find((entry) => entry.id === item.id) ?? item) },
     ];
     if (isArchive(item)) {
       entries.push({
@@ -1271,7 +1596,9 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   }
 
   async function retryItem(item: DownloadItem): Promise<void> {
-    if (await run(() => downloadsRetry(item.id), "Download queued")) await refresh();
+    if (!(await run(() => downloadsRetry(item.id), "Download queued"))) return;
+    missingIds.delete(item.id);
+    await refresh();
   }
 
   async function scheduleItem(item: DownloadItem, hours: number): Promise<void> {
@@ -1302,9 +1629,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       const removed = await downloadsClearFinished();
       toast(removed ? `Cleared ${removed}` : "Nothing finished to clear");
       // Query after the backend call: a poll may have replaced the rows since.
-      const rows = [...shell.querySelectorAll<HTMLElement>(
-        ".dl-row.status-completed[data-dl-id], .dl-row.status-failed[data-dl-id], .dl-row.status-cancelled[data-dl-id]",
-      )];
+      const rows = [...shell.querySelectorAll<HTMLElement>(".dl-row.status-completed, .dl-row.status-missing")];
       if (removed && rows.length > 0) {
         holdPaint = true;
         await Promise.all(rows.map((row) => animateOut(row)));
@@ -1319,6 +1644,19 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   async function openItem(item: DownloadItem): Promise<void> {
     if (!item.localPath) {
       toast("File not available yet", "error");
+      return;
+    }
+    if (item.status === "COMPLETED") await checkMissing();
+    if (isMissing(item)) {
+      const again = await askDialog({
+        title: "File not found",
+        body: h("p", {}, `“${item.fileName}” was moved or deleted. Download it again?`),
+        actions: [
+          { label: "Cancel", value: false },
+          { label: "Redownload", value: true, primary: true },
+        ],
+      });
+      if (again) await retryItem(item);
       return;
     }
     try {
@@ -1340,7 +1678,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
   }
 
   async function revealItem(item: DownloadItem): Promise<void> {
-    const target = item.localPath || folder;
+    const target = item.status === "COMPLETED" && !isMissing(item) ? item.localPath : folder;
     if (!target) {
       toast("Folder not available yet", "error");
       return;
@@ -1788,7 +2126,8 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       }
     }
     galleryJobs.set(job.id, job);
-    paint();
+    paintNeeded = true;
+    schedulePaint();
   }
 
   function dismissGallery(id: string): void {
@@ -1859,6 +2198,8 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
 
   const cleanup = () => {
     disposed = true;
+    cancelAnimationFrame(frame);
+    window.removeEventListener("focus", onWindowFocus);
     document.removeEventListener("pointerdown", onDocPointer);
     document.removeEventListener("keydown", onKey);
     if (pollTimer) window.clearInterval(pollTimer);
@@ -1868,11 +2209,13 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
 
   document.addEventListener("pointerdown", onDocPointer);
   document.addEventListener("keydown", onKey);
+  window.addEventListener("focus", onWindowFocus);
   paint();
 
   folder = await downloadsFolder().catch(() => "");
   if (!disposed) paint();
   await refresh();
+  void checkMissing();
 
   const track = (pending: Promise<UnlistenFn>) => {
     void pending.then((off) => {
@@ -1885,7 +2228,7 @@ export async function renderDownloads(root: HTMLElement, ctx: DownloadsContext =
       listen<DownloadItem>("vgallery:download-update", (event) => {
         if (disposed || !event.payload) return;
         storeItem(event.payload);
-        paint();
+        schedulePaint();
         syncPoll();
       }),
     );

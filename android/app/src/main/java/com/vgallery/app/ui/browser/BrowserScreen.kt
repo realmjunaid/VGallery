@@ -48,9 +48,16 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-import androidx.compose.foundation.Image
+import android.view.MotionEvent
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -71,7 +78,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -97,15 +103,15 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Block
-import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.automirrored.outlined.Article
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -136,7 +142,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import com.vgallery.app.ui.theme.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -168,7 +173,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -240,6 +244,10 @@ fun BrowserScreen(
     var grabItems by remember { mutableStateOf<List<GrabbedMedia>>(emptyList()) }
     var grabSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var grabSniffEpoch by remember { mutableStateOf(0) }
+    // Why a tab has no page to show, by tab id.
+    val pageErrors = remember { mutableStateMapOf<String, PageError>() }
+    var scrolledAway by remember { mutableStateOf(false) }
+    val barHeight = remember { mutableIntStateOf(0) }
     var socialUrl by remember { mutableStateOf<String?>(null) }
     val uploads = remember { FileUploadRequests() }
     val filePicker = rememberLauncherForActivityResult(
@@ -255,7 +263,7 @@ fun BrowserScreen(
 
     // Read a social video's qualities while the user is still watching it.
     LaunchedEffect(uiState.addressBar) {
-        delay(800)
+        delay(300)
         viewModel.readAheadSocial(webView?.url?.takeIf { it.startsWith("http") } ?: uiState.addressBar.trim())
     }
 
@@ -341,7 +349,31 @@ fun BrowserScreen(
         wv?.let {
             if (isActive) it.onResume()
             syncNavigation(it)
+            // The line must show this tab's load, not the one that was on screen before.
+            viewModel.onProgressChanged(it.progress)
         }
+    }
+
+    // A new page or tab starts with its address in view.
+    LaunchedEffect(uiState.activeTabId) { scrolledAway = false }
+    LaunchedEffect(uiState.isLoading) { if (uiState.isLoading) scrolledAway = false }
+
+    LaunchedEffect(uiState.closedTabs) {
+        val closed = uiState.closedTabs ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = if (closed.tabs.size == 1) "Tab closed" else "${closed.tabs.size} tabs closed",
+            actionLabel = "Undo",
+            duration = SnackbarDuration.Short,
+        )
+        if (result == SnackbarResult.ActionPerformed) viewModel.undoCloseTabs()
+        else viewModel.forgetClosedTabs(closed)
+    }
+
+    fun reloadPage() {
+        val wv = webView ?: return
+        val failed = pageErrors.remove(uiState.activeTabId)
+        // After a crash the new WebView is empty, so there is nothing to reload yet.
+        if (failed != null && wv.url != failed.url) wv.loadUrl(failed.url) else wv.reload()
     }
 
     LaunchedEffect(uiState.statusToast) {
@@ -353,13 +385,23 @@ fun BrowserScreen(
     // Capture page previews when the tab switcher opens.
     LaunchedEffect(uiState.showTabSwitcher) {
         if (!uiState.showTabSwitcher) return@LaunchedEffect
-        val dir = File(context.cacheDir, "tab_previews").also { it.mkdirs() }
-        tabWebViews.forEach { (tabId, wv) ->
-            val path = captureTabPreview(wv, File(dir, "$tabId.jpg"))
-            if (path != null) viewModel.setTabPreview(tabId, path)
+        val dir = File(context.cacheDir, "tab_previews")
+        val open = uiState.tabs + uiState.closedTabs?.tabs.orEmpty().map { it.value }
+        withContext(Dispatchers.IO) {
+            dir.mkdirs()
+            // Pictures left by tabs of an earlier run.
+            dir.listFiles()?.filter { file -> open.none { file.name.startsWith(it.id) } }?.forEach { it.delete() }
+        }
+        // Only the page on screen can have changed; the others are drawn once.
+        val stale = uiState.tabs.filter { it.id == uiState.activeTabId || it.previewPath == null }
+        for (tab in stale) {
+            if (BrowserViewModel.isNewTabPage(tab.url) || tab.id in pageErrors) continue
+            val wv = tabWebViews[tab.id] ?: continue
+            // A new name each time, or the image cache would keep showing the old picture.
+            val path = captureTabPreview(wv, File(dir, "${tab.id}-${System.currentTimeMillis()}.jpg"))
+            if (path != null) viewModel.setTabPreview(tab.id, path)
         }
     }
-
 
     // Downloads → Properties link: open page or download URL in a new browser tab.
     LaunchedEffect(pendingOpenUrl) {
@@ -452,7 +494,6 @@ fun BrowserScreen(
     }
     BackHandler(enabled = uiState.showFindInPage) {
         viewModel.setFindInPage(false)
-        webView?.clearMatches()
     }
     BackHandler(enabled = uiState.pendingDownload != null) {
         viewModel.dismissPendingDownload()
@@ -476,19 +517,6 @@ fun BrowserScreen(
         webView?.let { wv -> wv.post { syncNavigation(wv) } }
     }
 
-    LaunchedEffect(uiState.findQuery, uiState.showFindInPage) {
-        val wv = webView ?: return@LaunchedEffect
-        if (!uiState.showFindInPage) {
-            wv.clearMatches()
-            return@LaunchedEffect
-        }
-        if (uiState.findQuery.isNotBlank()) {
-            wv.findAllAsync(uiState.findQuery)
-        } else {
-            wv.clearMatches()
-        }
-    }
-
     LaunchedEffect(uiState.readerMode) {
         val wv = webView ?: return@LaunchedEffect
         if (uiState.readerMode) {
@@ -496,12 +524,10 @@ fun BrowserScreen(
         }
     }
 
-    LaunchedEffect(uiState.tabs, uiState.activeTabId) {
-        val muted = viewModel.isActiveTabMuted()
-        webView?.evaluateJavascript(
-            "document.querySelectorAll('video,audio').forEach(function(m){m.muted=${muted};});",
-            null,
-        )
+    // Only a muted tab needs this: writing "not muted" to every page made silent autoplay loud.
+    val activeMuted = viewModel.isActiveTabMuted()
+    LaunchedEffect(webView, activeMuted, uiState.addressBar, uiState.isLoading) {
+        if (activeMuted) webView?.let { setPageMuted(it, true) }
     }
 
     LaunchedEffect(uiState.downloadQueuedMessage) {
@@ -524,6 +550,7 @@ fun BrowserScreen(
         val target = BrowserViewModel.normalizeUrl(url)
         val current = wv.url
         if (!current.isNullOrBlank() && urlsMatch(current, target)) {
+            if (uiState.activeTabId in pageErrors) reloadPage()
             wv.post { syncNavigation(wv) }
             return@LaunchedEffect
         }
@@ -535,6 +562,7 @@ fun BrowserScreen(
         }
         viewModel.exitReaderMode()
         applyDesktopMode(wv)
+        pageErrors.remove(uiState.activeTabId)
         wv.loadUrl(target)
         wv.post { syncNavigation(wv) }
     }
@@ -545,29 +573,47 @@ fun BrowserScreen(
     }
     val isSecure = uiState.addressBar.startsWith("https://", ignoreCase = true)
     val tabCount = uiState.tabs.size.coerceAtMost(99)
+    val pageError = pageErrors[uiState.activeTabId].takeIf { !showNtp }
+    val toolbarHidden = scrolledAway && !showNtp && pageError == null && !uiState.showFindInPage && !menuExpanded
+    // 1 = in view, 0 = gone. The page is resized once; the slide itself only moves layers.
+    val barShown by animateFloatAsState(
+        targetValue = if (toolbarHidden) 0f else 1f,
+        animationSpec = motionSpec(Motion.Standard),
+        label = "browserToolbar",
+    )
 
     Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = Black,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
+            Column(Modifier.fillMaxWidth()) {
+            // Stays put, and on top of the bar while that slides away beneath it.
+            Box(Modifier.zIndex(1f).fillMaxWidth().background(ChromeBar).statusBarsPadding())
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(ChromeBar)
-                    .statusBarsPadding(),
+                    .layout { measurable, constraints ->
+                        val bar = measurable.measure(constraints)
+                        barHeight.intValue = bar.height
+                        layout(bar.width, if (toolbarHidden) 0 else bar.height) {
+                            if (!toolbarHidden || barShown > 0f) {
+                                bar.placeWithLayer(0, 0) { translationY = (barShown - 1f) * bar.height }
+                            }
+                        }
+                    }
+                    .background(ChromeBar),
             ) {
                 // Chrome top chrome: Home | omnibox | tab count | ⋮
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 4.dp, end = 2.dp, top = 2.dp, bottom = 4.dp),
+                        .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(
                         onClick = { viewModel.goHome() },
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             Icons.Outlined.Home,
@@ -611,7 +657,7 @@ fun BrowserScreen(
                             Spacer(Modifier.width(8.dp))
                         }
                         Text(
-                            text = if (showNtp) "Search Google or type URL" else displayHost,
+                            text = if (showNtp) "Search or type web address" else displayHost,
                             color = if (showNtp) TextMuted else TextPrimary,
                             fontSize = 15.sp,
                             maxLines = 1,
@@ -620,12 +666,12 @@ fun BrowserScreen(
                         )
                     }
                     Box(
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(48.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         IconButton(
                             onClick = { runMediaGrab() },
-                            modifier = Modifier.size(40.dp),
+                            modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
                                 Icons.Outlined.Download,
@@ -658,10 +704,11 @@ fun BrowserScreen(
                     }
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
+                            .clip(SoftShape)
                             .clickable(
-                                indication = null,
-                                interactionSource = remember { MutableInteractionSource() },
+                                onClickLabel = "Open tabs",
+                                role = Role.Button,
                             ) { viewModel.openTabSwitcher() },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -720,18 +767,16 @@ fun BrowserScreen(
                                 webView?.goForward()
                                 webView?.post { webView?.let(::syncNavigation) }
                             },
+                            hasPage = !showNtp,
+                            bookmarked = viewModel.isCurrentBookmarked(),
+                            loading = uiState.isLoading,
                             onBookmark = {
                                 menuExpanded = false
-                                viewModel.addBookmarkCurrent()
-                            },
-                            onQuickDownload = {
-                                menuExpanded = false
-                                onOpenDownloads()
+                                viewModel.toggleBookmarkCurrent()
                             },
                             onReload = {
                                 menuExpanded = false
-                                val wv = webView ?: return@ChromeOverflowMenu
-                                if (uiState.isLoading) wv.stopLoading() else wv.reload()
+                                if (uiState.isLoading) webView?.stopLoading() else reloadPage()
                             },
                             onNewTab = {
                                 menuExpanded = false
@@ -740,10 +785,14 @@ fun BrowserScreen(
                             onShare = {
                                 menuExpanded = false
                                 context.startActivitySafely(
-                                    Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, viewModel.currentPageUrl())
-                                    },
+                                    Intent.createChooser(
+                                        Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, uiState.pageTitle)
+                                            putExtra(Intent.EXTRA_TEXT, viewModel.currentPageUrl())
+                                        },
+                                        null,
+                                    ),
                                 )
                             },
                             onOpenExternal = {
@@ -831,6 +880,7 @@ fun BrowserScreen(
                             },
                             onMute = {
                                 menuExpanded = false
+                                webView?.let { setPageMuted(it, !activeMuted) }
                                 viewModel.toggleMuteActiveTab()
                             },
                             onPrint = {
@@ -848,85 +898,52 @@ fun BrowserScreen(
                     }
                 }
                 if (uiState.showFindInPage) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .clip(SoftShape)
-                            .background(SurfaceElevated)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(18.dp))
-                        BasicTextField(
-                            value = uiState.findQuery,
-                            onValueChange = viewModel::setFindQuery,
-                            singleLine = true,
-                            textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp),
-                            cursorBrush = SolidColor(ChromeBlue),
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 8.dp),
-                            decorationBox = { inner ->
-                                Box {
-                                    if (uiState.findQuery.isBlank()) {
-                                        Text("Find in page", color = TextMuted, fontSize = 14.sp)
-                                    }
-                                    inner()
-                                }
-                            },
-                        )
-                        IconButton(onClick = { webView?.findNext(false) }) {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Previous", tint = TextSecondary)
-                        }
-                        IconButton(onClick = { webView?.findNext(true) }) {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowForward, "Next", tint = TextSecondary)
-                        }
-                        IconButton(onClick = {
-                            viewModel.setFindInPage(false)
-                            webView?.clearMatches()
-                        }) {
-                            Icon(Icons.Outlined.Close, "Close find", tint = TextSecondary)
-                        }
-                    }
-                }
-                if (uiState.isLoading && !showNtp) {
-                    // WebView progress arrives in coarse steps; a short tween makes the
-                    // hairline glide instead of ticking.
-                    val animatedLoadProgress by animateFloatAsState(
-                        targetValue = uiState.loadProgress / 100f,
-                        animationSpec = motionSpec(Motion.Fast),
-                        label = "browserLoadProgress",
+                    FindInPageBar(
+                        webView = webView,
+                        query = uiState.findQuery,
+                        onQueryChange = viewModel::setFindQuery,
+                        onClose = { viewModel.setFindInPage(false) },
                     )
-                    LinearProgressIndicator(
-                        progress = { animatedLoadProgress },
-                        modifier = Modifier.fillMaxWidth().height(2.dp),
-                        color = ChromeBlue,
-                        trackColor = Color.Transparent,
-                    )
-                } else {
-                    Spacer(Modifier.height(2.dp))
                 }
+                LoadProgressLine(viewModel.loadProgress, visible = uiState.isLoading && !showNtp)
+            }
             }
         },
     ) { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .graphicsLayer {
+                    // Starts where the page was before the resize and slides with the bar.
+                    val inset = if (toolbarHidden) 0 else barHeight.intValue
+                    translationY = barShown * barHeight.intValue - inset
+                },
         ) {
-            // One retained WebView per tab inside a single host — tab switches only
-            // toggle visibility (Chrome-style). Compose never destroys off-screen tabs.
+            // Recent tabs keep their WebView inside a single host, so switching between
+            // them only toggles visibility.
             BrowserTabHost(
                 modifier = Modifier.fillMaxSize(),
                 tabs = uiState.tabs,
                 activeTabId = uiState.activeTabId,
                 browserActive = isActive,
-                desktopSite = uiState.desktopSite,
                 adBlockEnabled = uiState.adBlockEnabled,
                 adBlockExceptions = uiState.adBlockExceptions,
-                pullToRefreshEnabled = !showNtp,
+                pullToRefreshEnabled = !showNtp && pageError == null,
                 tabWebViews = tabWebViews,
+                undoableTabIds = uiState.closedTabs?.tabs.orEmpty().map { it.value.id }.toSet(),
+                onPageError = { tabId, error ->
+                    if (error == null) pageErrors.remove(tabId) else pageErrors[tabId] = error
+                },
+                onDragEnd = { fingerDy, pageScrolledBy, longPage ->
+                    scrolledAway = toolbarHiddenAfterDrag(
+                        scrolledAway,
+                        fingerDy,
+                        pageScrolledBy,
+                        longPage,
+                        threshold = barHeight.intValue / 2f,
+                    )
+                },
                 onActiveWebView = { wv ->
                     webView = wv
                     if (wv != null) syncNavigation(wv)
@@ -934,7 +951,7 @@ fun BrowserScreen(
                 onPageFinished = { tabId, wv, url ->
                     viewModel.onTabNavigated(tabId, url, wv.title)
                     if (tabId == uiState.activeTabId) {
-                        if (!BrowserViewModel.isNewTabPage(url)) {
+                        if (!BrowserViewModel.isNewTabPage(url) && tabId !in pageErrors) {
                             viewModel.recordHistoryVisit(url, wv.title)
                         }
                         syncNavigation(wv)
@@ -1047,13 +1064,11 @@ fun BrowserScreen(
                     )
                 },
             )
+            pageError?.let { PageErrorScreen(it, onRetry = ::reloadPage) }
             if (showNtp) {
                 ChromeNewTabPage(
                     shortcuts = uiState.homeShortcuts,
-                    onSearch = { query ->
-                        viewModel.onAddressBarChange(query)
-                        viewModel.commitAddressAndLoad()
-                    },
+                    engineLabel = uiState.searchEngine.label,
                     onOpenUrl = viewModel::openShortcut,
                     onAddShortcut = viewModel::addHomeShortcut,
                     onRemoveShortcut = viewModel::removeHomeShortcut,
@@ -1287,6 +1302,7 @@ fun BrowserScreen(
             SocialDownloadSheet(
                 url = url,
                 pageTitle = uiState.pageTitle,
+                fromPage = { readYouTubePage(webView, it) },
                 load = viewModel::inspectSocial,
                 onPick = { video, option ->
                     ensureDownloadNotifications()
@@ -1407,6 +1423,9 @@ fun BrowserScreen(
                 },
             )
         }
+
+        // Over the tab switcher too, where Undo is needed most.
+        SnackbarHost(snackbarHostState, Modifier.align(Alignment.BottomCenter))
 
         videoFullscreenView?.let { fsView ->
             Dialog(
@@ -2088,10 +2107,10 @@ private fun TabSwitcher(
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(48.dp)
                     .clip(SoftShape)
                     .background(ChromeBlue)
-                    .clickable(onClick = onNewTab),
+                    .clickable(role = Role.Button, onClick = onNewTab),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(Icons.Outlined.Add, contentDescription = "New tab", tint = MaterialTheme.colorScheme.onPrimary)
@@ -2099,11 +2118,9 @@ private fun TabSwitcher(
             Spacer(Modifier.width(10.dp))
             Box(
                 modifier = Modifier
+                    .size(48.dp)
                     .clip(SoftShape)
-                    .background(SurfaceElevated)
-                    .border(1.4.dp, TextPrimary, SoftShape)
-                    .clickable(onClick = onDismiss)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .clickable(onClickLabel = "Back to the page", role = Role.Button, onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -2111,6 +2128,9 @@ private fun TabSwitcher(
                     color = TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .border(1.6.dp, TextPrimary, SoftShape)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
             Spacer(Modifier.weight(1f))
@@ -2204,7 +2224,7 @@ private fun TabSwitcher(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                            .padding(start = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
@@ -2241,7 +2261,7 @@ private fun TabSwitcher(
                         )
                         IconButton(
                             onClick = { onClose(tab.id) },
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
                                 Icons.Outlined.Close,
@@ -2257,39 +2277,23 @@ private fun TabSwitcher(
                             .aspectRatio(1f)
                             .background(if (isNtp) Black else SurfaceVariant),
                     ) {
-                        val previewBitmap = remember(tab.previewPath) {
-                            tab.previewPath
-                                ?.takeIf { File(it).isFile }
-                                ?.let { path ->
-                                    runCatching {
-                                        android.graphics.BitmapFactory.decodeFile(path)?.asImageBitmap()
-                                    }.getOrNull()
-                                }
-                        }
                         when {
-                            previewBitmap != null -> {
-                                Image(
-                                    bitmap = previewBitmap,
+                            !isNtp && tab.previewPath != null -> {
+                                AsyncImage(
+                                    model = File(tab.previewPath),
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
+                                    alignment = Alignment.TopCenter,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
                             isNtp -> {
-                                Column(
-                                    modifier = Modifier.align(Alignment.Center),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
-                                    Text("Google", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                                    Spacer(Modifier.height(10.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .width(120.dp)
-                                            .height(22.dp)
-                                            .clip(SoftShape)
-                                            .background(SurfaceElevated),
-                                    )
-                                }
+                                Icon(
+                                    Icons.Outlined.Home,
+                                    contentDescription = null,
+                                    tint = TextMuted,
+                                    modifier = Modifier.align(Alignment.Center).size(32.dp),
+                                )
                             }
                             else -> {
                                 Text(
@@ -2315,13 +2319,12 @@ private fun TabSwitcher(
 @Composable
 private fun ChromeNewTabPage(
     shortcuts: List<com.vgallery.app.data.download.BrowserHomeShortcut>,
-    onSearch: (String) -> Unit,
+    engineLabel: String,
     onOpenUrl: (String) -> Unit,
     onAddShortcut: (url: String, title: String?) -> Unit,
     onRemoveShortcut: (id: String) -> Unit,
     onFocusOmnibox: () -> Unit,
 ) {
-    var ntpQuery by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var addUrl by remember { mutableStateOf("") }
     var addTitle by remember { mutableStateOf("") }
@@ -2401,14 +2404,16 @@ private fun ChromeNewTabPage(
         modifier = Modifier
             .fillMaxSize()
             .background(Black)
-            .padding(horizontal = 20.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.height(72.dp))
+        Spacer(Modifier.height(64.dp))
         Text(
-            text = "Google",
+            text = engineLabel,
             color = TextPrimary,
-            fontSize = 42.sp,
+            fontSize = 36.sp,
+            maxLines = 1,
             fontWeight = FontWeight.Normal,
             letterSpacing = (-0.5).sp,
         )
@@ -2425,30 +2430,10 @@ private fun ChromeNewTabPage(
         ) {
             Icon(Icons.Outlined.Search, null, tint = TextMuted, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(10.dp))
-            BasicTextField(
-                value = ntpQuery,
-                onValueChange = { ntpQuery = it },
-                singleLine = true,
-                textStyle = TextStyle(color = TextPrimary, fontSize = 16.sp),
-                cursorBrush = SolidColor(ChromeBlue),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(
-                    onSearch = {
-                        if (ntpQuery.isNotBlank()) onSearch(ntpQuery)
-                    },
-                ),
-                modifier = Modifier.weight(1f),
-                decorationBox = { inner ->
-                    Box {
-                        if (ntpQuery.isBlank()) {
-                            Text("Search Google or type URL", color = TextMuted, fontSize = 16.sp)
-                        }
-                        inner()
-                    }
-                },
-            )
+            // One way in: the address screen, with its history and suggestions.
+            Text("Search or type web address", color = TextMuted, fontSize = 16.sp, maxLines = 1)
         }
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.height(32.dp))
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2628,8 +2613,10 @@ private fun ChromeOverflowMenu(
     onSearchEngine: () -> Unit,
     onBack: () -> Unit,
     onForward: () -> Unit,
+    hasPage: Boolean,
+    bookmarked: Boolean,
+    loading: Boolean,
     onBookmark: () -> Unit,
-    onQuickDownload: () -> Unit,
     onReload: () -> Unit,
     onNewTab: () -> Unit,
     onShare: () -> Unit,
@@ -2657,37 +2644,42 @@ private fun ChromeOverflowMenu(
             .background(SurfaceCard)
             .width(280.dp),
     ) {
-        // Chrome quick-action row: Back · Forward · Star · Download · Reload
+        // What the open page needs most: Back · Forward · Bookmark · Share · Reload
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ChromeMenuRoundIcon(
                 icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                label = "Back",
                 enabled = canGoBack,
                 onClick = onBack,
             )
             ChromeMenuRoundIcon(
                 icon = Icons.AutoMirrored.Outlined.ArrowForward,
+                label = "Forward",
                 enabled = canGoForward,
                 onClick = onForward,
             )
             ChromeMenuRoundIcon(
-                icon = Icons.Outlined.BookmarkBorder,
-                enabled = true,
+                icon = if (bookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                label = if (bookmarked) "Remove bookmark" else "Bookmark this page",
+                enabled = hasPage,
                 onClick = onBookmark,
             )
             ChromeMenuRoundIcon(
-                icon = Icons.Outlined.Download,
-                enabled = true,
-                onClick = onQuickDownload,
+                icon = Icons.Outlined.Share,
+                label = "Share",
+                enabled = hasPage,
+                onClick = onShare,
             )
             ChromeMenuRoundIcon(
-                icon = Icons.Outlined.Refresh,
-                enabled = true,
+                icon = if (loading) Icons.Outlined.Close else Icons.Outlined.Refresh,
+                label = if (loading) "Stop loading" else "Reload",
+                enabled = hasPage,
                 onClick = onReload,
             )
         }
@@ -2705,25 +2697,6 @@ private fun ChromeOverflowMenu(
             onClick = onHistory,
         )
         DropdownMenuItem(
-            text = { Text("Delete browsing data", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = TextPrimary) },
-            onClick = onClearData,
-        )
-        DropdownMenuItem(
-            text = {
-                Text(if (desktopSite) "Desktop site ✓" else "Desktop site", color = TextPrimary)
-            },
-            leadingIcon = {
-                Icon(
-                    if (desktopSite) Icons.Outlined.Computer else Icons.Outlined.Computer,
-                    null,
-                    tint = TextPrimary,
-                )
-            },
-            onClick = onDesktopToggle,
-        )
-        HorizontalDivider(color = TextPrimary.copy(alpha = 0.10f))
-        DropdownMenuItem(
             text = { Text("Downloads", color = TextPrimary) },
             leadingIcon = { Icon(Icons.Outlined.Download, null, tint = TextPrimary) },
             onClick = onDownloads,
@@ -2738,96 +2711,95 @@ private fun ChromeOverflowMenu(
             leadingIcon = { Icon(Icons.Outlined.Save, null, tint = TextPrimary) },
             onClick = onSavedPages,
         )
+        // Only with a page open: none of these can do anything on the new tab page.
+        if (hasPage) {
+            HorizontalDivider(color = TextPrimary.copy(alpha = 0.10f))
+            DropdownMenuItem(
+                text = { Text("Find in page", color = TextPrimary) },
+                leadingIcon = { Icon(Icons.Outlined.Search, null, tint = TextPrimary) },
+                onClick = onFind,
+            )
+            MenuToggle("Desktop site", Icons.Outlined.Computer, desktopSite, onDesktopToggle)
+            MenuToggle("Reader mode", Icons.AutoMirrored.Outlined.Article, readerMode, onReader)
+            MenuToggle(
+                "Mute tab",
+                if (muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
+                muted,
+                onMute,
+            )
+            MenuToggle("Allow ads on this site", Icons.Outlined.Block, adBlockException, onAdBlockException)
+            MenuToggle("Use popup on this site", Icons.Outlined.WebAsset, popupForSite, onPopupToggle)
+            DropdownMenuItem(
+                text = { Text("Save page", color = TextPrimary) },
+                leadingIcon = { Icon(Icons.Outlined.Save, null, tint = TextPrimary) },
+                onClick = onSavePage,
+            )
+            DropdownMenuItem(
+                text = { Text("Print…", color = TextPrimary) },
+                leadingIcon = { Icon(Icons.Outlined.Print, null, tint = TextPrimary) },
+                onClick = onPrint,
+            )
+            DropdownMenuItem(
+                text = { Text("Open in another app", color = TextPrimary) },
+                leadingIcon = { Icon(Icons.Outlined.OpenInBrowser, null, tint = TextPrimary) },
+                onClick = onOpenExternal,
+            )
+        }
         HorizontalDivider(color = TextPrimary.copy(alpha = 0.10f))
-        DropdownMenuItem(
-            text = { Text("Share…", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Outlined.Share, null, tint = TextPrimary) },
-            onClick = onShare,
-        )
-        DropdownMenuItem(
-            text = { Text("Find in page", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Outlined.Search, null, tint = TextPrimary) },
-            onClick = onFind,
-        )
-        DropdownMenuItem(
-            text = { Text("Print…", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Outlined.Print, null, tint = TextPrimary) },
-            onClick = onPrint,
-        )
-        DropdownMenuItem(
-            text = { Text("Save page", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Outlined.Save, null, tint = TextPrimary) },
-            onClick = onSavePage,
-        )
-        DropdownMenuItem(
-            text = { Text(if (readerMode) "Reader mode ✓" else "Reader mode", color = TextPrimary) },
-            onClick = onReader,
-        )
+        MenuToggle("Ad block", Icons.Outlined.Block, adBlockEnabled, onAdBlockToggle)
         DropdownMenuItem(
             text = { Text("Search engine: $searchEngineLabel", color = TextPrimary) },
             leadingIcon = { Icon(Icons.Outlined.Search, null, tint = TextPrimary) },
             onClick = onSearchEngine,
         )
         DropdownMenuItem(
-            text = { Text(if (muted) "Unmute tab" else "Mute tab", color = TextPrimary) },
-            leadingIcon = {
-                Icon(if (muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp, null, tint = TextPrimary)
-            },
-            onClick = onMute,
-        )
-        DropdownMenuItem(
-            text = {
-                Text(if (adBlockEnabled) "Ad block ✓" else "Ad block", color = TextPrimary)
-            },
-            leadingIcon = { Icon(Icons.Outlined.Block, null, tint = TextPrimary) },
-            onClick = onAdBlockToggle,
-        )
-        DropdownMenuItem(
-            text = {
-                Text(
-                    if (adBlockException) "Allow ads on this site ✓" else "Allow ads on this site",
-                    color = TextPrimary,
-                )
-            },
-            onClick = onAdBlockException,
-        )
-        DropdownMenuItem(
-            text = {
-                Text(
-                    if (popupForSite) "Use popup on this site ✓" else "Use popup on this site",
-                    color = TextPrimary,
-                )
-            },
-            leadingIcon = { Icon(Icons.Outlined.WebAsset, null, tint = TextPrimary) },
-            onClick = onPopupToggle,
-        )
-        DropdownMenuItem(
             text = { Text("Popup sites…", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Outlined.OpenInBrowser, null, tint = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.WebAsset, null, tint = TextPrimary) },
             onClick = onPopupSites,
         )
         DropdownMenuItem(
-            text = { Text("Open in Chrome", color = TextPrimary) },
-            leadingIcon = { Icon(Icons.Outlined.OpenInBrowser, null, tint = TextPrimary) },
-            onClick = onOpenExternal,
+            text = { Text("Delete browsing data", color = TextPrimary) },
+            leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = TextPrimary) },
+            onClick = onClearData,
         )
     }
+}
+
+/** A menu row that is on or off, with the tick at its end. */
+@Composable
+private fun MenuToggle(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    on: Boolean,
+    onClick: () -> Unit,
+) {
+    DropdownMenuItem(
+        text = { Text(label, color = TextPrimary) },
+        leadingIcon = { Icon(icon, null, tint = TextPrimary) },
+        trailingIcon = if (on) {
+            { Icon(Icons.Outlined.Check, "On", tint = ChromeBlue) }
+        } else {
+            null
+        },
+        onClick = onClick,
+    )
 }
 
 @Composable
 private fun ChromeMenuRoundIcon(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
     IconButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.size(44.dp),
+        modifier = Modifier.size(48.dp),
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = null,
+            contentDescription = label,
             tint = if (enabled) TextPrimary else TextMuted.copy(alpha = 0.35f),
             modifier = Modifier.size(22.dp),
         )
@@ -2859,8 +2831,8 @@ private const val READER_MODE_JS = """
 """
 
 /**
- * Holds every tab's WebView in one Android host. Tab switches only flip visibility —
- * WebViews are never destroyed/recreated (so pages do not reload like Chrome).
+ * Holds the recent tabs' WebViews in one Android host. Switching between them only flips
+ * visibility, so nothing reloads; beyond [MAX_LIVE_TABS] the oldest is saved and let go.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -2869,11 +2841,14 @@ private fun BrowserTabHost(
     tabs: List<BrowserTab>,
     activeTabId: String,
     browserActive: Boolean,
-    desktopSite: Boolean,
     adBlockEnabled: Boolean,
     adBlockExceptions: Set<String>,
     pullToRefreshEnabled: Boolean,
     tabWebViews: MutableMap<String, WebView>,
+    /** Closed tabs that Undo can still bring back; their history is kept for that long. */
+    undoableTabIds: Set<String>,
+    onPageError: (tabId: String, PageError?) -> Unit,
+    onDragEnd: (fingerDy: Float, pageScrolledBy: Int, longPage: Boolean) -> Unit,
     onActiveWebView: (WebView?) -> Unit,
     onPageFinished: (tabId: String, WebView, String?) -> Unit,
     onHistoryChanged: (tabId: String, WebView, String?) -> Unit,
@@ -2898,11 +2873,16 @@ private fun BrowserTabHost(
     val crashGuard = remember { RendererCrashGuard() }
     // Tabs whose page must not be loaded again after it kept crashing.
     val crashedTabs = remember { mutableSetOf<String>() }
+    // Back/forward history and scroll position of tabs whose WebView was let go.
+    val savedStates = remember { mutableMapOf<String, Bundle>() }
+    val lastUsed = remember { mutableMapOf<String, Long>() }
+    val undoableState = rememberUpdatedState(undoableTabIds)
+    val onPageErrorState = rememberUpdatedState(onPageError)
+    val onDragEndState = rememberUpdatedState(onDragEnd)
     val onFileChooserState = rememberUpdatedState(onFileChooser)
     val onRendererCrashState = rememberUpdatedState(onRendererCrash)
     val adBlockEnabledState = rememberUpdatedAdBlock(adBlockEnabled)
     val exceptionsState = rememberUpdatedAdBlockSet(adBlockExceptions)
-    val desktopSiteState = rememberUpdatedAdBlock(desktopSite)
     val browserActiveState = rememberUpdatedAdBlock(browserActive)
     val pullEnabledState = rememberUpdatedAdBlock(pullToRefreshEnabled)
     val activeTabIdState = rememberUpdatedState(activeTabId)
@@ -2919,6 +2899,18 @@ private fun BrowserTabHost(
     val onCreateWindowState = rememberUpdatedState(onCreateWindow)
     val onActiveWebViewState = rememberUpdatedState(onActiveWebView)
 
+    /** Frees a tab's page but keeps its history, so it can come back where it was. */
+    fun release(tabId: String) {
+        val wv = tabWebViews.remove(tabId) ?: return
+        MediaGrabber.clearSniffed(tabId)
+        lastUsed.remove(tabId)
+        val state = Bundle()
+        if (wv.saveState(state) != null) savedStates[tabId] = state
+        wv.stopLoading()
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        wv.destroy()
+    }
+
     val spinnerColor = MaterialTheme.colorScheme.primary.toArgb()
     val spinnerBackground = SurfaceCard.toArgb()
     AndroidView(
@@ -2932,9 +2924,20 @@ private fun BrowserTabHost(
                 setBackgroundColor(android.graphics.Color.WHITE)
             }
             object : SwipeRefreshLayout(ctx) {
+                private var moving = false
+
+                override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                    moving = ev.actionMasked != MotionEvent.ACTION_DOWN
+                    if (!moving) activePage()?.pulledPastTop = false
+                    return super.onInterceptTouchEvent(ev)
+                }
+
+                private fun activePage() = tabWebViews[activeTabIdState.value] as? BrowserWebView
+
+                // Being at the top is not enough: the drag may belong to a box inside the page.
                 override fun canChildScrollUp(): Boolean {
-                    val active = tabWebViews[activeTabIdState.value] ?: return false
-                    return active.canScrollVertically(-1)
+                    val active = activePage() ?: return false
+                    return active.canScrollVertically(-1) || (moving && !active.pulledPastTop)
                 }
             }.apply {
                 layoutParams = ViewGroup.LayoutParams(
@@ -2964,21 +2967,25 @@ private fun BrowserTabHost(
             val activeId = activeTabIdState.value
             val ids = currentTabs.map { it.id }.toSet()
 
-            // Destroy WebViews for closed tabs only.
-            tabWebViews.keys.filter { it !in ids }.toList().forEach { closedId ->
-                val doomed = tabWebViews.remove(closedId) ?: return@forEach
-                MediaGrabber.clearSniffed(closedId)
-                doomed.stopLoading()
-                (doomed.parent as? ViewGroup)?.removeView(doomed)
-                doomed.destroy()
-            }
+            // Closed tabs, then the ones not opened for the longest time.
+            tabWebViews.keys.filter { it !in ids }.toList().forEach(::release)
+            savedStates.keys.retainAll(ids + undoableState.value)
+            lastUsed[activeId] = SystemClock.elapsedRealtime()
+            tabsToUnload(lastUsed, activeId).forEach(::release)
 
             currentTabs.forEach { tab ->
                 val existing = tabWebViews[tab.id]
+                // A tab loads when it is first opened, so 30 restored tabs are not 30 page loads.
+                val wanted = tab.id == activeId || (tab.loadInBackground && tab.id !in savedStates)
+                if (existing == null && !wanted) return@forEach
                 val wv = existing ?: createTabWebView(
                     context = refresh.context,
                     tabId = tab.id,
-                    desktopSiteState = desktopSiteState,
+                    desktopSiteState = derivedStateOf {
+                        tabsState.value.any { it.id == tab.id && it.desktop }
+                    },
+                    onPageError = { onPageErrorState.value(tab.id, it) },
+                    onDragEnd = { dy, scrolled, long -> onDragEndState.value(dy, scrolled, long) },
                     adBlockEnabledState = adBlockEnabledState,
                     exceptionsState = exceptionsState,
                     tabUrlProvider = { tabsState.value.firstOrNull { it.id == tab.id }?.url.orEmpty() },
@@ -3006,7 +3013,14 @@ private fun BrowserTabHost(
                     onRendererGone = { dead ->
                         // Dropping it from the map makes this block run again and build a new one.
                         val reload = crashGuard.shouldReload(tab.id, SystemClock.elapsedRealtime())
-                        if (!reload) crashedTabs += tab.id
+                        if (!reload) {
+                            crashedTabs += tab.id
+                            onPageErrorState.value(
+                                tab.id,
+                                PageError.crashed(tabsState.value.firstOrNull { it.id == tab.id }?.url.orEmpty()),
+                            )
+                        }
+                        lastUsed.remove(tab.id)
                         if (tabWebViews[tab.id] === dead) tabWebViews.remove(tab.id)
                         discardDeadWebView(dead)
                         onRendererCrashState.value(reload)
@@ -3016,7 +3030,9 @@ private fun BrowserTabHost(
                     // First paint only — never reload when returning to this tab.
                     val target = BrowserViewModel.normalizeUrl(tab.url)
                     val keptCrashing = crashedTabs.remove(tab.id)
-                    if (!keptCrashing && !BrowserViewModel.isNewTabPage(target) &&
+                    lastUsed.getOrPut(tab.id) { SystemClock.elapsedRealtime() }
+                    val restored = savedStates.remove(tab.id)?.let { created.restoreState(it) } != null
+                    if (!restored && !keptCrashing && !BrowserViewModel.isNewTabPage(target) &&
                         created.url.isNullOrBlank()
                     ) {
                         created.loadUrl(target)
@@ -3033,7 +3049,7 @@ private fun BrowserTabHost(
                         ),
                     )
                 }
-                // Keep off-screen tabs alive & warm — visibility only, no destroy/reload.
+                // Recent off-screen tabs stay warm; being invisible already tells the page it is hidden.
                 wv.visibility = if (tab.id == activeId) View.VISIBLE else View.INVISIBLE
             }
 
@@ -3088,10 +3104,14 @@ internal fun createTabWebView(
     onRendererGone: (WebView) -> Unit = {},
     onFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean =
         { _, _ -> false },
+    /** Why the page did not open, or null once a new one is on its way. */
+    onPageError: (PageError?) -> Unit = {},
+    onDragEnd: (fingerDy: Float, pageScrolledBy: Int, longPage: Boolean) -> Unit = { _, _, _ -> },
 ): WebView {
     val desktopSite = desktopSiteState.value
     val mainHandler = Handler(Looper.getMainLooper())
-    return WebView(context).apply {
+    return BrowserWebView(context).apply {
+        this.onDragEnd = onDragEnd
         layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3134,6 +3154,9 @@ internal fun createTabWebView(
         }
 
         webViewClient = object : WebViewClient() {
+            /** The site being opened; the WebView does not say which request a bad certificate is for. */
+            @Volatile private var openingHost: String? = null
+
             private fun sniff(url: String?) {
                 val before = MediaGrabber.sniffedCount(tabId)
                 if (MediaGrabber.sniffNetwork(tabId, url) != null &&
@@ -3147,6 +3170,11 @@ internal fun createTabWebView(
                 view: WebView?,
                 request: WebResourceRequest,
             ): android.webkit.WebResourceResponse? {
+                if (request.isForMainFrame) {
+                    openingHost = request.url?.host
+                    // Before the request can fail, so this never wipes its own error.
+                    mainHandler.post { onPageError(null) }
+                }
                 sniff(request.url?.toString())
                 return AdBlocker.intercept(
                     request,
@@ -3187,6 +3215,7 @@ internal fun createTabWebView(
                 request: WebResourceRequest,
             ): Boolean {
                 val u = request.url?.toString().orEmpty()
+                if (request.isForMainFrame) openingHost = request.url?.host
                 // A redirect to an ad network is dropped, so the current page stays put.
                 if (AdBlocker.isAdHost(request.url?.host) &&
                     blocking(BrowserViewModel.hostOf(tabUrlProvider()))
@@ -3210,7 +3239,17 @@ internal fun createTabWebView(
                 error: android.webkit.WebResourceError?,
             ) {
                 if (request?.isForMainFrame != true) return
-                super.onReceivedError(view, request, error)
+                onPageError(PageError.of(request.url?.toString().orEmpty(), error?.errorCode ?: ERROR_UNKNOWN))
+            }
+
+            /** Never opened anyway: a bad certificate is refused, and said so instead of a blank page. */
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: android.webkit.SslErrorHandler,
+                error: android.net.http.SslError,
+            ) {
+                handler.cancel()
+                if (Uri.parse(error.url).host == openingHost) onPageError(PageError.notPrivate(error.url))
             }
         }
         webChromeClient = object : WebChromeClient() {
@@ -3404,30 +3443,46 @@ private fun handleChromeLongClick(
     return true
 }
 
-/** Scaled JPEG snapshot of a tab WebView for the Chrome-style switcher cards. */
-private fun captureTabPreview(webView: WebView, dest: File): String? {
-    val w = webView.width
-    val h = webView.height
-    if (w <= 0 || h <= 0) return null
-    return runCatching {
-        val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(full)
-        webView.draw(canvas)
-        val targetW = 360
-        val scaled = if (full.width > targetW) {
-            val targetH = (full.height * (targetW.toFloat() / full.width)).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(full, targetW, targetH, true).also {
-                if (it !== full) full.recycle()
-            }
-        } else {
-            full
+private const val PREVIEW_WIDTH = 360
+
+/**
+ * JPEG snapshot of a tab for the switcher cards. Drawn small from the start (a WebView can only be
+ * drawn on the main thread) and compressed off it.
+ */
+private suspend fun captureTabPreview(webView: WebView, dest: File): String? {
+    if (webView.width <= 0 || webView.height <= 0) return null
+    val scale = (PREVIEW_WIDTH / webView.width.toFloat()).coerceAtMost(1f)
+    val bitmap = runCatching {
+        Bitmap.createBitmap(
+            (webView.width * scale).toInt().coerceAtLeast(1),
+            (webView.height * scale).toInt().coerceAtLeast(1),
+            Bitmap.Config.ARGB_8888,
+        ).also { small ->
+            val canvas = Canvas(small)
+            canvas.scale(scale, scale)
+            // draw() starts at the scroll position; the visible part has to land at the origin.
+            canvas.translate(-webView.scrollX.toFloat(), -webView.scrollY.toFloat())
+            webView.draw(canvas)
         }
-        dest.outputStream().use { out ->
-            scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
-        }
-        scaled.recycle()
-        dest.absolutePath
-    }.getOrNull()
+    }.getOrNull() ?: return null
+    return withContext(Dispatchers.IO) {
+        runCatching {
+            dest.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 72, it) }
+            dest.absolutePath
+        }.getOrNull().also { bitmap.recycle() }
+    }
+}
+
+/** Mutes the whole page, including media it adds later, where the WebView can. */
+private fun setPageMuted(webView: WebView, muted: Boolean) {
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
+        WebViewCompat.setAudioMuted(webView, muted)
+    } else {
+        webView.evaluateJavascript(
+            "document.querySelectorAll('video,audio').forEach(function(m){m.muted=$muted;});",
+            null,
+        )
+    }
 }
 
 internal fun looksLikeUrl(input: String): Boolean {

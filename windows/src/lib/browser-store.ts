@@ -63,12 +63,24 @@ export function loadHistory(): BrowserLink[] {
   return readList(HISTORY_KEY);
 }
 
+/** Followed links are recorded too, so this holds more than the typed addresses it once did. */
+const HISTORY_LIMIT = 500;
+
 export function pushHistory(title: string, url: string): BrowserLink[] {
-  if (!url || isNtp(url)) return loadHistory();
+  if (!/^https?:/i.test(url)) return loadHistory();
   const list = loadHistory().filter((h) => h.url !== url);
   list.unshift({ id: uid("hi"), title: title || hostOf(url), url, visitedAt: Date.now() });
-  writeList(HISTORY_KEY, list.slice(0, 200));
-  return list.slice(0, 200);
+  const kept = list.slice(0, HISTORY_LIMIT);
+  try {
+    writeList(HISTORY_KEY, kept);
+  } catch {
+    // Storage full: browsing must go on without this entry.
+  }
+  return kept;
+}
+
+export function removeHistory(id: string): void {
+  writeList(HISTORY_KEY, loadHistory().filter((h) => h.id !== id));
 }
 
 export function clearHistory(): void {
@@ -170,24 +182,31 @@ export interface Suggestion {
   source: "bookmark" | "history";
 }
 
-/** Bookmarks first, then history, matched on title or address. */
+/**
+ * Bookmarks and history matched on title or address. Addresses that start with
+ * the typed text come first ("you" finds youtube.com before a page about you).
+ */
 export function suggest(query: string, limit = 6): Suggestion[] {
   const q = query.trim().toLowerCase();
   if (q.length < 1) return [];
+  const bare = (url: string) => url.toLowerCase().replace(/^https?:\/\/(www\.)?/, "");
+  const typed = bare(q);
   const seen = new Set<string>();
-  const out: Suggestion[] = [];
+  const starts: Suggestion[] = [];
+  const others: Suggestion[] = [];
   const take = (list: BrowserLink[], source: Suggestion["source"]) => {
     for (const entry of list) {
-      if (out.length >= limit) return;
-      if (seen.has(entry.url)) continue;
-      if (!entry.url.toLowerCase().includes(q) && !entry.title.toLowerCase().includes(q)) continue;
-      seen.add(entry.url);
-      out.push({ title: entry.title || hostOf(entry.url), url: entry.url, source });
+      const address = bare(entry.url).replace(/\/$/, "");
+      if (seen.has(address)) continue;
+      const first = typed !== "" && address.startsWith(typed);
+      if (!first && !entry.url.toLowerCase().includes(q) && !entry.title.toLowerCase().includes(q)) continue;
+      seen.add(address);
+      (first ? starts : others).push({ title: entry.title || hostOf(entry.url), url: entry.url, source });
     }
   };
   take(loadBookmarks(), "bookmark");
   take(loadHistory(), "history");
-  return out;
+  return [...starts, ...others].slice(0, limit);
 }
 
 export function searchLinks(list: BrowserLink[], query: string): BrowserLink[] {

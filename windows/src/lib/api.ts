@@ -167,6 +167,8 @@ export interface DownloadItem {
   activeTimeMs?: number;
   /** Epoch millis the file finished, when distinct from updatedAt. */
   completedAt?: number;
+  /** Non-empty for a social video, which yt-dlp fetches. */
+  format?: string;
 }
 
 export interface DownloadPrefs {
@@ -229,6 +231,12 @@ export const downloadsVerifyChecksum = (id: string): Promise<string> =>
   invoke<string>("downloads_verify_checksum", { id });
 export const downloadsStart = (id: string): Promise<void> => invoke<void>("downloads_start", { id });
 export const downloadsRetry = (id: string): Promise<void> => invoke<void>("downloads_retry", { id });
+/** The three below return how many rows changed. */
+export const downloadsPauseAll = (): Promise<number> => invoke<number>("downloads_pause_all");
+export const downloadsResumeAll = (): Promise<number> => invoke<number>("downloads_resume_all");
+export const downloadsRetryFailed = (): Promise<number> => invoke<number>("downloads_retry_failed");
+/** Ids of finished downloads whose file is no longer on disk. */
+export const downloadsMissing = (): Promise<string[]> => invoke<string[]>("downloads_missing");
 
 /** Start a gallery/post grab. Progress arrives on `vgallery:gallery-progress`. */
 export const galleryAlbumStart = (url: string, referer = "", folderName = ""): Promise<string> =>
@@ -287,6 +295,26 @@ export const browserForward = (label: string): Promise<void> =>
   invoke<void>("browser_forward", { label });
 export const browserReload = (label: string): Promise<void> =>
   invoke<void>("browser_reload", { label });
+export const browserStop = (label: string): Promise<void> => invoke<void>("browser_stop", { label });
+/** Gives the keyboard to a tab's page, or back to the app with "main". */
+export const browserFocus = (label: string): Promise<void> => invoke<void>("browser_focus", { label });
+/** Fills the screen while a page shows a full-screen video. */
+export const browserFullscreen = (on: boolean): Promise<void> =>
+  invoke<void>("browser_fullscreen", { on });
+/** Suspends a hidden tab; false when it is still in use (visible or playing sound). */
+export const browserSleep = (label: string): Promise<boolean> =>
+  invoke<boolean>("browser_sleep", { label });
+
+/** Payload of `vgallery:browser-state`. */
+export interface BrowserPageState {
+  label: string;
+  kind: "start" | "commit" | "history" | "done";
+  url: string;
+  canBack: boolean;
+  canForward: boolean;
+  ok: boolean;
+  error: string | null;
+}
 export interface SocialOption {
   label: string;
   format: string;
@@ -303,11 +331,14 @@ export interface SocialVideo {
 }
 export const socialInspect = (url: string, prefetch = false): Promise<SocialVideo> =>
   invoke<SocialVideo>("social_inspect", { url, prefetch });
+/** Checks what a YouTube page says about its own video and turns it into choices. */
+export const socialFromPage = (url: string, page: unknown): Promise<SocialVideo> =>
+  invoke<SocialVideo>("social_from_page", { url, page });
 export const browserCurrentUrl = (label: string): Promise<string> =>
   invoke<string>("browser_current_url", { label });
 export const browserClose = (label: string): Promise<void> =>
   invoke<void>("browser_close", { label });
-/** Base64 PNG of the page, used to keep it visible behind in-app overlays. */
+/** Base64 JPEG of the page, used to keep it visible behind in-app overlays. */
 export const browserCapture = (label: string): Promise<string> =>
   invoke<string>("browser_capture", { label });
 /** Clears the shared WebView2 cache and cookies. */
