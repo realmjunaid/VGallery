@@ -229,7 +229,7 @@ const ZOOM_KEY = "vgallery.browser.zoom.v1";
 
 export function saveSession(tabs: SavedTab[], activeId: string | null): void {
   try {
-    localStorage.setItem(SESSION_KEY, JSON.stringify({ tabs: tabs.slice(0, 40), activeId }));
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ tabs: tabs.slice(-100), activeId }));
   } catch {
     // Storage full or unavailable: restoring is a convenience, never a requirement.
   }

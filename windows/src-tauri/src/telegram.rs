@@ -1177,6 +1177,9 @@ pub struct DriveEntry {
     pub height: u32,
     pub created_at: i64,
     pub modified_at: i64,
+    /// When the file itself was last changed, not when it was uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_modified_at: Option<i64>,
     #[serde(default)]
     pub deleted: bool,
 }
@@ -1865,7 +1868,13 @@ async fn upload_one(
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let size = meta.len();
+    let file_modified_at = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_millis() as i64);
     let (kind, mime) = kind_and_mime(&name);
     emit_progress(app, "upload", &name, 0, size);
 
@@ -1966,6 +1975,7 @@ async fn upload_one(
         height,
         created_at: now_ms(),
         modified_at: now_ms(),
+        file_modified_at,
         deleted: false,
     })
 }
@@ -2748,6 +2758,7 @@ mod tests {
             height: 0,
             created_at: 1,
             modified_at: 1,
+            file_modified_at: None,
             deleted: false,
         };
         let mut newer = older.clone();
@@ -2784,6 +2795,17 @@ mod tests {
         assert_eq!(index.entries[0].msg_id, 2051);
         assert_eq!(index.entries[0].thumb_msg_id, Some(2052));
         assert_eq!(index.id_space.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn the_files_own_date_survives_a_save_and_may_be_missing() {
+        let mut index = parse_remote_index(&android_index(Some("server"), [2051, 2052])).unwrap();
+        assert_eq!(index.entries[0].file_modified_at, None);
+        index.entries[0].file_modified_at = Some(1_700_000_000_000);
+        let saved = serde_json::to_value(&index).unwrap();
+        assert_eq!(saved["entries"][0]["fileModifiedAt"], 1_700_000_000_000i64);
+        let read = parse_remote_index(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(read.entries[0].file_modified_at, Some(1_700_000_000_000));
     }
 
     #[test]
@@ -2914,6 +2936,7 @@ mod tests {
             height: 0,
             created_at: 0,
             modified_at: 0,
+            file_modified_at: None,
             deleted,
         };
         let index = DriveIndex {
@@ -3041,6 +3064,7 @@ mod part_tests {
             height: 0,
             created_at: 0,
             modified_at: 0,
+            file_modified_at: None,
             deleted: false,
         }
     }

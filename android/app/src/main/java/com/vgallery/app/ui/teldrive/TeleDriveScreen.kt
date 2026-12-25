@@ -1,6 +1,7 @@
 package com.vgallery.app.ui.teldrive
 
 import com.vgallery.app.data.telegram.folderChildrenOfKind
+import com.vgallery.app.data.telegram.inLocalOrder
 import com.vgallery.app.data.gallery.HomeTab
 import com.vgallery.app.ui.gallery.HomeTabs
 import com.vgallery.app.ui.gallery.AlbumCard
@@ -398,8 +399,12 @@ fun TeleDriveScreen(
                 ) { location ->
                     // One list, read once: the grid and the viewer must show exactly the same
                     // items (same folder, tab kind and tag filter, same order).
-                    val subfolders = folderChildrenOfKind(index, location.folder, location.tab.kind)
-                    val entries = viewModel.entries(location.folder, location.tab.kind, location.tagId)
+                    val subfolders = remember(index, location) {
+                        folderChildrenOfKind(index, location.folder, location.tab.kind)
+                    }
+                    val entries = remember(index, location) {
+                        viewModel.entries(location.folder, location.tab.kind, location.tagId)
+                    }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(6),
                         modifier = Modifier.fillMaxSize(),
@@ -563,7 +568,7 @@ fun TeleDriveScreen(
     // kind and tag filter, in grid order), starting at the tapped entry. An entry that is gone
     // from the index opens an empty viewer that reports it and closes.
     viewerEntryId?.let { openId ->
-        val viewerEntries = viewModel.entries(folder, tab.kind, tagId)
+        val viewerEntries = remember(index, folder, tab, tagId) { viewModel.entries(folder, tab.kind, tagId) }
         if (viewerEntries.none { it.id == openId } && viewerEntries.isEmpty()) {
             viewerEntryId = null
         } else {
@@ -1097,7 +1102,7 @@ private fun DriveFolderCard(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val first = entries.minByOrNull { it.name.lowercase() }?.id
+    val first = entries.inLocalOrder().firstOrNull()?.id
     val coverFile by produceState<File?>(initialValue = null, path, first, cacheGeneration) { value = retryingThumbnail(cover) }
     AlbumCard(
         album = DeviceAlbum(

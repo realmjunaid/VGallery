@@ -451,6 +451,8 @@ export interface DriveEntry {
   height: number;
   createdAt: number;
   modifiedAt: number;
+  /** When the file itself was last changed (ms); missing on older uploads. */
+  fileModifiedAt?: number;
   deleted: boolean;
 }
 

@@ -1,5 +1,6 @@
 package com.vgallery.app.data.telegram
 
+import com.vgallery.app.data.gallery.naturalCompare
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -166,6 +167,8 @@ data class DriveEntry(
     val width: Int = 0,
     val height: Int = 0,
     val extras: Map<String, String> = emptyMap(),
+    /** When the file itself was last changed, not when it was uploaded; 0 when unknown. */
+    val fileModifiedAt: Long = 0,
 ) {
     /** The parts to use, treating an older entry with no parts as a single one. */
     fun effectiveParts(): List<DrivePart> {
@@ -194,6 +197,7 @@ data class DriveEntry(
         put("parts", JSONArray(parts.map { it.toJson() }))
         if (width > 0) put("width", width)
         if (height > 0) put("height", height)
+        if (fileModifiedAt > 0) put("fileModifiedAt", fileModifiedAt)
         // Written back exactly as read (string, number, object…), so nothing is lost.
         extras.forEach { (key, value) -> put(key, decodeJsonValue(value)) }
     }
@@ -202,6 +206,7 @@ data class DriveEntry(
         private val KNOWN_KEYS = setOf(
             "id", "folder", "name", "mime", "kind", "size", "msgId", "thumbMsgId",
             "createdAt", "modifiedAt", "deleted", "parts", "width", "height",
+            "fileModifiedAt",
         )
 
         fun fromJson(obj: JSONObject) = DriveEntry(
@@ -220,6 +225,7 @@ data class DriveEntry(
             parts = obj.optJSONArray("parts").objects { DrivePart.fromJson(it) },
             width = obj.optInt("width", 0),
             height = obj.optInt("height", 0),
+            fileModifiedAt = obj.optLong("fileModifiedAt", 0L),
             extras = obj.keys().asSequence()
                 .filter { it !in KNOWN_KEYS }
                 .associateWith { encodeJsonValue(obj.get(it)) },
@@ -461,10 +467,17 @@ fun joinFolder(base: String, name: String): String {
 fun folderParts(path: String): List<String> =
     hostFolder(path).split('/').filter { it.isNotEmpty() }
 
+/**
+ * The order a Local folder shows its files in: by name, numbers counted as numbers. Upload
+ * times say nothing about it, and a merge may hand the entries over in any order.
+ */
+fun List<DriveEntry>.inLocalOrder(): List<DriveEntry> =
+    sortedWith { a, b -> naturalCompare(a.name, b.name).takeIf { it != 0 } ?: a.id.compareTo(b.id) }
+
 /** All folders directly under [path], from folder records and from where files live. */
 fun folderChildren(index: DriveIndex, path: String): List<String> {
     val base = hostFolder(path)
-    val found = sortedSetOf<String>()
+    val found = java.util.TreeSet<String>(::naturalCompare)
     val all = index.folders.filter { !it.deleted }.map { it.path } +
         index.entries.filter { !it.deleted }.map { it.folder }
     for (raw in all) {
@@ -534,7 +547,8 @@ fun folderCoverCandidates(index: DriveIndex, folder: String, kind: String? = nul
             val at = hostFolder(it.folder)
             !it.deleted && (at == base || at.startsWith(prefix)) && (kind == null || it.kind == kind)
         }
-        .sortedWith(compareBy<DriveEntry> { hostFolder(it.folder) != base }.thenBy { it.name.lowercase() })
+        .inLocalOrder()
+        .sortedBy { hostFolder(it.folder) != base }
 }
 
 /**

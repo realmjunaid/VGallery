@@ -12,6 +12,7 @@ import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.vgallery.app.di.ApplicationScope
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -443,7 +444,7 @@ class TeleDriveRepository @Inject constructor(
             .filter { kind == null || it.kind == kind }
             .filter { hostFolder(it.folder) == hostFolder(folder) }
             .filter { tagIds == null || it.id in tagIds }
-            .sortedByDescending { it.modifiedAt }
+            .inLocalOrder()
     }
 
     fun subfolders(folder: String): List<String> = folderChildren(_index.value, folder)
@@ -506,6 +507,7 @@ class TeleDriveRepository @Inject constructor(
                 try {
                     index = index.ensureFolder(job.folder)
                     val entry = uploadEntry(chat, temp, job.name, hostFolder(job.folder))
+                        .copy(fileModifiedAt = withContext(Dispatchers.IO) { fileModifiedAt(job.uri) })
                     index = index.withUploaded(entry)
                     changed = true
                     // Show the file in the library right away: the tab must not stay empty
@@ -957,6 +959,17 @@ class TeleDriveRepository @Inject constructor(
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
     }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
+
+    /** The file's own date in milliseconds, or 0: a picked document and MediaStore name it differently. */
+    private fun fileModifiedAt(uri: Uri): Long {
+        if (uri.scheme == "file") return File(uri.path.orEmpty()).lastModified()
+        fun read(column: String): Long = runCatching {
+            context.contentResolver.query(uri, arrayOf(column), null, null, null)
+                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
+        }.getOrNull() ?: 0L
+        return read(MediaStore.MediaColumns.DATE_MODIFIED).takeIf { it > 0 }?.times(1000)
+            ?: read(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+    }
 
     private fun treeDisplayName(treeUri: Uri): String? = runCatching {
         val docUri = DocumentsContract.buildDocumentUriUsingTree(

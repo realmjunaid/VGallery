@@ -220,19 +220,19 @@ function uid(): string {
   return `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function ensureSeedTab(): BrowserTab {
-  if (tabs.size === 0 && !sessionRestored) {
-    // First time the browser opens in this run: bring back last session's tabs.
-    sessionRestored = true;
-    const saved = loadSession();
-    if (saved) {
-      for (const entry of saved.tabs) {
-        tabs.set(entry.id, { id: entry.id, url: entry.url, title: entry.title, mobile: entry.mobile });
-      }
-      activeId = saved.activeId && tabs.has(saved.activeId) ? saved.activeId : saved.tabs[0].id;
-    }
+/** Once per run: brings back last session's pages, none of them in front. */
+function restoreSession(): void {
+  if (sessionRestored) return;
+  sessionRestored = true;
+  for (const { id, url, title, mobile } of loadSession()?.tabs ?? []) {
+    if (!isNtp(url)) tabs.set(id, { id, url, title, mobile });
   }
-  if (tabs.size === 0) {
+}
+
+function ensureSeedTab(): BrowserTab {
+  restoreSession();
+  // The browser starts on a new tab; the old ones wait in the list.
+  if (!activeId || tabs.size === 0) {
     const id = uid();
     tabs.set(id, { id, url: "about:blank", title: "New tab" });
     activeId = id;
@@ -2740,7 +2740,7 @@ export function openBrowserUrl(url: string, title?: string): void {
     title: title || hostOf(resolveOmnibox(url)),
   };
   // Bring last session's tabs back first, or saving this one would replace them.
-  if (!sessionRestored && loadSession()) ensureSeedTab();
+  restoreSession();
   tabs.set(id, tab);
   activeId = id;
   paintHook?.();

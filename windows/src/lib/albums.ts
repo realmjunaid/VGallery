@@ -1,4 +1,4 @@
-import type { FolderEntry, MediaItem } from "./api";
+import type { DriveEntry, FolderEntry, MediaItem } from "./api";
 import { naturalCompare } from "./format";
 
 export interface FolderGroup {
@@ -184,4 +184,19 @@ export function sortItems(items: MediaItem[], sort: "newest" | "name"): MediaIte
     copy.sort((a, b) => naturalCompare(a.name, b.name));
   }
   return copy;
+}
+
+/** The file's own date, or the upload's for files synced before it was recorded. */
+export function driveFileDate(entry: DriveEntry): number {
+  return entry.fileModifiedAt || entry.createdAt;
+}
+
+/** Orders TeleDrive files like `sortItems` orders a Local folder: the index itself has no order. */
+export function sortDriveEntries(entries: DriveEntry[], sort: "newest" | "name"): DriveEntry[] {
+  return [...entries].sort(
+    (a, b) =>
+      (sort === "newest" ? driveFileDate(b) - driveFileDate(a) : 0) ||
+      naturalCompare(a.name, b.name) ||
+      naturalCompare(a.id, b.id),
+  );
 }

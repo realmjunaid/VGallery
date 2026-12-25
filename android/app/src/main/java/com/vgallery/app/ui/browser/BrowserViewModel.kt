@@ -3,6 +3,7 @@ package com.vgallery.app.ui.browser
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebStorage
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vgallery.app.data.download.BrowserBookmark
@@ -133,12 +134,45 @@ private fun initialBrowserState(): BrowserUiState {
     )
 }
 
+private const val RUNNING_KEY = "browser_running"
+
+/**
+ * Puts last session's tabs before the ones open now. The browser starts on a new tab; only an app
+ * that Android dropped from memory while the user was away ([returning]) goes back to its page.
+ */
+internal fun BrowserUiState.withLastSession(
+    saved: SavedSession,
+    returning: Boolean,
+    wantsDesktop: (String) -> Boolean,
+): BrowserUiState {
+    val restored = saved.tabs.map {
+        BrowserTab(
+            url = it.url,
+            title = it.title.ifBlank { BrowserViewModel.hostLabel(it.url) },
+            muted = it.muted,
+            desktop = wantsDesktop(it.url),
+        )
+    }
+    val untouched = tabs.size == 1 && BrowserViewModel.isNewTabPage(tabs[0].url)
+    val active = restored.getOrNull(saved.activeIndex)
+    if (!returning || !untouched || active == null) return copy(tabs = restored + tabs)
+    return copy(
+        tabs = restored,
+        activeTabId = active.id,
+        addressBar = active.url,
+        pageTitle = active.title,
+        // The active tab's WebView is created with tab.url; nothing else to load.
+        pendingLoadUrl = null,
+    )
+}
+
 @OptIn(FlowPreview::class)
 @HiltViewModel
 class BrowserViewModel @Inject constructor(
     private val social: SocialDownloader,
     private val downloadRepository: DownloadRepository,
     private val preferences: AppPreferences,
+    savedState: SavedStateHandle,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(initialBrowserState())
@@ -217,12 +251,15 @@ class BrowserViewModel @Inject constructor(
                 _uiState.update { it.copy(searchEngine = engine) }
             }
         }
-        // Bring back last session's tabs, but only while this one is still untouched.
+        // Set only when Android itself dropped the app from memory; closing the app clears it.
+        val returning = savedState.get<Boolean>(RUNNING_KEY) == true
+        savedState[RUNNING_KEY] = true
+        // Bring back last session's tabs.
         viewModelScope.launch {
             val saved = SavedSession.parse(preferences.browserSessionJson.first())
             if (saved != null) {
                 desktopHosts = preferences.desktopSiteHosts.first()
-                restoreSession(saved)
+                _uiState.update { it.withLastSession(saved, returning, ::wantsDesktop) }
             }
             // Save the open tabs whenever they settle, so a restart (or a killed app) keeps them.
             _uiState
@@ -240,32 +277,8 @@ class BrowserViewModel @Inject constructor(
     private fun sessionOf(state: BrowserUiState): SavedSession? {
         val tabs = state.tabs.filter { SavedSession.isRestorable(it.url) }
         if (tabs.isEmpty()) return null
-        val active = tabs.indexOfFirst { it.id == state.activeTabId }.coerceAtLeast(0)
+        val active = tabs.indexOfFirst { it.id == state.activeTabId }
         return SavedSession(tabs.map { SavedTab(it.url, it.title, it.muted) }, active)
-    }
-
-    private fun restoreSession(saved: SavedSession) {
-        _uiState.update { state ->
-            val untouched = state.tabs.size == 1 && BrowserViewModel.isNewTabPage(state.tabs[0].url)
-            if (!untouched) return@update state
-            val tabs = saved.tabs.map {
-                BrowserTab(
-                    url = it.url,
-                    title = it.title.ifBlank { hostLabel(it.url) },
-                    muted = it.muted,
-                    desktop = wantsDesktop(it.url),
-                )
-            }
-            val active = tabs[saved.activeIndex.coerceIn(0, tabs.lastIndex)]
-            state.copy(
-                tabs = tabs,
-                activeTabId = active.id,
-                addressBar = active.url,
-                pageTitle = active.title,
-                // The active tab's WebView is created with tab.url; nothing else to load.
-                pendingLoadUrl = null,
-            )
-        }
     }
 
     fun setSearchEngine(engine: SearchEngine) {

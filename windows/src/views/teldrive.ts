@@ -47,6 +47,9 @@ import {
 } from "../lib/api";
 import { askDialog, animateOut, enterOnce, h, openSheet, toast } from "../lib/dom";
 import { icon } from "../lib/icons";
+import { driveFileDate, sortDriveEntries } from "../lib/albums";
+import { naturalCompare } from "../lib/format";
+import { loadSettings } from "../lib/settings";
 import { openFeed } from "./feed";
 import { telegramGuide } from "./telegramGuide";
 
@@ -822,10 +825,12 @@ export async function renderTeleDrive(
           hostFolder(entry.folder) === hostFolder(folder) ||
           hostFolder(entry.folder).startsWith(`${hostFolder(folder)}/`),
       );
-    return liveEntries(index)
+    const shown = liveEntries(index)
       .filter((entry) => (subTab === "photos" ? entry.kind === "image" : entry.kind === "video"))
       .filter(inTag)
       .filter((entry) => hostFolder(entry.folder) === hostFolder(currentFolder));
+    // The same order the Local tab is set to.
+    return sortDriveEntries(shown, loadSettings().sort);
   }
 
   function renderLibrary(): HTMLElement {
@@ -1021,7 +1026,7 @@ export async function renderTeleDrive(
     );
     const motion = tileMotion(`folder:${folder}`);
     const cover = h("span", { class: "td-folder-cover" }, icon("folder", 20));
-    const first = inSubtree.find((entry) => entry.thumbMsgId);
+    const first = sortDriveEntries(inSubtree.filter((entry) => entry.thumbMsgId), "name")[0];
     if (first) {
       void telegramThumb(first.id)
         .then((path) => {
@@ -1204,7 +1209,7 @@ export async function renderTeleDrive(
       ext: entry.name.includes(".") ? entry.name.split(".").pop()!.toLowerCase() : "",
       kind: isVideo ? "video" : "image",
       size: entry.size,
-      modified: entry.modifiedAt,
+      modified: Math.floor(driveFileDate(entry) / 1000),
       width: entry.width,
       height: entry.height,
     };
@@ -1431,7 +1436,7 @@ export async function renderTeleDrive(
                     ),
                     detailLine("Folder", entry.folder),
                     detailLine("Parts", String(entry.parts.length || 1)),
-                    detailLine("Modified", new Date(entry.modifiedAt).toLocaleString()),
+                    detailLine("Modified", new Date(driveFileDate(entry)).toLocaleString()),
                   ),
                 ),
               );
@@ -1749,7 +1754,7 @@ function folderChildren(index: DriveIndex, path: string): string[] {
     const child = rest.split("/")[0];
     if (child) found.add(joinFolder(base, child));
   }
-  return [...found].sort((a, b) => a.localeCompare(b));
+  return [...found].sort(naturalCompare);
 }
 
 /** Used by the main shell when a Local item is synced to TeleDrive. */

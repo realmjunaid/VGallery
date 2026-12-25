@@ -25,6 +25,7 @@ enum class SearchEngine(val id: String, val label: String, private val template:
 data class SavedTab(val url: String, val title: String, val muted: Boolean)
 
 /** The tabs to bring back on the next launch, and which one was open. */
+/** [activeIndex] is -1 when the user was on a new-tab page, which is not saved. */
 data class SavedSession(val tabs: List<SavedTab>, val activeIndex: Int) {
     fun toJson(): String = JSONObject().apply {
         put("active", activeIndex)
@@ -43,7 +44,7 @@ data class SavedSession(val tabs: List<SavedTab>, val activeIndex: Int) {
     }.toString()
 
     companion object {
-        private const val MAX_TABS = 30
+        private const val MAX_TABS = 100
 
         /** Only real web pages are worth restoring; the new-tab page is not. */
         fun isRestorable(url: String): Boolean =
@@ -53,16 +54,19 @@ data class SavedSession(val tabs: List<SavedTab>, val activeIndex: Int) {
             if (raw.isBlank()) return null
             val root = JSONObject(raw)
             val array = root.optJSONArray("tabs") ?: return null
-            val tabs = buildList {
+            val all = buildList {
                 for (i in 0 until array.length()) {
                     val obj = array.optJSONObject(i) ?: continue
                     val url = obj.optString("url")
                     if (!isRestorable(url)) continue
                     add(SavedTab(url, obj.optString("title"), obj.optBoolean("muted", false)))
                 }
-            }.take(MAX_TABS)
+            }
+            // Newer tabs stand last, so those are the ones to keep.
+            val tabs = all.takeLast(MAX_TABS)
+            val active = root.optInt("active", 0) - (all.size - tabs.size)
             if (tabs.isEmpty()) null
-            else SavedSession(tabs, root.optInt("active", 0).coerceIn(0, tabs.lastIndex))
+            else SavedSession(tabs, active.coerceIn(-1, tabs.lastIndex))
         }.getOrNull()
     }
 }
