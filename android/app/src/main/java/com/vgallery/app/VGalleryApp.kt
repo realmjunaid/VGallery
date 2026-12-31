@@ -52,6 +52,10 @@ class VGalleryApp : Application(), SingletonImageLoader.Factory {
             // The pre-1.3 thumbnail store (unbounded, keyed on the URI only). Replaced by
             // noBackupFilesDir/video_thumbs.
             File(filesDir, LEGACY_THUMBNAIL_DIR).deleteRecursively()
+            // Python, ffmpeg and yt-dlp as versions 1.5.5 to 1.5.9 unpacked them: often over 100 MB.
+            listOf("youtubedl-android", "yt-dlp-update", "yt-dlp-next")
+                .forEach { File(noBackupFilesDir, it).deleteRecursively() }
+            listOf("yt-dlp", "social-readings").forEach { File(cacheDir, it).deleteRecursively() }
         }
     }
 

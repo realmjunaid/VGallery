@@ -1,5 +1,9 @@
 package com.vgallery.app
 
+import com.vgallery.app.data.download.DownloadCategory
+import com.vgallery.app.ui.downloads.DownloadsKind
+import com.vgallery.app.ui.downloads.albumKey
+import com.vgallery.app.ui.downloads.buildAlbums
 import com.vgallery.app.data.download.DownloadItem
 import com.vgallery.app.data.download.DownloadStatus
 import com.vgallery.app.data.download.ProgressMeter
@@ -45,12 +49,9 @@ class DownloadProgressTest {
 
     @Test
     fun aRunningDownloadWithoutBytesSaysWhatItIsDoing() {
-        val social = download("a", DownloadStatus.RUNNING, format = "v:1080")
-        assertEquals("Preparing…", social.progressText())
-        assertNull(social.progressFraction)
+        assertNull(download("a", DownloadStatus.RUNNING).progressFraction)
         assertEquals("Connecting…", download("b", DownloadStatus.RUNNING, total = MB).progressText())
-        // A paused one is not preparing anything.
-        assertEquals("Paused", download("c", DownloadStatus.PAUSED, format = "v:1080").progressText())
+        assertEquals("Paused", download("c", DownloadStatus.PAUSED).progressText())
     }
 
     @Test
@@ -113,10 +114,10 @@ class DownloadProgressTest {
             describeFailure(IOException("write failed: ENOSPC (No space left on device)")).text,
         )
         assertTrue(describeFailure(UnknownHostException("Unable to resolve host")).text.contains("connection"))
-        // The social downloader's own words are kept, and it has already retried.
-        val social = describeFailure(IllegalStateException("This video is private"))
-        assertEquals("This video is private", social.text)
-        assertFalse(social.retryNow)
+        // The engine's own words are kept.
+        val own = describeFailure(IllegalStateException("This video is private"))
+        assertEquals("This video is private", own.text)
+        assertFalse(own.retryNow)
         assertEquals("The download failed.", describeFailure(RuntimeException()).text)
     }
 
@@ -146,7 +147,7 @@ class DownloadProgressTest {
     )
 
     private fun ids(tab: DownloadsTab, query: String = "", sort: DownloadsSort = DownloadsSort.NEWEST) =
-        buildDownloadsList(library, tab, query, sort).ids
+        buildDownloadsList(library, tab, query, sort).keys
 
     @Test
     fun theListIsFilteredSearchedAndSorted() {
@@ -173,5 +174,62 @@ class DownloadProgressTest {
         val done = download("a", DownloadStatus.COMPLETED, done = MB, total = MB)
         assertTrue(rowStatusText(done, missing = false).startsWith("1.0 MB · "))
         assertTrue(rowStatusText(done, missing = true).startsWith("File missing"))
+    }
+
+    private fun inAlbum(id: String, status: DownloadStatus, done: Long = 0, total: Long = -1, name: String = id, at: Long = 5) =
+        download(id, status, done = done, total = total, name = name, createdAt = at, localUri = "content://$id")
+            .copy(subfolder = "Summer", category = DownloadCategory.IMAGE)
+
+    private val mixed = library + listOf(
+        inAlbum("p1", DownloadStatus.COMPLETED, done = 5, total = 5, name = "beach one.jpg"),
+        inAlbum("p2", DownloadStatus.COMPLETED, done = 6, total = 6),
+        inAlbum("p3", DownloadStatus.RUNNING, done = 5, total = 10),
+    )
+
+    private fun rows(tab: DownloadsTab = DownloadsTab.ALL, query: String = "", kind: DownloadsKind? = null, album: String? = null) =
+        buildDownloadsList(mixed, tab, query, DownloadsSort.NEWEST, kind, album)
+
+    @Test
+    fun anAlbumIsOneRowThatCountsOnce() {
+        val all = rows()
+        assertEquals(listOf(albumKey("Summer"), "off", "bad", "run", "old"), all.keys)
+        assertEquals(mixed.map { it.id }.toSet(), all.ids)
+        assertEquals(5, all.counts[DownloadsTab.ALL])
+        assertEquals(2, all.counts[DownloadsTab.ACTIVE])
+        // One of its files still runs, so the album is not finished.
+        assertEquals(listOf("old"), rows(DownloadsTab.FINISHED).keys)
+        assertEquals(listOf(albumKey("Summer")), rows(kind = DownloadsKind.ALBUMS).keys)
+        assertEquals(listOf("off", "bad", "run", "old"), rows(kind = DownloadsKind.FILES).keys)
+    }
+
+    @Test
+    fun anOpenAlbumListsItsFilesInTheOrderOfThePost() {
+        val open = rows(tab = DownloadsTab.FAILED, album = "Summer")
+        assertEquals(listOf("p1", "p2", "p3"), open.keys)
+        assertTrue(open.canPause)
+        assertEquals(0, open.failed)
+    }
+
+    @Test
+    fun searchFindsAlbumsByNameAndTheFilesInsideThem() {
+        assertEquals(listOf(albumKey("Summer")), rows(query = "summer").keys)
+        assertEquals(listOf("p1", "off", "bad", "old"), rows(query = "beach").keys)
+    }
+
+    @Test
+    fun anAlbumSaysHowFarItIs() {
+        val running = buildAlbums(mixed).getValue(albumKey("Summer"))
+        assertEquals("2 / 3 · 1 downloading", running.statusText)
+        assertEquals(2.5f / 3, running.fraction, 0.001f)
+        assertEquals("content://p1", running.coverUri)
+        // The post is still being read and has more files than are queued.
+        assertEquals("2 / 9 · 1 downloading", buildAlbums(mixed, expected = mapOf("Summer" to 9)).values.single().statusText)
+
+        val done = mixed.filter { it.id == "p1" || it.id == "p2" }
+        assertTrue(buildAlbums(done).values.single().statusText.startsWith("2 files · "))
+        assertEquals("content://p2", buildAlbums(done, missing = setOf("p1")).values.single().coverUri)
+        assertTrue(buildAlbums(done, missing = setOf("p1", "p2")).values.single().statusText.startsWith("Files missing"))
+        val broken = done + inAlbum("p4", DownloadStatus.FAILED)
+        assertTrue(buildAlbums(broken).values.single().statusText.startsWith("2 / 3 saved · 1 failed · "))
     }
 }

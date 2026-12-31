@@ -48,9 +48,8 @@ fun DownloadItem.progressText(): String {
         else -> null
     }
     return when {
-        // A social page is read by yt-dlp first, which takes a while.
-        isStarting -> if (format != null) "Preparing…" else "Connecting…"
-        // Every byte is here; joining the streams or copying to Downloads is still going on.
+        isStarting -> "Connecting…"
+        // Every byte is here; copying to Downloads is still going on.
         status == DownloadStatus.RUNNING && totalBytes > 0L && bytesDownloaded >= totalBytes -> "Finishing…"
         status == DownloadStatus.RUNNING -> listOfNotNull(
             percent,
@@ -139,7 +138,7 @@ fun describeFailure(error: Throwable): DownloadFailure {
             DownloadFailure("The connection dropped. Retry to continue.", true)
         has("file was empty") ->
             DownloadFailure("The site sent an empty file.", true)
-        // The rest already read well: the social downloader words its own errors.
+        // The rest already read well: the engine words its own errors.
         else -> DownloadFailure(message.ifBlank { "The download failed." }, error is java.io.IOException)
     }
 }

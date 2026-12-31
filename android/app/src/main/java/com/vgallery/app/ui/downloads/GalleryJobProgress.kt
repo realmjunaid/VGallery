@@ -1,50 +1,25 @@
 package com.vgallery.app.ui.downloads
 
-/** Live progress for a gallery/post album grab shown in the download list. */
+/** A gallery/post page being read. Once its files are queued, the album's own card takes over. */
 data class GalleryJobProgress(
     val id: String,
     val title: String,
-    val galleryUrl: String,
-    val phase: Phase,
     /** Viewer pages resolved while grabbing links. */
     val grabDone: Int = 0,
     /** Total files expected on the post (from Length / discovered). */
     val grabTotal: Int = 0,
-    val downloadCompleted: Int = 0,
-    val downloadRunning: Int = 0,
-    val downloadQueued: Int = 0,
-    val downloadFailed: Int = 0,
-    val downloadTotal: Int = 0,
     val message: String = "",
+    /** Set when the page could not be read (to its end). */
     val error: String? = null,
 ) {
-    enum class Phase { SCANNING, DOWNLOADING, DONE, FAILED }
+    val progressFraction: Float
+        get() = if (grabTotal <= 0) 0f else (grabDone.toFloat() / grabTotal).coerceIn(0f, 1f)
 
-    val downloadProgressFraction: Float
+    val statusLine: String
         get() = when {
-            downloadTotal <= 0 -> 0f
-            else -> (downloadCompleted.toFloat() / downloadTotal.toFloat()).coerceIn(0f, 1f)
-        }
-
-    val grabProgressFraction: Float
-        get() = when {
-            grabTotal <= 0 -> 0f
-            else -> (grabDone.toFloat() / grabTotal.toFloat()).coerceIn(0f, 1f)
-        }
-
-    val statusLine: String = when (phase) {
-        Phase.SCANNING -> when {
+            error != null -> error
             grabTotal > 0 -> "Grabbing $grabDone / $grabTotal files…"
             grabDone > 0 -> "Grabbing links… ($grabDone)"
             else -> message.ifBlank { "Scanning post…" }
         }
-        Phase.DOWNLOADING -> buildString {
-            append("Downloaded $downloadCompleted / $downloadTotal")
-            if (downloadRunning > 0) append(" · $downloadRunning downloading")
-            if (downloadQueued > 0) append(" · $downloadQueued queued")
-            if (downloadFailed > 0) append(" · $downloadFailed failed")
-        }
-        Phase.DONE -> "Done — $downloadCompleted / $downloadTotal saved"
-        Phase.FAILED -> error?.takeIf { it.isNotBlank() } ?: message.ifBlank { "Failed" }
-    }
 }

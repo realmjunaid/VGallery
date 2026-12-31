@@ -61,6 +61,7 @@ object AdBlocker {
         if (!isActive(enabled, pageHost, exceptions)) return null
         val page = pageHost?.lowercase(Locale.US)
         val url = request.url?.toString() ?: return null
+        FilterLists.awaitLoaded()
         // Never block the main document of the page itself — only subresources / navigations
         // that match ad hosts or ad path markers.
         if (request.isForMainFrame) {
@@ -74,6 +75,50 @@ object AdBlocker {
     fun isPopupAd(url: String, pageHost: String?): Boolean =
         isAdHost(runCatching { android.net.Uri.parse(url).host }.getOrNull()) ||
             FilterLists.engine?.blocks(url, pageHost, "popup") == true
+
+    /** True when a page may not send the user on to [url]: an ad network, or a page the lists refuse. */
+    fun isAdPage(url: String, pageHost: String?): Boolean {
+        val host = hostOf(url) ?: return false
+        return !FilterEngine.sameSite(host, pageHost) &&
+            (isAdHost(host) || FilterLists.engine?.blocks(url, pageHost, FilterEngine.DOCUMENT) == true)
+    }
+
+    /** What to do with a window a page wants to open. */
+    enum class Popup { OPEN, ASK, DROP }
+
+    /**
+     * Popup ads change their address daily, so a list alone never catches them. What gives them
+     * away is that the user tapped something else: a window on another site opens by itself only
+     * when it is where the tapped link ([tappedLink]) goes, or a sign-in or share page.
+     */
+    fun popup(url: String, pageHost: String?, tappedLink: String?): Popup {
+        val host = hostOf(url)
+        return when {
+            isPopupAd(url, pageHost) -> Popup.DROP
+            host != null && FilterEngine.sameSite(host, pageHost) -> Popup.OPEN
+            tappedLink != null && leadsTo(tappedLink, url) -> Popup.OPEN
+            // Another app's link (the Play Store) that nobody tapped.
+            host == null || !url.startsWith("http", ignoreCase = true) -> Popup.DROP
+            WINDOW_SITES.any { FilterEngine.sameSite(host, it) } -> Popup.OPEN
+            else -> Popup.ASK
+        }
+    }
+
+    /** Sites add tracking to a link as it is tapped, so the same site is close enough. */
+    private fun leadsTo(link: String, url: String): Boolean {
+        val linkHost = hostOf(link)
+        return if (linkHost == null) link == url else hostOf(url)?.let { FilterEngine.sameSite(it, linkHost) } == true
+    }
+
+    private fun hostOf(url: String): String? =
+        runCatching { android.net.Uri.parse(url).host }.getOrNull()?.lowercase(Locale.US)?.ifEmpty { null }
+
+    /** Sign-in, payment and share pages that sites open from a button instead of a link. */
+    private val WINDOW_SITES = listOf(
+        "google.com", "youtube.com", "facebook.com", "apple.com", "microsoftonline.com", "live.com", "github.com",
+        "twitter.com", "x.com", "linkedin.com", "t.me", "telegram.org", "wa.me", "whatsapp.com",
+        "pinterest.com", "reddit.com", "discord.com", "paypal.com", "stripe.com", "bkash.com",
+    )
 
     /** The WebView does not say what a request is for; its Accept header and extension do. */
     private fun typeOf(request: WebResourceRequest): String {

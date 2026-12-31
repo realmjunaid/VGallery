@@ -7,7 +7,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.vgallery.app.data.download.DownloadRequest
 import com.vgallery.app.data.download.DownloadStatus
 import com.vgallery.app.data.download.ParallelDownloadEngine
-import com.vgallery.app.data.download.SocialDownloader
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -33,7 +32,7 @@ import kotlin.concurrent.thread
 class DownloadEngineTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
-    private val engine = ParallelDownloadEngine(SocialDownloader(context), context)
+    private val engine = ParallelDownloadEngine(context)
     private val body = ByteArray(400_000) { (it * 31 % 251).toByte() }
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
 

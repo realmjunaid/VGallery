@@ -27,7 +27,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import com.yausername.youtubedl_android.YoutubeDL
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.coroutineContext
@@ -46,7 +45,6 @@ typealias DownloadProgressCallback = (
  */
 @Singleton
 class ParallelDownloadEngine @Inject constructor(
-    private val social: SocialDownloader,
     @ApplicationContext private val context: Context,
 ) {
 
@@ -66,13 +64,11 @@ class ParallelDownloadEngine @Inject constructor(
     suspend fun pause(id: String) {
         pauseFlags[id] = true
         jobs[id]?.cancel()
-        social.stop(id)
     }
 
     suspend fun cancel(id: String) {
         pauseFlags.remove(id)
         jobs[id]?.cancel()
-        social.stop(id)
         deleteWorkDir(id)
     }
 
@@ -94,9 +90,8 @@ class ParallelDownloadEngine @Inject constructor(
         workDir.mkdirs()
 
         try {
-            item.format?.let { format ->
-                return@withContext downloadSocial(item, format, workDir, onProgress, onMetaResolved)
-            }
+            // Left in the list by an earlier version; its link is a web page, not a file.
+            check(item.format == null) { "The app no longer downloads videos from social sites." }
             if (!request.megaKeyB64.isNullOrBlank()) {
                 return@withContext downloadMegaEncrypted(
                     id = id,
@@ -198,38 +193,6 @@ class ParallelDownloadEngine @Inject constructor(
         }
     }
 
-    /** A video or audio from a social page, fetched by yt-dlp and published like any file. */
-    private suspend fun downloadSocial(
-        item: DownloadItem,
-        format: String,
-        workDir: File,
-        onProgress: DownloadProgressCallback,
-        onMetaResolved: (fileName: String, mimeType: String?) -> Unit,
-    ): String {
-        val file = try {
-            social.download(item.id, item.url, format, workDir) { bytes, total, speed ->
-                // A pause while yt-dlp was still being set up found no process to stop.
-                if (pauseFlags[item.id] == true) social.stop(item.id)
-                onProgress(bytes, total, speed)
-            }
-        } catch (e: Exception) {
-            if (pauseFlags.remove(item.id) == true) throw PauseRequestedException()
-            if (e is YoutubeDL.CanceledException) throw CancellationException("Download cancelled.")
-            // Not an IOException: yt-dlp has already retried, and its message says why.
-            throw IllegalStateException(socialErrorText(e.message))
-        }
-        val mime = when (file.extension.lowercase()) {
-            "mp4" -> "video/mp4"
-            "webm" -> "video/webm"
-            "mkv" -> "video/x-matroska"
-            "m4a" -> "audio/mp4"
-            "mp3" -> "audio/mpeg"
-            else -> guessMimeType(file.name)
-        }
-        onMetaResolved(file.name, mime)
-        return publishDownload(file, file.name, mime, item.subfolder)
-    }
-
     /**
      * Partials live under [Context.getFilesDir] (not cache) so a process death / minimize
      * does not lose bytes the system might purge from cacheDir.
@@ -252,8 +215,8 @@ class ParallelDownloadEngine @Inject constructor(
     }
 
     /**
-     * Bytes really on disk for [id], or null when only the caller knows (yt-dlp's own part
-     * files). The part file of a segmented download has its full length from the start, so
+     * Bytes really on disk for [id], or null when only the caller knows (another
+     * version's part files). The part file of a segmented download has its full length from the start, so
      * its size says nothing.
      */
     fun savedBytes(id: String): Long? {

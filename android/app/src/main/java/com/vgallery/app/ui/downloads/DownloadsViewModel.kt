@@ -1,6 +1,7 @@
 package com.vgallery.app.ui.downloads
 
 import android.content.Context
+import android.webkit.WebSettings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vgallery.app.data.download.DownloadCategory
@@ -14,6 +15,7 @@ import com.vgallery.app.data.download.summarize
 import com.vgallery.app.data.preferences.AppPreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -36,7 +39,7 @@ import javax.inject.Inject
 class DownloadsViewModel @Inject constructor(
     private val repository: DownloadRepository,
     private val preferences: AppPreferences,
-    @ApplicationContext context: Context,
+    @ApplicationContext private val context: Context,
 ) : ViewModel() {
 
     private val uiPrefs = context.getSharedPreferences("downloads_ui", Context.MODE_PRIVATE)
@@ -66,9 +69,21 @@ class DownloadsViewModel @Inject constructor(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
+    private val _kind = MutableStateFlow<DownloadsKind?>(null)
+    internal val kind: StateFlow<DownloadsKind?> = _kind.asStateFlow()
+
+    /** The folder of the album whose files are listed. */
+    private val _album = MutableStateFlow<String?>(null)
+
     internal val list: StateFlow<DownloadsListState> =
-        combine(ticks, _tab, _query, _sort) { items, tab, query, sort ->
-            buildDownloadsList(items, tab, query.orEmpty(), sort)
+        combine(
+            ticks,
+            _tab,
+            combine(_query, _kind) { query, kind -> query.orEmpty() to kind },
+            _sort,
+            _album,
+        ) { items, tab, (query, kind), sort, album ->
+            buildDownloadsList(items, tab, query, sort, kind, album)
         }
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadsListState())
@@ -95,32 +110,16 @@ class DownloadsViewModel @Inject constructor(
     private val _galleryJobs = MutableStateFlow<List<GalleryJobProgress>>(emptyList())
     val galleryJobs: StateFlow<List<GalleryJobProgress>> = _galleryJobs.asStateFlow()
 
-    private val _galleryBusy = MutableStateFlow(false)
-    val galleryBusy: StateFlow<Boolean> = _galleryBusy.asStateFlow()
-
-    private val _galleryStatus = MutableStateFlow<String?>(null)
-    /** Single-line status for the add dialog / top banner. */
-    val galleryStatus: StateFlow<String?> = _galleryStatus.asStateFlow()
+    /** Read by the album rows one at a time, like [itemsById]. */
+    internal val albums: StateFlow<Map<String, DownloadAlbum>> =
+        combine(ticks, _missing, _galleryJobs) { items, missing, jobs ->
+            buildAlbums(items, missing, jobs.filter { it.error == null }.associate { it.title to it.grabTotal })
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     init {
-        viewModelScope.launch {
-            ticks.flowOn(Dispatchers.Default).collect { list ->
-                withContext(Dispatchers.Default) {
-                    syncGalleryJobsFromItems(list)
-                    checkFiles(list)
-                }
-            }
-        }
-        viewModelScope.launch {
-            _galleryJobs.collect { jobs ->
-                _galleryBusy.value = jobs.any { it.phase == GalleryJobProgress.Phase.SCANNING }
-                val active = jobs.firstOrNull {
-                    it.phase == GalleryJobProgress.Phase.SCANNING ||
-                        it.phase == GalleryJobProgress.Phase.DOWNLOADING
-                }
-                _galleryStatus.value = active?.statusLine ?: jobs.firstOrNull()?.statusLine
-            }
-        }
+        viewModelScope.launch(Dispatchers.Default) { ticks.collect(::checkFiles) }
     }
 
     fun pause(id: String) = repository.pause(id)
@@ -133,12 +132,25 @@ class DownloadsViewModel @Inject constructor(
         repository.retry(id)
     }
 
+    fun pauseMany(ids: Set<String>) = repository.pauseMany(ids)
+    fun resumeMany(ids: Set<String>) = repository.resumeMany(ids)
+    fun retryMany(ids: Set<String>) = repository.retryMany(ids)
+
     fun pauseAll() = repository.pauseAllRunning()
     fun resumeAll() = repository.resumeAll()
     fun retryFailed() = repository.retryFailed()
 
     internal fun selectTab(tab: DownloadsTab) {
         _tab.value = tab
+    }
+
+    internal fun showKind(kind: DownloadsKind?) {
+        _kind.value = kind
+    }
+
+    /** Lists the files of the album saved in [folder]; null goes back to the whole list. */
+    fun openAlbum(folder: String?) {
+        _album.value = folder
     }
 
     fun search(query: String?) {
@@ -151,7 +163,7 @@ class DownloadsViewModel @Inject constructor(
     }
 
     fun finishedIds(): Set<String> = repository.items.value
-        .filter { it.status == DownloadStatus.COMPLETED }
+        .filter { it.status == DownloadStatus.COMPLETED && (_album.value == null || it.subfolder == _album.value) }
         .mapTo(HashSet()) { it.id }
 
     /** Files can be deleted while the app is in the background, so look at them all again. */
@@ -212,58 +224,32 @@ class DownloadsViewModel @Inject constructor(
         }
         val jobId = UUID.randomUUID().toString()
         viewModelScope.launch {
-            upsertJob(
-                GalleryJobProgress(
-                    id = jobId,
-                    title = "Gallery album",
-                    galleryUrl = url,
-                    phase = GalleryJobProgress.Phase.SCANNING,
-                    message = "Scanning post…",
-                ),
-            )
+            upsertJob(GalleryJobProgress(id = jobId, title = "Gallery album"))
             try {
                 val pageUrl = GalleryAlbumCrawler.normalizeGalleryUrl(url) ?: url
                 val cookies = GalleryAlbumCrawler.mergeCookiesFor(url, pageUrl)
                 var folder = folderName?.takeIf { it.isNotBlank() }.orEmpty()
                 var queued = 0
-                val album = GalleryAlbumCrawler.crawl(
+                // A site's browser check (Cloudflare) ties its cookie to the browser that passed it.
+                val userAgent = withContext(Dispatchers.Default) {
+                    runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull()
+                }
+                GalleryAlbumCrawler.crawl(
                     galleryUrl = url,
                     cookies = cookies,
-                    userAgent = null,
+                    userAgent = userAgent,
                     onProgress = { phase, done, total ->
-                        val current = _galleryJobs.value.firstOrNull { it.id == jobId }
                         upsertJob(
                             GalleryJobProgress(
                                 id = jobId,
-                                title = folder.ifBlank {
-                                    current?.title ?: "Gallery album"
-                                },
-                                galleryUrl = url,
-                                phase = if (queued > 0) {
-                                    GalleryJobProgress.Phase.DOWNLOADING
-                                } else {
-                                    GalleryJobProgress.Phase.SCANNING
-                                },
+                                title = folder.ifBlank { "Gallery album" },
                                 grabDone = done.coerceAtLeast(0),
                                 grabTotal = total.coerceAtLeast(0),
-                                downloadTotal = maxOf(queued, current?.downloadTotal ?: 0),
-                                downloadQueued = queued,
                                 message = phase,
                             ),
                         )
                     },
-                    onMeta = { title, _ ->
-                        if (folder.isBlank()) folder = title
-                        upsertJob(
-                            GalleryJobProgress(
-                                id = jobId,
-                                title = folder,
-                                galleryUrl = url,
-                                phase = GalleryJobProgress.Phase.SCANNING,
-                                message = "Grabbing…",
-                            ),
-                        )
-                    },
+                    onMeta = { title, _ -> if (folder.isBlank()) folder = title },
                     onFile = { file ->
                         if (!GalleryAlbumCrawler.isArchiveUrlOrName(file.mediaUrl) &&
                             !GalleryAlbumCrawler.isArchiveUrlOrName(file.fileName)
@@ -273,38 +259,21 @@ class DownloadsViewModel @Inject constructor(
                                 pageUrl = pageUrl,
                                 folder = folder.ifBlank { "gallery" },
                                 referer = referer,
+                                userAgent = userAgent,
                             )
                             queued++
                         }
                     },
                 )
-                if (folder.isBlank()) folder = album.title
-                upsertJob(
-                    GalleryJobProgress(
-                        id = jobId,
-                        title = folder,
-                        galleryUrl = album.galleryUrl,
-                        phase = GalleryJobProgress.Phase.DOWNLOADING,
-                        grabDone = album.files.size,
-                        grabTotal = album.files.size,
-                        downloadTotal = queued.coerceAtLeast(album.files.size),
-                        downloadQueued = queued,
-                        message = "Downloading $queued files…",
-                    ),
-                )
-                syncGalleryJobsFromItems(repository.items.value)
+                if (queued == 0) throw IOException("No media found on this post")
+                // From here on the album's own card tells the rest.
+                dismissGalleryJob(jobId)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                upsertJob(
-                    GalleryJobProgress(
-                        id = jobId,
-                        title = _galleryJobs.value.firstOrNull { it.id == jobId }?.title
-                            ?: "Gallery album",
-                        galleryUrl = url,
-                        phase = GalleryJobProgress.Phase.FAILED,
-                        message = "Gallery failed",
-                        error = e.message ?: "error",
-                    ),
-                )
+                val job = _galleryJobs.value.firstOrNull { it.id == jobId }
+                    ?: GalleryJobProgress(id = jobId, title = "Gallery album")
+                upsertJob(job.copy(error = e.message?.ifBlank { null } ?: "The post could not be read."))
             }
         }
     }
@@ -314,6 +283,7 @@ class DownloadsViewModel @Inject constructor(
         pageUrl: String,
         folder: String,
         referer: String?,
+        userAgent: String?,
     ) {
         val ext = file.fileName.substringAfterLast('.', "")
         val fileCookies = GalleryAlbumCrawler.mergeCookiesFor(
@@ -329,6 +299,7 @@ class DownloadsViewModel @Inject constructor(
                     GalleryAlbumCrawler.mimeForExt(ext)
                 },
                 cookies = fileCookies,
+                userAgent = userAgent,
                 referer = referer?.takeIf { it.isNotBlank() } ?: file.pageUrl,
                 category = GalleryAlbumCrawler.categoryForExt(ext),
                 subfolder = folder,
@@ -341,60 +312,10 @@ class DownloadsViewModel @Inject constructor(
         _galleryJobs.update { list -> list.filterNot { it.id == id } }
     }
 
-    fun clearGalleryStatus() {
-        // Keep jobs; only clear finished banners if needed — no-op for list UI.
-    }
-
     private fun upsertJob(job: GalleryJobProgress) {
         _galleryJobs.update { list ->
             val without = list.filterNot { it.id == job.id }
             listOf(job) + without
-        }
-    }
-
-    private fun syncGalleryJobsFromItems(list: List<DownloadItem>) {
-        if (_galleryJobs.value.isEmpty()) return
-        _galleryJobs.update { jobs ->
-            jobs.map { job ->
-                if (job.phase == GalleryJobProgress.Phase.SCANNING ||
-                    job.phase == GalleryJobProgress.Phase.FAILED
-                ) {
-                    return@map job
-                }
-                val folder = job.title
-                val group = list.filter { it.subfolder == folder }
-                if (group.isEmpty() && job.downloadTotal <= 0) return@map job
-                val completed = group.count { it.status == DownloadStatus.COMPLETED }
-                val running = group.count { it.status == DownloadStatus.RUNNING }
-                val queued = group.count {
-                    it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.PAUSED
-                }
-                val failed = group.count {
-                    it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED
-                }
-                val total = maxOf(job.downloadTotal, group.size)
-                val phase = when {
-                    total > 0 && completed + failed >= total && running == 0 && queued == 0 ->
-                        if (failed > 0 && completed == 0) GalleryJobProgress.Phase.FAILED
-                        else GalleryJobProgress.Phase.DONE
-                    else -> GalleryJobProgress.Phase.DOWNLOADING
-                }
-                job.copy(
-                    phase = phase,
-                    downloadCompleted = completed,
-                    downloadRunning = running,
-                    downloadQueued = queued,
-                    downloadFailed = failed,
-                    downloadTotal = total,
-                    grabDone = maxOf(job.grabDone, total),
-                    grabTotal = maxOf(job.grabTotal, total),
-                    error = if (phase == GalleryJobProgress.Phase.FAILED) {
-                        group.firstOrNull { it.errorMessage != null }?.errorMessage
-                    } else {
-                        null
-                    },
-                )
-            }
         }
     }
 

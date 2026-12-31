@@ -3,6 +3,8 @@ package com.vgallery.app.ui.browser
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -49,6 +51,30 @@ internal fun externalLinkIntent(url: String): Intent? {
  */
 internal fun configurePopupWindows(settings: WebSettings) {
     settings.setSupportMultipleWindows(false)
+}
+
+/** Where the link under the last tap goes, or null when the tap was not on a link. */
+internal fun tappedLink(webView: WebView): String? {
+    val type = webView.hitTestResult.type
+    if (type != WebView.HitTestResult.SRC_ANCHOR_TYPE && type != WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) return null
+    // For a linked picture the hit result holds the picture's address; this holds the link's.
+    val message = Handler(Looper.getMainLooper()).obtainMessage()
+    webView.requestFocusNodeHref(message)
+    return message.data.getString("url")?.ifBlank { null }
+}
+
+/**
+ * Finds "tab-unders": one tap opens the site's own page in a new window and sends the page left
+ * behind to an ad.
+ */
+internal class TabUnderGuard(private val windowMs: Long = 1_500L) {
+    private var windowAt = Long.MIN_VALUE / 2
+
+    fun windowAsked(nowMs: Long) {
+        windowAt = nowMs
+    }
+
+    fun suspects(nowMs: Long): Boolean = nowMs - windowAt < windowMs
 }
 
 /** Takes a WebView whose renderer has died off the screen; it can never be used again. */

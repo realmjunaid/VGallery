@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Check
@@ -81,6 +83,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -97,6 +100,7 @@ import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -132,6 +136,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -156,8 +161,6 @@ private val DmRow: Color
     @Composable @ReadOnlyComposable get() = SurfaceVariant
 private val DmTabActive: Color
     @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
-private val DmResumeYes: Color
-    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 private val DmAccent: Color
     @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 private val DmText: Color
@@ -177,6 +180,8 @@ private val Tabular = TextStyle(fontFeatureSettings = "tnum")
 internal enum class RowAction {
     TOGGLE, SELECT, PAUSE, START, RETRY, CANCEL, OPEN, SHARE, FOLDER, REMOVE, COPY_LINK, RENAME, PROPERTIES
 }
+
+internal enum class AlbumAction { TOGGLE, OPEN, PAUSE, RESUME, RETRY, FOLDER, REMOVE }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -215,33 +220,36 @@ fun DownloadsScreen(
     var addLinkWifiOnly by remember { mutableStateOf(false) }
     var addLinkGalleryMode by remember { mutableStateOf(false) }
 
-    val galleryBusy by viewModel.galleryBusy.collectAsStateWithLifecycle()
-    val galleryStatus by viewModel.galleryStatus.collectAsStateWithLifecycle()
     val galleryJobs by viewModel.galleryJobs.collectAsStateWithLifecycle()
+    val albums = viewModel.albums.collectAsStateWithLifecycle()
+    val kind by viewModel.kind.collectAsStateWithLifecycle()
+    val runningJob = galleryJobs.firstOrNull { it.error == null }
 
     val selectionMode = selectedIds.isNotEmpty()
-    val visibleGalleryJobs = remember(galleryJobs, tab) {
-        when (tab) {
-            DownloadsTab.ALL -> galleryJobs
-            DownloadsTab.ACTIVE -> galleryJobs.filter {
-                it.phase == GalleryJobProgress.Phase.SCANNING ||
-                    it.phase == GalleryJobProgress.Phase.DOWNLOADING
-            }
-            DownloadsTab.FINISHED -> galleryJobs.filter {
-                it.phase == GalleryJobProgress.Phase.DONE
-            }
-            DownloadsTab.FAILED -> galleryJobs.filter {
-                it.phase == GalleryJobProgress.Phase.FAILED
-            }
+    val visible = list.keys
+    val openAlbum = list.album
+    val visibleGalleryJobs = remember(galleryJobs, tab, kind, list) {
+        galleryJobs.filter { job ->
+            val failed = job.error != null
+            openAlbum == null && kind != DownloadsKind.FILES &&
+                (tab == DownloadsTab.ALL || tab == if (failed) DownloadsTab.FAILED else DownloadsTab.ACTIVE) &&
+                // The album's own row says the rest as soon as it is there.
+                (failed || albumKey(job.title) !in visible)
         }
     }
 
-    val visible = list.ids
     // The summary is one line that is there only while something runs.
     val showSummary by remember { derivedStateOf { summary.value != null } }
-    val listState = rememberLazyListState()
+    // An album opens at its top, and going back finds the list where it was left.
+    val mainListState = rememberLazyListState()
+    val albumListState = remember(openAlbum) { LazyListState() }
+    val listState = if (openAlbum == null) mainListState else albumListState
 
     BackHandler(enabled = isActive && query != null && !selectionMode) { viewModel.search(null) }
+    BackHandler(enabled = isActive && openAlbum != null && !selectionMode) { viewModel.openAlbum(null) }
+    LaunchedEffect(openAlbum, visible.isEmpty()) {
+        if (openAlbum != null && visible.isEmpty()) viewModel.openAlbum(null)
+    }
     BackHandler(enabled = isActive && selectionMode) { selectedIds = emptySet() }
 
     LifecycleResumeEffect(viewModel) {
@@ -252,14 +260,23 @@ fun DownloadsScreen(
     // New rows (and the summary line) are added at the top; follow them when the list is there.
     // This runs before the list is measured, while it still remembers its old position.
     val firstId = listOf(showSummary, visibleGalleryJobs.firstOrNull()?.id, visible.firstOrNull())
-    val shownFirst = remember { arrayOf(firstId) }
+    val shownFirst = remember(openAlbum) { arrayOf(firstId) }
     SideEffect {
         if (shownFirst[0] != firstId) {
             shownFirst[0] = firstId
             if (listState.firstVisibleItemIndex == 0) listState.requestScrollToItem(0)
         }
     }
-    LaunchedEffect(tab, sort) { listState.scrollToItem(0) }
+    // Only when the choice changes, not when an album closes.
+    val shownOrder = remember { arrayOf<Any?>(tab, sort, kind) }
+    LaunchedEffect(tab, sort, kind) {
+        val order = arrayOf<Any?>(tab, sort, kind)
+        if (!shownOrder.contentEquals(order)) {
+            order.copyInto(shownOrder)
+            mainListState.scrollToItem(0)
+            albumListState.scrollToItem(0)
+        }
+    }
 
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -320,6 +337,24 @@ fun DownloadsScreen(
         }
     }
 
+    val onAlbumAction: (AlbumAction, DownloadAlbum) -> Unit = remember(viewModel, context) {
+        { action, album ->
+            when (action) {
+                AlbumAction.TOGGLE ->
+                    selectedIds = if (selectedIds.containsAll(album.ids)) selectedIds - album.ids else selectedIds + album.ids
+                AlbumAction.OPEN -> viewModel.openAlbum(album.folder)
+                AlbumAction.PAUSE -> viewModel.pauseMany(album.ids)
+                AlbumAction.RESUME -> viewModel.resumeMany(album.ids)
+                AlbumAction.RETRY -> viewModel.retryMany(album.ids)
+                AlbumAction.FOLDER -> openDownloadsFolder(context)
+                AlbumAction.REMOVE -> {
+                    deleteFromStorage = false
+                    deleteConfirmIds = album.ids
+                }
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -340,10 +375,10 @@ fun DownloadsScreen(
             if (selecting) {
                 SelectionHeader(
                     count = selectedIds.size,
-                    allSelected = visible.isNotEmpty() && selectedIds.containsAll(visible),
+                    allSelected = list.ids.isNotEmpty() && selectedIds.containsAll(list.ids),
                     onClose = { selectedIds = emptySet() },
                     onSelectAll = {
-                        selectedIds = if (selectedIds.containsAll(visible)) emptySet() else visible.toSet()
+                        selectedIds = if (selectedIds.containsAll(list.ids)) emptySet() else list.ids
                     },
                     onDelete = {
                         deleteFromStorage = false
@@ -352,21 +387,15 @@ fun DownloadsScreen(
                 )
             } else {
                 Column {
-                    DownloadsHeader(
-                        list = list,
-                        tab = tab,
-                        onTab = viewModel::selectTab,
-                        query = query,
-                        onQuery = viewModel::search,
-                    ) { close ->
+                    val menu: @Composable (close: () -> Unit) -> Unit = { close ->
                         if (list.canPause) {
-                            DmMenuItem("Pause all") { close(); viewModel.pauseAll() }
+                            DmMenuItem("Pause all") { close(); if (openAlbum == null) viewModel.pauseAll() else viewModel.pauseMany(list.ids) }
                         }
                         if (list.canResume) {
-                            DmMenuItem("Resume all") { close(); viewModel.resumeAll() }
+                            DmMenuItem("Resume all") { close(); if (openAlbum == null) viewModel.resumeAll() else viewModel.resumeMany(list.ids) }
                         }
                         if (list.failed > 0) {
-                            DmMenuItem("Retry failed (${list.failed})") { close(); viewModel.retryFailed() }
+                            DmMenuItem("Retry failed (${list.failed})") { close(); if (openAlbum == null) viewModel.retryFailed() else viewModel.retryMany(list.ids) }
                         }
                         if (list.canPause || list.canResume || list.failed > 0) {
                             HorizontalDivider(color = SurfaceElevated)
@@ -392,7 +421,7 @@ fun DownloadsScreen(
                                 },
                             )
                         }
-                        if ((list.counts[DownloadsTab.FINISHED] ?: 0) > 0) {
+                        if (list.canClear) {
                             DmMenuItem("Clear finished") {
                                 close()
                                 deleteFromStorage = false
@@ -400,7 +429,22 @@ fun DownloadsScreen(
                             }
                         }
                     }
+                    if (openAlbum != null) {
+                        AlbumHeader(openAlbum, list.ids.size, onBack = { viewModel.openAlbum(null) }, menu = menu)
+                    } else {
+                        DownloadsHeader(
+                            list = list,
+                            tab = tab,
+                            onTab = viewModel::selectTab,
+                            query = query,
+                            onQuery = viewModel::search,
+                            menu = menu,
+                        )
+                    }
                     HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
+                    if (openAlbum == null && (list.hasAlbums || kind != null)) {
+                        KindChips(kind, viewModel::showKind)
+                    }
                 }
             }
         }
@@ -424,7 +468,11 @@ fun DownloadsScreen(
                         )
                         Text(
                             text = if (!query.isNullOrBlank()) "No downloads match your search" else when (currentTab) {
-                                DownloadsTab.ALL -> "No downloads yet"
+                                DownloadsTab.ALL -> when (kind) {
+                                    DownloadsKind.ALBUMS -> "No albums yet"
+                                    DownloadsKind.FILES -> "No single files yet"
+                                    null -> "No downloads yet"
+                                }
                                 DownloadsTab.ACTIVE -> "Nothing is downloading"
                                 DownloadsTab.FINISHED -> "No finished downloads"
                                 DownloadsTab.FAILED -> "No failed downloads"
@@ -432,7 +480,7 @@ fun DownloadsScreen(
                             color = DmMuted,
                             fontSize = 14.sp,
                         )
-                        if (currentTab == DownloadsTab.ALL && query.isNullOrBlank()) {
+                        if (currentTab == DownloadsTab.ALL && kind == null && query.isNullOrBlank()) {
                             Text(
                                 text = "Tap + to add a link, or save media from the browser",
                                 color = DmMuted.copy(alpha = 0.7f),
@@ -449,7 +497,7 @@ fun DownloadsScreen(
                 // Room to scroll the last row's buttons out from under the + button.
                 contentPadding = PaddingValues(bottom = 72.dp),
             ) {
-                if (showSummary && (tab == DownloadsTab.ALL || tab == DownloadsTab.ACTIVE)) {
+                if (openAlbum == null && showSummary && (tab == DownloadsTab.ALL || tab == DownloadsTab.ACTIVE)) {
                     item(key = "summary", contentType = "summary") {
                         Text(
                             text = summary.value?.text.orEmpty(),
@@ -472,7 +520,22 @@ fun DownloadsScreen(
                     )
                     HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
                 }
-                items(visible, key = { it }, contentType = { "download" }) { id ->
+                items(visible, key = { it }, contentType = { if (albumOf(it) != null) "album" else "download" }) { id ->
+                    if (albumOf(id) != null) {
+                        val album by remember(id) { derivedStateOf { albums.value[id] } }
+                        Column(motionAnimateItem()) {
+                            album?.let {
+                                AlbumRow(
+                                    album = it,
+                                    selectionMode = selectionMode,
+                                    selected = selectionMode && selectedIds.containsAll(it.ids),
+                                    onAction = onAlbumAction,
+                                )
+                            }
+                            HorizontalDivider(color = SurfaceElevated, thickness = 1.dp)
+                        }
+                        return@items
+                    }
                     val item by remember(id) { derivedStateOf { itemsById.value[id] } }
                     Column(motionAnimateItem()) {
                         item?.let {
@@ -539,8 +602,8 @@ fun DownloadsScreen(
             onWifiOnlyChange = { addLinkWifiOnly = it },
             galleryMode = addLinkGalleryMode,
             onGalleryModeChange = { addLinkGalleryMode = it },
-            galleryBusy = galleryBusy,
-            galleryStatus = galleryStatus,
+            galleryBusy = runningJob != null,
+            galleryStatus = runningJob?.statusLine,
             onDismiss = { addLinkOpen = false },
             onAdd = {
                 val url = addLinkUrl.trim()
@@ -585,7 +648,7 @@ fun DownloadsScreen(
     deleteConfirmIds?.let { ids ->
         AlertDialog(
             onDismissRequest = { deleteConfirmIds = null },
-            title = { Text("Remove download?") },
+            title = { Text(if (ids.size == 1) "Remove download?" else "Remove ${ids.size} downloads?") },
             text = {
                 Column {
                     Text("Remove from the list. Optionally delete the file from storage.")
@@ -821,10 +884,12 @@ private fun AddLinkDialog(
         focusedLabelColor = DmMuted,
         unfocusedLabelColor = DmMuted,
     )
-    Dialog(onDismissRequest = onDismiss) {
+    // Out of the way of the keyboard, so the buttons below the fields stay in reach.
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(decorFitsSystemWindows = false)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .safeDrawingPadding()
                 .animateEntrance()
                 .clip(SoftShape)
                 .background(SurfaceCard)
@@ -844,111 +909,113 @@ private fun AddLinkDialog(
                     tint = DmMuted,
                 )
             }
-            Spacer(Modifier.height(12.dp))
-            Text(
-                if (galleryMode) "Gallery page link:" else "Link:",
-                color = DmMuted,
-                fontSize = 12.sp,
-            )
-            Spacer(Modifier.height(4.dp))
-            OutlinedTextField(
-                value = link,
-                onValueChange = onLinkChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = false,
-                maxLines = 3,
-                placeholder = {
-                    Text(
-                        if (galleryMode) {
-                            "Paste album/post link (multiple jobs OK)"
-                        } else {
-                            "HTTP(S) download link"
-                        },
-                        color = DmMuted,
-                    )
-                },
-                colors = fieldColors,
-            )
-            Spacer(Modifier.height(10.dp))
-            Text("Download/Referer page link", color = DmMuted, fontSize = 12.sp)
-            Spacer(Modifier.height(4.dp))
-            OutlinedTextField(
-                value = referer,
-                onValueChange = onRefererChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = { Text("leave empty if not sure", color = DmMuted) },
-                colors = fieldColors,
-            )
-            Spacer(Modifier.height(10.dp))
-            Text(
-                if (galleryMode) "Folder name (optional):" else "Save as:",
-                color = DmMuted,
-                fontSize = 12.sp,
-            )
-            Spacer(Modifier.height(4.dp))
-            OutlinedTextField(
-                value = fileName,
-                onValueChange = onFileNameChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = {
-                    Text(
-                        if (galleryMode) "Uses gallery title if empty" else "File name (optional)",
-                        color = DmMuted,
-                    )
-                },
-                colors = fieldColors,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = if (galleryMode) {
-                    "Path: Download/VGallery/<gallery title>/"
-                } else {
-                    "Path: /storage/emulated/0/Download/VGallery"
-                },
-                color = DmTabActive,
-                fontSize = 11.sp,
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.clickable { onGalleryModeChange(!galleryMode) },
-            ) {
-                Checkbox(
-                    checked = galleryMode,
-                    onCheckedChange = onGalleryModeChange,
-                )
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                Spacer(Modifier.height(12.dp))
                 Text(
-                    "Grab all images (every pagination page)",
-                    color = DmText,
-                    fontSize = 13.sp,
+                    if (galleryMode) "Gallery page link:" else "Link:",
+                    color = DmMuted,
+                    fontSize = 12.sp,
                 )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(
-                    checked = wifiOnly,
-                    onCheckedChange = onWifiOnlyChange,
-                )
-                Text("Wi‑Fi only", color = DmText, fontSize = 13.sp)
-            }
-            Text(
-                if (galleryMode) {
-                    "Photos/GIFs/videos only (no zip/rar). Each file starts downloading as soon as it is grabbed. Multiple links can run together."
-                } else {
-                    "Supports direct HTTP(S) download links."
-                },
-                color = DmMuted,
-                fontSize = 11.sp,
-            )
-            if (galleryBusy && !galleryStatus.isNullOrBlank()) {
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = link,
+                    onValueChange = onLinkChange,
                     modifier = Modifier.fillMaxWidth(),
-                    color = DmProgress,
-                    trackColor = DmProgressTrack,
+                    singleLine = false,
+                    maxLines = 3,
+                    placeholder = {
+                        Text(
+                            if (galleryMode) {
+                                "Paste album/post link (multiple jobs OK)"
+                            } else {
+                                "HTTP(S) download link"
+                            },
+                            color = DmMuted,
+                        )
+                    },
+                    colors = fieldColors,
                 )
-                Text(galleryStatus.orEmpty(), color = DmText, fontSize = 11.sp)
+                Spacer(Modifier.height(10.dp))
+                Text("Download/Referer page link", color = DmMuted, fontSize = 12.sp)
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = referer,
+                    onValueChange = onRefererChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("leave empty if not sure", color = DmMuted) },
+                    colors = fieldColors,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    if (galleryMode) "Folder name (optional):" else "Save as:",
+                    color = DmMuted,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = fileName,
+                    onValueChange = onFileNameChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            if (galleryMode) "Uses gallery title if empty" else "File name (optional)",
+                            color = DmMuted,
+                        )
+                    },
+                    colors = fieldColors,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = if (galleryMode) {
+                        "Path: Download/VGallery/<gallery title>/"
+                    } else {
+                        "Path: /storage/emulated/0/Download/VGallery"
+                    },
+                    color = DmTabActive,
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { onGalleryModeChange(!galleryMode) },
+                ) {
+                    Checkbox(
+                        checked = galleryMode,
+                        onCheckedChange = onGalleryModeChange,
+                    )
+                    Text(
+                        "Grab all images (every pagination page)",
+                        color = DmText,
+                        fontSize = 13.sp,
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = wifiOnly,
+                        onCheckedChange = onWifiOnlyChange,
+                    )
+                    Text("Wi‑Fi only", color = DmText, fontSize = 13.sp)
+                }
+                Text(
+                    if (galleryMode) {
+                        "Photos/GIFs/videos only (no zip/rar). Each file starts downloading as soon as it is grabbed. Multiple links can run together."
+                    } else {
+                        "Supports direct HTTP(S) download links."
+                    },
+                    color = DmMuted,
+                    fontSize = 11.sp,
+                )
+                if (galleryBusy && !galleryStatus.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = DmProgress,
+                        trackColor = DmProgressTrack,
+                    )
+                    Text(galleryStatus.orEmpty(), color = DmText, fontSize = 11.sp)
+                }
             }
             Spacer(Modifier.height(12.dp))
             Row(
@@ -991,7 +1058,6 @@ internal fun DownloadsHeader(
     onQuery: (String?) -> Unit,
     menu: @Composable (close: () -> Unit) -> Unit,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth().height(48.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1044,17 +1110,79 @@ internal fun DownloadsHeader(
                 }
             }
         }
-        Box {
-            IconButton(onClick = { menuOpen = true }) {
-                Icon(Icons.Outlined.MoreVert, "Options", tint = DmMuted, modifier = Modifier.size(20.dp))
-            }
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { menuOpen = false },
-                modifier = Modifier.background(SurfaceCard),
-            ) {
-                menu { menuOpen = false }
-            }
+        OptionsMenu(menu)
+    }
+}
+
+@Composable
+private fun OptionsMenu(menu: @Composable (close: () -> Unit) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) {
+            Icon(Icons.Outlined.MoreVert, "Options", tint = DmMuted, modifier = Modifier.size(20.dp))
+        }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            modifier = Modifier.background(SurfaceCard),
+        ) {
+            menu { open = false }
+        }
+    }
+}
+
+/** Stands in for the tabs while one album is open. */
+@Composable
+internal fun AlbumHeader(
+    folder: String,
+    files: Int,
+    onBack: () -> Unit,
+    menu: @Composable (close: () -> Unit) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to downloads", tint = DmText, modifier = Modifier.size(20.dp))
+        }
+        Text(
+            text = folder,
+            color = DmText,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = if (files == 1) "1 file" else "$files files",
+            style = Tabular,
+            color = DmMuted,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+        OptionsMenu(menu)
+    }
+}
+
+/** Albums only, files only, or both when neither is chosen. */
+@Composable
+internal fun KindChips(kind: DownloadsKind?, onKind: (DownloadsKind?) -> Unit) {
+    Row(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        DownloadsKind.entries.forEach { entry ->
+            val selected = kind == entry
+            Text(
+                text = entry.label,
+                color = if (selected) MaterialTheme.colorScheme.onPrimary else DmMuted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .clip(SoftShape)
+                    .background(if (selected) DmAccent else SurfaceElevated)
+                    .toggleable(value = selected, role = Role.Checkbox) { onKind(if (selected) null else entry) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            )
         }
     }
 }
@@ -1124,20 +1252,12 @@ private fun DmGalleryJobRow(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val progress = when (job.phase) {
-        GalleryJobProgress.Phase.SCANNING -> job.grabProgressFraction
-        else -> job.downloadProgressFraction
-    }
     val animatedProgress by animateFloatAsState(
-        targetValue = progress.coerceIn(0f, 1f),
+        targetValue = job.progressFraction,
         animationSpec = motionSpec(Motion.Fast),
         label = "galleryJobProgress",
     )
-    val accent = when (job.phase) {
-        GalleryJobProgress.Phase.FAILED -> DmError
-        GalleryJobProgress.Phase.DONE -> DmResumeYes
-        else -> DmProgress
-    }
+    val failed = job.error != null
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -1170,12 +1290,7 @@ private fun DmGalleryJobRow(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = when (job.phase) {
-                    GalleryJobProgress.Phase.SCANNING -> "Gallery · grabbing originals"
-                    GalleryJobProgress.Phase.DOWNLOADING -> "Gallery · downloading"
-                    GalleryJobProgress.Phase.DONE -> "Gallery · finished"
-                    GalleryJobProgress.Phase.FAILED -> "Gallery · failed"
-                },
+                text = if (failed) "Gallery · failed" else "Gallery · grabbing originals",
                 color = DmAccent,
                 fontSize = 12.sp,
             )
@@ -1186,33 +1301,139 @@ private fun DmGalleryJobRow(
                     .fillMaxWidth()
                     .height(3.dp)
                     .clip(SoftShape),
-                color = accent,
+                color = if (failed) DmError else DmProgress,
                 trackColor = DmProgressTrack,
             )
             Spacer(Modifier.height(6.dp))
             Text(
                 text = job.statusLine,
-                color = if (job.phase == GalleryJobProgress.Phase.FAILED) DmError else DmMuted,
+                color = if (failed) DmError else DmMuted,
                 fontSize = 12.sp,
                 style = Tabular,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (job.phase == GalleryJobProgress.Phase.SCANNING && job.grabTotal > 0) {
-                Text(
-                    text = "Total on post: ${job.grabTotal}",
-                    color = DmMuted,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
         }
-        if (job.phase == GalleryJobProgress.Phase.DONE ||
-            job.phase == GalleryJobProgress.Phase.FAILED
-        ) {
+        if (failed) {
             IconButton(onClick = onDismiss) {
                 Icon(Icons.Outlined.Close, contentDescription = "Dismiss", tint = DmMuted)
             }
+        }
+    }
+}
+
+/** One album, whatever the number of its files. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun AlbumRow(
+    album: DownloadAlbum,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onAction: (AlbumAction, DownloadAlbum) -> Unit,
+) {
+    val gone = album.saved > 0 && album.missing == album.saved && !album.active
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (selected) DmRow else Color.Transparent)
+            .combinedClickable(
+                onClick = { onAction(if (selectionMode) AlbumAction.TOGGLE else AlbumAction.OPEN, album) },
+                onLongClick = { onAction(AlbumAction.TOGGLE, album) },
+            )
+            .heightIn(min = 72.dp)
+            .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (selectionMode) {
+            Icon(
+                imageVector = if (selected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+                contentDescription = if (selected) "Selected" else "Not selected",
+                tint = if (selected) DmTabActive else DmMuted,
+                modifier = Modifier.padding(end = 12.dp).size(20.dp),
+            )
+        }
+        Box(
+            modifier = Modifier.size(56.dp).clip(SoftShape).background(SurfaceElevated),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Outlined.PhotoLibrary, null, tint = DmMuted, modifier = Modifier.size(24.dp))
+            album.coverUri?.let { uri ->
+                val context = LocalContext.current
+                AsyncImage(
+                    model = remember(uri) { gridImageRequest(context, Uri.parse(uri)) },
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = album.folder,
+                color = if (gone) DmMuted else DmText,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (album.active || album.paused > 0) {
+                val shown by animateFloatAsState(album.fraction, motionSpec(Motion.Standard), label = "albumProgress")
+                LinearProgressIndicator(
+                    progress = { shown },
+                    modifier = Modifier.padding(top = 6.dp).fillMaxWidth().height(3.dp).clip(SoftShape),
+                    color = if (album.active) DmProgress else DmMuted,
+                    trackColor = DmProgressTrack,
+                    gapSize = 0.dp,
+                    drawStopIndicator = {},
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = album.statusText,
+                style = Tabular,
+                color = if (gone || (album.failed > 0 && !album.active)) DmError else DmMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (selectionMode) {
+            Spacer(Modifier.width(12.dp))
+        } else {
+            when {
+                album.active -> RowButton(Icons.Filled.Pause, "Pause album") { onAction(AlbumAction.PAUSE, album) }
+                album.paused > 0 ->
+                    RowButton(Icons.Filled.PlayArrow, "Resume album") { onAction(AlbumAction.RESUME, album) }
+                album.failed > 0 -> RowButton(Icons.Outlined.Refresh, "Retry album") { onAction(AlbumAction.RETRY, album) }
+            }
+            AlbumMenu(album, onAction)
+        }
+    }
+}
+
+@Composable
+private fun AlbumMenu(album: DownloadAlbum, onAction: (AlbumAction, DownloadAlbum) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) {
+            Icon(Icons.Outlined.MoreVert, "More", tint = DmMuted, modifier = Modifier.size(20.dp))
+        }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            modifier = Modifier.background(SurfaceCard),
+        ) {
+            @Composable
+            fun entry(label: String, action: AlbumAction) =
+                DmMenuItem(label) { open = false; onAction(action, album) }
+
+            entry("Show files", AlbumAction.OPEN)
+            if (album.active) entry("Pause", AlbumAction.PAUSE)
+            if (album.paused > 0) entry("Resume", AlbumAction.RESUME)
+            if (album.failed > 0) entry("Retry failed (${album.failed})", AlbumAction.RETRY)
+            if (album.saved > 0) entry("Open Downloads folder", AlbumAction.FOLDER)
+            entry("Remove", AlbumAction.REMOVE)
         }
     }
 }

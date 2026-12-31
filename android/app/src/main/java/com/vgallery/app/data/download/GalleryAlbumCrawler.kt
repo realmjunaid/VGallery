@@ -233,7 +233,7 @@ object GalleryAlbumCrawler {
      * Scans the whole document but keeps the strict CDN + fileThumb filters —
      * nested `</div>` inside `.post__files` made section-bounded regexes miss files.
      */
-    private fun extractPawchiveFiles(html: String, pageUrl: String): List<Pair<String, String>> {
+    internal fun extractPawchiveFiles(html: String, pageUrl: String): List<Pair<String, String>> {
         val out = LinkedHashMap<String, String>() // mediaUrl -> fileName
         Regex(
             """<a\b([^>]*\bfileThumb\b[^>]*)>""",
@@ -274,8 +274,7 @@ object GalleryAlbumCrawler {
             lower.contains("/static/") ||
             lower.contains("/icons/") ||
             lower.contains("/banners/") ||
-            lower.contains("emoji") ||
-            lower.contains("/ad")
+            lower.contains("emoji")
         ) {
             return
         }
@@ -692,7 +691,13 @@ object GalleryAlbumCrawler {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val bytes = stream?.readBytes() ?: ByteArray(0)
             if (code !in 200..299) {
-                throw IOException("Gallery HTTP $code for $url")
+                throw IOException(
+                    if (code == 403 || code == 503) {
+                        "The site wants a browser check ($code). Open the post in Browser once, then grab again."
+                    } else {
+                        "Gallery HTTP $code for $url"
+                    },
+                )
             }
             val charset = charsetFromContentType(conn.contentType) ?: Charsets.UTF_8
             return String(bytes, charset)

@@ -43,7 +43,7 @@ data class DownloadItem(
     val referer: String? = null,
     /** Gallery album folder under Downloads/VGallery (post title). */
     val subfolder: String? = null,
-    /** Set for a social page download: what yt-dlp should fetch from [url]. */
+    /** Set on social video downloads of versions 1.5.5 to 1.5.9, which can no longer run. */
     val format: String? = null,
 )
 

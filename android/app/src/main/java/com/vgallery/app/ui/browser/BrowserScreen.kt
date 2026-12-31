@@ -2,7 +2,6 @@ package com.vgallery.app.ui.browser
 
 import kotlinx.coroutines.delay
 import androidx.webkit.WebViewCompat
-import com.vgallery.app.data.download.isSocialVideoUrl
 import com.vgallery.app.ui.theme.SoftShape
 
 import com.vgallery.app.ui.theme.SurfaceVariant
@@ -41,6 +40,8 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.ValueCallback
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -234,6 +235,8 @@ fun BrowserScreen(
     var webView by remember { mutableStateOf<WebView?>(null) }
     var popupWebView by remember { mutableStateOf<WebView?>(null) }
     var pendingWindowMessage by remember { mutableStateOf<Message?>(null) }
+    /** The page that opened the popup window, and the link tapped on it. */
+    var popupOpener by remember { mutableStateOf<Pair<String, String?>>("" to null) }
     var linkContextMenu by remember { mutableStateOf<LinkContextMenu?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
     var addressFocused by remember { mutableStateOf(false) }
@@ -248,7 +251,6 @@ fun BrowserScreen(
     val pageErrors = remember { mutableStateMapOf<String, PageError>() }
     var scrolledAway by remember { mutableStateOf(false) }
     val barHeight = remember { mutableIntStateOf(0) }
-    var socialUrl by remember { mutableStateOf<String?>(null) }
     val uploads = remember { FileUploadRequests() }
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -261,22 +263,10 @@ fun BrowserScreen(
         MediaGrabber.sniffedCount(uiState.activeTabId)
     }
 
-    // Read a social video's qualities while the user is still watching it.
-    LaunchedEffect(uiState.addressBar) {
-        delay(300)
-        viewModel.readAheadSocial(webView?.url?.takeIf { it.startsWith("http") } ?: uiState.addressBar.trim())
-    }
-
     fun runMediaGrab() {
         val wv = webView
         if (wv == null || BrowserViewModel.isNewTabPage(uiState.addressBar)) {
             viewModel.showStatusToast("Open a page first")
-            return
-        }
-        // In-page navigation (YouTube, Facebook) changes the URL without a page load.
-        val pageUrl = wv.url?.takeIf { it.startsWith("http") } ?: uiState.addressBar.trim()
-        if (isSocialVideoUrl(pageUrl)) {
-            socialUrl = pageUrl
             return
         }
         grabLoading = true
@@ -374,6 +364,31 @@ fun BrowserScreen(
         val failed = pageErrors.remove(uiState.activeTabId)
         // After a crash the new WebView is empty, so there is nothing to reload yet.
         if (failed != null && wv.url != failed.url) wv.loadUrl(failed.url) else wv.reload()
+    }
+
+    LaunchedEffect(uiState.blockedPopup) {
+        val url = uiState.blockedPopup ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = "Popup blocked: ${BrowserViewModel.hostOf(url)}",
+            actionLabel = "Open",
+            duration = SnackbarDuration.Short,
+        )
+        viewModel.clearBlockedPopup(url)
+        if (result == SnackbarResult.ActionPerformed) viewModel.newTabWithUrl(url)
+    }
+
+    // Read the filter lists before the first page needs them.
+    LaunchedEffect(uiState.adBlockEnabled) {
+        if (uiState.adBlockEnabled) FilterLists.refresh(context)
+    }
+
+    /** Whether a window a page asked for may open; tells the user when it may not. */
+    fun allowPopup(url: String, parentUrl: String, tappedLink: String?): Boolean {
+        val parentHost = BrowserViewModel.hostOf(parentUrl)
+        if (!AdBlocker.isActive(uiState.adBlockEnabled, parentHost, uiState.adBlockExceptions)) return true
+        val verdict = AdBlocker.popup(url, parentHost, tappedLink)
+        if (verdict == AdBlocker.Popup.ASK) viewModel.onPopupBlocked(url)
+        return verdict == AdBlocker.Popup.OPEN
     }
 
     LaunchedEffect(uiState.statusToast) {
@@ -1009,18 +1024,37 @@ fun BrowserScreen(
                 },
                 onLinkContextMenu = { menu -> linkContextMenu = menu },
                 onCreateWindow = { parentUrl, resultMsg ->
+                    val tapped = webView?.let(::tappedLink)
                     if (viewModel.shouldOpenInPopup(parentUrl)) {
                         pendingWindowMessage = resultMsg
+                        popupOpener = parentUrl to tapped
                         viewModel.openPopupSession()
                         true
                     } else {
                         val child = WebView(context)
+                        // This throwaway WebView exists only to carry the URL the popup asked
+                        // for into a real tab; the tab owns a WebView of its own, so this one is
+                        // torn down once it has, instead of leaking its renderer for the session.
+                        // Its own post() would wait for a window it is never put in.
+                        val main = Handler(Looper.getMainLooper())
+                        var gone = false
+                        fun discard() {
+                            if (gone) return
+                            gone = true
+                            main.post {
+                                runCatching {
+                                    child.stopLoading()
+                                    child.destroy()
+                                }
+                            }
+                        }
                         child.settings.javaScriptEnabled = true
                         child.webViewClient = object : WebViewClient() {
                             override fun onRenderProcessGone(
                                 view: WebView,
                                 detail: RenderProcessGoneDetail,
                             ): Boolean {
+                                gone = true
                                 discardDeadWebView(view)
                                 return true
                             }
@@ -1030,33 +1064,23 @@ fun BrowserScreen(
                                 request: WebResourceRequest,
                             ): Boolean {
                                 val u = request.url.toString()
-                                // A tapped link can still open an ad network (popunder).
-                                val ad = uiState.adBlockEnabled &&
-                                    AdBlocker.isPopupAd(u, BrowserViewModel.hostOf(parentUrl))
-                                if (u.isNotBlank() && u != "about:blank" && !ad) {
-                                    viewModel.newTabWithUrl(u)
-                                }
+                                // Some windows open empty and get their address a moment later.
+                                if (gone || u.isBlank() || u == "about:blank") return true
+                                if (allowPopup(u, parentUrl, tapped)) viewModel.newTabWithUrl(u)
+                                discard()
                                 return true
                             }
                         }
                         (resultMsg.obj as? WebView.WebViewTransport)?.webView = child
                         resultMsg.sendToTarget()
-                        // This throwaway WebView exists only to carry the URL the popup asked
-                        // for into a real tab; the tab owns a WebView of its own now, so this
-                        // one is torn down instead of leaking its renderer for the session.
-                        child.post {
-                            runCatching {
-                                child.stopLoading()
-                                child.loadUrl("about:blank")
-                                child.destroy()
-                            }
-                        }
+                        main.postDelayed(::discard, POPUP_ADDRESS_WAIT_MS)
                         true
                     }
                 },
                 onEnterFullscreen = ::enterVideoFullscreen,
                 onExitFullscreen = ::clearVideoFullscreenUi,
                 onFileChooser = chooseFiles,
+                onPopupBlocked = viewModel::onPopupBlocked,
                 onRendererCrash = { reloading ->
                     viewModel.showStatusToast(
                         if (reloading) "The page crashed and was reloaded"
@@ -1147,6 +1171,30 @@ fun BrowserScreen(
         uiState.popupSession?.let { session ->
             BrowserPopupOverlay(
                 session = session,
+                allowsPage = { url, first ->
+                    val (parentUrl, tapped) = popupOpener
+                    val parentHost = BrowserViewModel.hostOf(parentUrl)
+                    val allowed = if (first) {
+                        allowPopup(url, parentUrl, tapped)
+                    } else {
+                        !AdBlocker.isActive(uiState.adBlockEnabled, parentHost, uiState.adBlockExceptions) ||
+                            !AdBlocker.isAdPage(url, parentHost)
+                    }
+                    // Nothing has loaded in it yet, so there is nothing to show.
+                    if (first && !allowed) {
+                        popupWebView = null
+                        viewModel.closePopupSession()
+                    }
+                    allowed
+                },
+                interceptAd = { request ->
+                    AdBlocker.intercept(
+                        request,
+                        uiState.adBlockEnabled,
+                        BrowserViewModel.hostOf(popupOpener.first),
+                        uiState.adBlockExceptions,
+                    )
+                },
                 onWebViewReady = { wv ->
                     popupWebView = wv
                     pendingWindowMessage?.let { msg ->
@@ -1295,21 +1343,6 @@ fun BrowserScreen(
                         onClick = { viewModel.setShowSearchEnginePicker(false) },
                     ) { Text("Close") }
                 },
-            )
-        }
-
-        socialUrl?.let { url ->
-            SocialDownloadSheet(
-                url = url,
-                pageTitle = uiState.pageTitle,
-                fromPage = { readYouTubePage(webView, it) },
-                load = viewModel::inspectSocial,
-                onPick = { video, option ->
-                    ensureDownloadNotifications()
-                    viewModel.enqueueSocial(url, video, option)
-                    socialUrl = null
-                },
-                onDismiss = { socialUrl = null },
             )
         }
 
@@ -1585,6 +1618,9 @@ private fun PopupSitesSheet(
 @Composable
 private fun BrowserPopupOverlay(
     session: BrowserPopupSession,
+    /** Whether the popup may go to an address; `first` for the one it was opened with. */
+    allowsPage: (url: String, first: Boolean) -> Boolean,
+    interceptAd: (WebResourceRequest) -> android.webkit.WebResourceResponse?,
     onWebViewReady: (WebView) -> Unit,
     onNavigation: (WebView) -> Unit,
     onDownload: (
@@ -1691,6 +1727,11 @@ private fun BrowserPopupOverlay(
                         }
                         configurePopupWindows(settings)
                         webViewClient = object : WebViewClient() {
+                            private var opened = false
+
+                            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
+                                interceptAd(request)
+
                             override fun onPageFinished(view: WebView, url: String?) {
                                 onNavigation(view)
                             }
@@ -1710,6 +1751,11 @@ private fun BrowserPopupOverlay(
                                     u.startsWith("data:", ignoreCase = true)
                                 ) {
                                     return true
+                                }
+                                if (u.isNotBlank() && u != "about:blank") {
+                                    val allowed = allowsPage(u, !opened)
+                                    opened = true
+                                    if (!allowed) return true
                                 }
                                 return openExternalLink(view, request)
                             }
@@ -2869,7 +2915,9 @@ private fun BrowserTabHost(
     onExitFullscreen: () -> Unit,
     onFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean,
     onRendererCrash: (reloading: Boolean) -> Unit,
+    onPopupBlocked: (url: String) -> Unit = {},
 ) {
+    val onPopupBlockedState = rememberUpdatedState(onPopupBlocked)
     val crashGuard = remember { RendererCrashGuard() }
     // Tabs whose page must not be loaded again after it kept crashing.
     val crashedTabs = remember { mutableSetOf<String>() }
@@ -3007,6 +3055,7 @@ private fun BrowserTabHost(
                     onMediaSniffed = { onMediaSniffedState.value(tab.id) },
                     onLinkContextMenu = { onLinkMenuState.value(it) },
                     onCreateWindow = { parent, msg -> onCreateWindowState.value(parent, msg) },
+                    onPopupBlocked = { onPopupBlockedState.value(it) },
                     onEnterFullscreen = { v, cb -> enterFsState.value(v, cb) },
                     onExitFullscreen = { exitFsState.value() },
                     onFileChooser = { cb, params -> onFileChooserState.value(cb, params) },
@@ -3102,6 +3151,8 @@ internal fun createTabWebView(
     onEnterFullscreen: (View, WebChromeClient.CustomViewCallback?) -> Unit,
     onExitFullscreen: () -> Unit,
     onRendererGone: (WebView) -> Unit = {},
+    /** The page was not let go to this address, because it is an ad. */
+    onPopupBlocked: (url: String) -> Unit = {},
     onFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams) -> Boolean =
         { _, _ -> false },
     /** Why the page did not open, or null once a new one is on its way. */
@@ -3148,14 +3199,28 @@ internal fun createTabWebView(
         }
         if (adBlockEnabledState.value) FilterLists.refresh(context)
         addJavascriptInterface(AdBridge { blocking(it) }, AdBridge.NAME)
+        // Requests a site's service worker makes never reach the WebViewClient below.
+        runCatching {
+            ServiceWorkerController.getInstance().setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest) = AdBlocker.intercept(
+                    request,
+                    adBlockEnabledState.value,
+                    request.requestHeaders?.get("Referer")?.let(BrowserViewModel::hostOf),
+                    exceptionsState.value,
+                )
+            })
+        }
         val atDocumentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         if (atDocumentStart) {
             WebViewCompat.addDocumentStartJavaScript(this, AdScripts.PAGE, setOf("*"))
         }
 
+        val tabUnder = TabUnderGuard()
+
         webViewClient = object : WebViewClient() {
             /** The site being opened; the WebView does not say which request a bad certificate is for. */
             @Volatile private var openingHost: String? = null
+            private val now get() = android.os.SystemClock.uptimeMillis()
 
             private fun sniff(url: String?) {
                 val before = MediaGrabber.sniffedCount(tabId)
@@ -3215,13 +3280,21 @@ internal fun createTabWebView(
                 request: WebResourceRequest,
             ): Boolean {
                 val u = request.url?.toString().orEmpty()
-                if (request.isForMainFrame) openingHost = request.url?.host
-                // A redirect to an ad network is dropped, so the current page stays put.
-                if (AdBlocker.isAdHost(request.url?.host) &&
-                    blocking(BrowserViewModel.hostOf(tabUrlProvider()))
-                ) {
-                    return true
+                val pageHost = BrowserViewModel.hostOf(view.url.orEmpty())
+                // A site the user asked for may redirect within itself, whatever the lists say.
+                val ownRedirect = request.isRedirect &&
+                    openingHost?.let { FilterEngine.sameSite(request.url?.host.orEmpty(), it) } == true
+                if (request.isForMainFrame && !ownRedirect && blocking(pageHost)) {
+                    // An ad page is dropped, so the current page stays put.
+                    val tapped = tappedLink(view)
+                    if (AdBlocker.isAdPage(u, pageHost) ||
+                        tabUnder.suspects(now) && AdBlocker.popup(u, pageHost, tapped) != AdBlocker.Popup.OPEN
+                    ) {
+                        onPopupBlocked(u)
+                        return true
+                    }
                 }
+                if (request.isForMainFrame) openingHost = request.url?.host
                 // A site's link into its own app (TikTok does this unasked) is not a page: loading
                 // it would replace the site with an "unknown URL scheme" error.
                 val appOnly = request.url?.scheme?.lowercase() !in WEB_SCHEMES
@@ -3269,6 +3342,7 @@ internal fun createTabWebView(
             ): Boolean {
                 // A window nobody tapped for is a popup ad.
                 if (!isUserGesture && blocking(BrowserViewModel.hostOf(view.url.orEmpty()))) return false
+                tabUnder.windowAsked(android.os.SystemClock.uptimeMillis())
                 return onCreateWindow(view.url.orEmpty(), resultMsg)
             }
 
@@ -3445,6 +3519,9 @@ private fun handleChromeLongClick(
 
 private const val PREVIEW_WIDTH = 360
 
+/** How long a window that opens empty may take to say where it wants to go. */
+private const val POPUP_ADDRESS_WAIT_MS = 5_000L
+
 /**
  * JPEG snapshot of a tab for the switcher cards. Drawn small from the start (a WebView can only be
  * drawn on the main thread) and compressed off it.
@@ -3566,7 +3643,7 @@ private fun MediaGrabSheet(
                     }
                     items.isEmpty() -> {
                         Text(
-                            text = "This button downloads MEGA links and videos from social sites.",
+                            text = "This button downloads MEGA links.",
                             color = TextSecondary,
                             fontSize = 14.sp,
                         )

@@ -6,13 +6,7 @@
 -keep class javax.inject.** { *; }
 -keep class * extends dagger.hilt.android.internal.managers.ViewComponentManager$FragmentContextWrapper { *; }
 
-# Media3 ExoPlayer
--keep class androidx.media3.** { *; }
--dontwarn androidx.media3.**
-
-# Coil
--keep class coil3.** { *; }
--dontwarn coil3.**
+# Media3 and Coil bring their own rules, so what the app does not use is dropped.
 
 # Kotlin Coroutines
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
@@ -27,11 +21,3 @@
 -keepnames enum com.vgallery.app.data.preferences.AspectRatioMode
 -keepnames enum com.vgallery.app.data.preferences.ThemeMode
 -keepnames enum com.vgallery.app.data.preferences.AccentChoice
-
-# youtubedl-android: VideoInfo is filled by Jackson through reflection, and the Python and
-# ffmpeg archives are unpacked with commons-compress.
--keep class com.yausername.** { *; }
--keep class com.fasterxml.jackson.** { *; }
--keep class org.apache.commons.compress.** { *; }
--dontwarn com.fasterxml.jackson.databind.**
--dontwarn org.apache.commons.compress.**

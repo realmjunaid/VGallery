@@ -9,7 +9,10 @@ class AdBridge(private val active: (String) -> Boolean) {
 
     /** The filter lists' ad-box hiding rules for [host]. */
     @JavascriptInterface
-    fun css(host: String?): String = FilterLists.engine?.css(host.orEmpty()).orEmpty()
+    fun css(host: String?): String {
+        FilterLists.awaitLoaded()
+        return FilterLists.engine?.css(host.orEmpty()).orEmpty()
+    }
 
     companion object {
         const val NAME = "__vgAds"
@@ -63,6 +66,19 @@ object AdScripts {
         } catch (e) {}
       };
       addStyle();
+
+      // A see-through link laid over the page: a tap anywhere would open its ad.
+      window.addEventListener('click', function (event) {
+        var link = event.target && event.target.closest && event.target.closest('a[href]');
+        if (!link || link.hostname === host || !/^http/.test(link.protocol)) return;
+        var box = link.getBoundingClientRect();
+        if (box.width * box.height < innerWidth * innerHeight * 0.6) return;
+        if ((link.innerText || '').trim() || link.querySelector('img,video,svg,picture,canvas')) return;
+        if (getComputedStyle(link).backgroundImage !== 'none') return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        link.remove();
+      }, true);
 
       if (youtube) {
         // Take the ads out of the player's data before the player reads it.

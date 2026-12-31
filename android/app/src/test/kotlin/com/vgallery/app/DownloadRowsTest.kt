@@ -14,6 +14,12 @@ import com.github.takahirom.roborazzi.RobolectricDeviceQualifiers
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.vgallery.app.data.download.DownloadItem
 import com.vgallery.app.data.download.DownloadStatus
+import com.vgallery.app.ui.downloads.AlbumAction
+import com.vgallery.app.ui.downloads.AlbumHeader
+import com.vgallery.app.ui.downloads.AlbumRow
+import com.vgallery.app.ui.downloads.DownloadsKind
+import com.vgallery.app.ui.downloads.KindChips
+import com.vgallery.app.ui.downloads.buildAlbums
 import com.vgallery.app.ui.downloads.DownloadRow
 import com.vgallery.app.ui.downloads.DownloadsHeader
 import com.vgallery.app.ui.downloads.DownloadsSort
@@ -40,7 +46,7 @@ class DownloadRowsTest {
 
     private val mb = 1024L * 1024L
     private val items = listOf(
-        download("prep", DownloadStatus.RUNNING, format = "v:1080", name = "A long video title from a social site.mp4"),
+        download("prep", DownloadStatus.RUNNING, name = "A long name of a video.mp4"),
         download("run", DownloadStatus.RUNNING, done = 120 * mb, total = 268 * mb, speed = 4 * mb, name = "Holiday.mp4"),
         download("pause", DownloadStatus.PAUSED, done = 40 * mb, total = 90 * mb, name = "Archive.zip"),
         download("wait", DownloadStatus.QUEUED, name = "Song.mp3"),
@@ -69,7 +75,7 @@ class DownloadRowsTest {
         val taken = mutableListOf<Pair<RowAction, String>>()
         show(dark = true) { action, item -> taken += action to item.id }
 
-        compose.onNodeWithText("Preparing…").assertExists()
+        compose.onNodeWithText("Connecting…").assertExists()
         compose.onNodeWithContentDescription("Retry").performClick()
         compose.onNodeWithContentDescription("Redownload").performClick()
         compose.onNodeWithContentDescription("Resume").performClick()
@@ -86,5 +92,36 @@ class DownloadRowsTest {
         show(dark = false)
         compose.waitForIdle()
         compose.onRoot().captureRoboImage("build/roborazzi/downloads_light.png")
+    }
+
+    @Test
+    fun albumRowsOpenPauseAndRetry() {
+        val files = (1..3).map {
+            download("a$it", DownloadStatus.COMPLETED, done = 3 * mb, total = 3 * mb, name = "$it.jpg").copy(subfolder = "Summer in the hills")
+        }
+        val running = files + download("a4", DownloadStatus.RUNNING, done = mb, total = 2 * mb, speed = mb).copy(subfolder = "Summer in the hills")
+        val broken = listOf(download("b1", DownloadStatus.FAILED).copy(subfolder = "Broken"))
+        val taken = mutableListOf<Pair<AlbumAction, String>>()
+        val rows = buildAlbums(running + broken).values
+        compose.setContent {
+            VGalleryTheme(colors = galleryColors(dark = false)) {
+                Column(Modifier.fillMaxSize().background(Black)) {
+                    AlbumHeader("Summer in the hills", 4, onBack = {}, menu = {})
+                    KindChips(DownloadsKind.ALBUMS) {}
+                    rows.forEach { AlbumRow(it, selectionMode = false, selected = false) { action, album -> taken += action to album.folder } }
+                }
+            }
+        }
+        compose.onNodeWithText("3 / 4 · 1 downloading · 1.0 MB/s").assertExists().performClick()
+        compose.onNodeWithContentDescription("Pause album").performClick()
+        compose.onNodeWithContentDescription("Retry album").performClick()
+        assertEquals(
+            listOf(
+                AlbumAction.OPEN to "Summer in the hills", AlbumAction.PAUSE to "Summer in the hills",
+                AlbumAction.RETRY to "Broken",
+            ),
+            taken,
+        )
+        compose.onRoot().captureRoboImage("build/roborazzi/downloads_albums.png")
     }
 }

@@ -180,6 +180,8 @@ class DownloadRepository @Inject constructor(
     /** Also used when the app is swiped away. Partials stay on disk, so Resume continues. */
     fun pauseAllRunning() = act { pauseNow { true } }
 
+    fun pauseMany(ids: Set<String>) = act { pauseNow { it.id in ids } }
+
     private suspend fun pauseNow(which: (DownloadItem) -> Boolean) {
         val targets = _items.value.filter {
             (it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED) && which(it)
@@ -198,6 +200,15 @@ class DownloadRepository @Inject constructor(
     /** Resume a paused/failed download from the last saved byte offset (Range when supported). */
     fun resume(id: String) = act {
         requeue { it.id == id && (it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED) }
+    }
+
+    fun resumeMany(ids: Set<String>) = act { requeue { it.id in ids && it.status == DownloadStatus.PAUSED } }
+
+    /** The failed and cancelled ones of [ids]. */
+    fun retryMany(ids: Set<String>) = act {
+        requeue {
+            it.id in ids && (it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED)
+        }
     }
 
     fun resumeAll() = act { requeue { it.status == DownloadStatus.PAUSED } }

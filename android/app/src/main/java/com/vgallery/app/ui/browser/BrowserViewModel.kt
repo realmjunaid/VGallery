@@ -37,11 +37,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
-import com.vgallery.app.data.download.SocialDownloader
-import com.vgallery.app.data.download.SocialOption
-import com.vgallery.app.data.download.SocialVideo
-import com.vgallery.app.data.download.isSocialVideoPage
-import com.vgallery.app.data.download.isSocialVideoUrl
 import javax.inject.Inject
 
 data class BrowserTab(
@@ -108,6 +103,8 @@ data class BrowserUiState(
     val showSavedPages: Boolean = false,
     val savedPages: List<SavedPage> = emptyList(),
     val popupHosts: Set<String> = emptySet(),
+    /** Address of the last window the ad blocker stopped, while the message about it shows. */
+    val blockedPopup: String? = null,
     val showPopupSitesManager: Boolean = false,
     val popupSession: BrowserPopupSession? = null,
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
@@ -169,7 +166,6 @@ internal fun BrowserUiState.withLastSession(
 @OptIn(FlowPreview::class)
 @HiltViewModel
 class BrowserViewModel @Inject constructor(
-    private val social: SocialDownloader,
     private val downloadRepository: DownloadRepository,
     private val preferences: AppPreferences,
     savedState: SavedStateHandle,
@@ -767,6 +763,16 @@ class BrowserViewModel @Inject constructor(
         _uiState.update { it.copy(statusToast = null) }
     }
 
+    /** A page wanted a window nobody asked for: say so, and let the user open it after all. */
+    fun onPopupBlocked(url: String) {
+        _uiState.update { it.copy(blockedPopup = url) }
+    }
+
+    /** [url] keeps a popup blocked in the meantime from being dropped unseen. */
+    fun clearBlockedPopup(url: String) {
+        _uiState.update { if (it.blockedPopup == url) it.copy(blockedPopup = null) else it }
+    }
+
     fun showStatusToast(message: String) {
         _uiState.update { it.copy(statusToast = message) }
     }
@@ -1199,29 +1205,6 @@ class BrowserViewModel @Inject constructor(
                 )
             }
         }
-    }
-
-    suspend fun inspectSocial(url: String): SocialVideo = social.inspect(url)
-
-    /** Called as the user browses, so the quality list is ready when they ask for it. */
-    fun readAheadSocial(url: String) {
-        if (isSocialVideoPage(url)) social.prefetch(url) else if (isSocialVideoUrl(url)) social.warmUp()
-    }
-
-    fun enqueueSocial(url: String, video: SocialVideo, option: SocialOption) {
-        val name = video.title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(60)
-        val extension = if (option.isAudio) option.format.substringAfter(':') else "mp4"
-        downloadRepository.enqueue(
-            DownloadRequest(
-                url = url,
-                fileName = "$name.$extension",
-                category = if (option.isAudio) DownloadCategory.AUDIO else DownloadCategory.VIDEO,
-                contentLength = option.sizeBytes,
-                format = option.format,
-            ),
-            // The same video may be wanted again in another quality or as audio.
-            allowDuplicate = true,
-        )
     }
 
     private fun mimeForGrab(item: GrabbedMedia): String? {

@@ -5,6 +5,7 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -16,10 +17,16 @@ object FilterLists {
     private val SOURCES = mapOf(
         "easylist.txt" to "https://easylist.to/easylist/easylist.txt",
         "easyprivacy.txt" to "https://easylist.to/easylist/easyprivacy.txt",
-        "ublock.txt" to "https://ublockorigin.github.io/uAssets/filters/filters.txt",
+        // The ".min" files are whole; filters.txt only names the files that hold most of its rules.
+        "ublock-filters.txt" to "https://ublockorigin.github.io/uAssets/filters/filters.min.txt",
+        "ublock-badware.txt" to "https://ublockorigin.github.io/uAssets/filters/badware.min.txt",
+        "ublock-privacy.txt" to "https://ublockorigin.github.io/uAssets/filters/privacy.min.txt",
+        "ublock-quick-fixes.txt" to "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt",
+        "ublock-unbreak.txt" to "https://ublockorigin.github.io/uAssets/filters/unbreak.min.txt",
     )
     private val MAX_AGE_MS = TimeUnit.DAYS.toMillis(4)
     private val RETRY_MS = TimeUnit.HOURS.toMillis(1)
+    private const val LOAD_WAIT_MS = 5_000L
     private const val MAX_BYTES = 20L * 1024 * 1024
 
     @Volatile
@@ -29,6 +36,17 @@ object FilterLists {
     private val running = AtomicBoolean(false)
     @Volatile private var checkedAt = 0L
 
+    /** Set while saved lists are being read; opens once they are in use. */
+    @Volatile private var loading: CountDownLatch? = null
+
+    /**
+     * Waits for the saved lists, so the first page after the app starts is filtered too. Not for a
+     * download. Never call it on the main thread.
+     */
+    fun awaitLoaded() {
+        loading?.await(LOAD_WAIT_MS, TimeUnit.MILLISECONDS)
+    }
+
     /** Cheap to call often: loads what is saved, then downloads what is missing or old. */
     fun refresh(context: Context) {
         val now = System.currentTimeMillis()
@@ -36,10 +54,14 @@ object FilterLists {
         if (!running.compareAndSet(false, true)) return
         checkedAt = now
         val dir = File(context.applicationContext.filesDir, "filters")
+        val firstLoad = if (engine == null) CountDownLatch(1).also { loading = it } else null
         Thread {
             try {
                 dir.mkdirs()
                 if (engine == null) load(dir)
+                firstLoad?.countDown()
+                // Lists an earlier version of the app kept under another name.
+                File(dir, "ublock.txt").delete()
                 val stale = SOURCES.filterKeys { name ->
                     val file = File(dir, name)
                     !file.exists() || System.currentTimeMillis() - file.lastModified() > MAX_AGE_MS
@@ -51,16 +73,20 @@ object FilterLists {
             } catch (_: OutOfMemoryError) {
                 engine = null
             } finally {
+                firstLoad?.countDown()
                 running.set(false)
             }
-        }.apply { priority = Thread.MIN_PRIORITY }.start()
+        }.start()
     }
 
     private fun load(dir: File) {
         val files = SOURCES.keys.map { File(dir, it) }.filter { it.exists() }
         if (files.isEmpty()) return
         val builder = FilterEngine.Builder()
-        files.forEach { file -> file.useLines { lines -> lines.forEach { builder.add(it) } } }
+        files.forEach { file ->
+            file.useLines { lines -> lines.forEach { builder.add(it) } }
+            builder.endOfList()
+        }
         engine = builder.build()
     }
 

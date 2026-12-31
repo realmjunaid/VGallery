@@ -73,7 +73,7 @@ object MediaGrabber {
         return item
     }
 
-    /** The download button takes MEGA links only; social videos go through [SocialDownloadSheet]. */
+    /** The download button takes MEGA links only. */
     fun isGrabbable(kind: GrabbedMedia.Kind): Boolean =
         kind == GrabbedMedia.Kind.MEGA_FILE || kind == GrabbedMedia.Kind.MEGA_FOLDER
 
